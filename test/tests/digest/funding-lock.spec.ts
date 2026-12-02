@@ -1,6 +1,6 @@
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { blake160 } from "../../../src/common/utils/ckb-hash.utils";
-import { fundingLockArgs, tenantChannelId } from "../../../src/digest/funding-lock";
+import { fundingLockArgs, tenantChannelId, tenantTemporaryChannelId } from "../../../src/digest/funding-lock";
 import { aggregateXOnlyPubkey } from "../../../src/digest/utils/digest.utils";
 
 // The keys of the signing vectors' channel, and the values the funding lock case of the vectors pins for them.
@@ -10,6 +10,8 @@ const DEVICE_TLC_BASE_PUBKEY = hexToBytes("035de18a9013ba6eb918a415764d99945683f
 const PEER_TLC_BASE_PUBKEY = hexToBytes("032559e1b167552782cab5be4294260d51edfc36aef4ca7cc165b3b21b15e98e21");
 const FUNDING_LOCK_ARGS = "d28355e59077c4ac7d755f5f63c5a3e4d154e9dd";
 const CHANNEL_ID = "0xba90612b1c7b672e5dea40d64e0b352ec7dc8b7f652c9a84d4b82f7ec1488c2a";
+// The CKB blake2b-256 of DEVICE_TLC_BASE_PUBKEY and 33 zero bytes, computed apart from the SDK.
+const TEMPORARY_CHANNEL_ID = "0xf7b7bed95735d9342d3143c43c01ad49d784f76473314eca7bfafada8696a8e9";
 
 // One malformed key per row; the name in each message is the parameter's.
 function malformedKeys(name: string): [string, unknown, TypeError][] {
@@ -84,5 +86,20 @@ describe("tenantChannelId", () => {
         expect(() => tenantChannelId(DEVICE_TLC_BASE_PUBKEY, Uint8Array.from(DEVICE_TLC_BASE_PUBKEY))).toThrow(
             new TypeError("localTlcBasePubkey and remoteSettlementKey must be two distinct public keys"),
         );
+    });
+});
+
+describe("tenantTemporaryChannelId", () => {
+    it("derives the id fiber names an opening by until the peer accepts it, as fiber's JSON writes it", () => {
+        expect(tenantTemporaryChannelId(DEVICE_TLC_BASE_PUBKEY)).toBe(TEMPORARY_CHANNEL_ID);
+    });
+
+    it("derives another id than the channel's, which needs the peer's key", () => {
+        expect(tenantTemporaryChannelId(DEVICE_TLC_BASE_PUBKEY)).not.toBe(CHANNEL_ID);
+        expect(tenantTemporaryChannelId(PEER_TLC_BASE_PUBKEY)).not.toBe(TEMPORARY_CHANNEL_ID);
+    });
+
+    it.each(malformedKeys("tlcBasePubkey"))("refuses tlcBasePubkey %s", (_, key, error) => {
+        expect(() => tenantTemporaryChannelId(key as Uint8Array)).toThrow(error);
     });
 });

@@ -97,6 +97,11 @@ const OPENING_PEER_LOCK_WIRE = {
     hash_type: "type",
     args: "0x8f1e030962418183dc890ef5664b1f2a64b0064c",
 };
+const OPENING_PEER_LOCK: Script = {
+    codeHash: hexToBytes("4d62a160ec2d470f499fb511b77777e0af54af776d9d31ee9ecdc71d7378c2ba"),
+    hashType: "type",
+    args: hexToBytes("8f1e030962418183dc890ef5664b1f2a64b0064c"),
+};
 const OPENING_SIGNED_WITNESS = `0x5500000010000000550000005500000041000000${"5a".repeat(65)}`;
 const OPENING_UNSIGNED_TX_WIRE = {
     version: "0x0",
@@ -1170,6 +1175,7 @@ describe("FiberLspSdk", () => {
             h.node.result(OPENING_ANSWER);
             const opening = await h.sdk.prepareChannelOpen(OPENING_AMOUNT, OPENING_USER_LOCK);
             expect(opening.channelId).toBe(OPENING_CHANNEL_ID);
+            expect(opening.fundingTxHash).toBe(OPENING_SUBMIT_ANSWER.funding_tx_hash);
             expect(opening.unsignedFundingTx.outputs[0]?.capacityShannons).toBe(100_500_000_000n);
             expect(opening.openingContext.localAmountShannons).toBe(OPENING_AMOUNT);
             expect(h.node.calls()).toEqual([
@@ -1192,12 +1198,16 @@ describe("FiberLspSdk", () => {
                 },
             ]);
             expect(JSON.parse(h.storage.map.get("fiber-lsp-sdk:opening") ?? "null")).toEqual({
-                version: 1,
+                version: 2,
                 opening: {
                     channelIndex: 1_791_367_200,
                     fundedShannons: OPENING_AMOUNT,
                     userLock: expect.any(String),
+                    key: null,
                     channelId: OPENING_CHANNEL_ID,
+                    fundingTxHash: "0x50683c27e89bd4d2373af33b667f91c6eb23e06af00680ec9a688148aaa04a89",
+                    signedFundingTx: null,
+                    outcome: null,
                 },
             });
         });
@@ -1251,7 +1261,9 @@ describe("FiberLspSdk", () => {
         it("opens in one call through the host's signer", async () => {
             const h = await openingHarness();
             h.node.result(OPENING_ANSWER).result(OPENING_SUBMIT_ANSWER);
-            await expect(h.sdk.openChannel(OPENING_AMOUNT, OPENING_USER_LOCK, signedWitnesses)).resolves.toBe(OPENING_CHANNEL_ID);
+            await expect(h.sdk.openChannel("opening-1", OPENING_AMOUNT, OPENING_USER_LOCK, signedWitnesses)).resolves.toMatchObject({
+                channelId: OPENING_CHANNEL_ID,
+            });
             expect(h.node.calls().map((call) => call.method)).toEqual(["open_channel_with_external_funding", "submit_signed_funding_tx"]);
             expect(h.node.calls().at(-1)).toEqual(OPENING_SUBMIT_CALL);
         });
@@ -1264,7 +1276,7 @@ describe("FiberLspSdk", () => {
             await rejection(prepared.sdk.prepareChannelOpen(OPENING_AMOUNT, OPENING_USER_LOCK, deps));
             const opened = await openingHarness();
             opened.node.reject(new Error("offline"));
-            await rejection(opened.sdk.openChannel(OPENING_AMOUNT, OPENING_USER_LOCK, signedWitnesses, deps));
+            await rejection(opened.sdk.openChannel("opening-1", OPENING_AMOUNT, OPENING_USER_LOCK, signedWitnesses, deps));
             for (const h of [prepared, opened]) {
                 expect(h.node.calls()).toEqual([
                     {
@@ -1278,7 +1290,7 @@ describe("FiberLspSdk", () => {
         it("refuses an open with cell deps that are not a list, writing and sending nothing", async () => {
             const h = await openingHarness();
             const deps = { outPoint: { txHash: new Uint8Array(32).fill(0x25), index: 2 }, depType: "code" };
-            await expect(h.sdk.openChannel(OPENING_AMOUNT, OPENING_USER_LOCK, signedWitnesses, deps as never)).rejects.toEqual(
+            await expect(h.sdk.openChannel("opening-1", OPENING_AMOUNT, OPENING_USER_LOCK, signedWitnesses, deps as never)).rejects.toEqual(
                 new TypeError("userLockCellDeps must be an array"),
             );
             expect(h.storage.ops).toEqual([]);
@@ -1287,7 +1299,7 @@ describe("FiberLspSdk", () => {
 
         it("refuses an open without a signer, writing and sending nothing", async () => {
             const h = await openingHarness();
-            await expect(h.sdk.openChannel(OPENING_AMOUNT, OPENING_USER_LOCK, undefined as never)).rejects.toEqual(
+            await expect(h.sdk.openChannel("opening-1", OPENING_AMOUNT, OPENING_USER_LOCK, undefined as never)).rejects.toEqual(
                 new TypeError("signFundingInputs must be a function"),
             );
             expect(h.storage.ops).toEqual([]);
@@ -1320,9 +1332,14 @@ describe("FiberLspSdk", () => {
                 shutdown_transaction_hash: null,
                 failure_detail: null,
             };
-            h.node.result({
-                channels: [listed, { ...listed, channel_id: CHANNEL_ID, state: { state_name: "Closed", state_flags: "COOPERATIVE" } }],
-            });
+            const closed = {
+                ...listed,
+                channel_id: CHANNEL_ID,
+                state: { state_name: "Closed", state_flags: "COOPERATIVE" },
+                shutdown_transaction_hash: `0x${"8c".repeat(32)}`,
+            };
+            h.node.result({ channels: [listed, closed] });
+            // The opening's reserve waits for the layout its first commitment pins.
             await expect(h.sdk.listChannels()).resolves.toStrictEqual([
                 {
                     channelId: OPENING_CHANNEL_ID,
@@ -1332,6 +1349,11 @@ describe("FiberLspSdk", () => {
                     offeredTlcBalanceShannons: "0",
                     receivedTlcBalanceShannons: "0",
                     hasRecord: true,
+                    localReservedCkbShannons: null,
+                    fundingTxHash: OPENING_SUBMIT_ANSWER.funding_tx_hash,
+                    closeTxHash: null,
+                    remoteCloseScript: OPENING_PEER_LOCK,
+                    closure: null,
                 },
                 {
                     channelId: CHANNEL_ID,
@@ -1341,6 +1363,11 @@ describe("FiberLspSdk", () => {
                     offeredTlcBalanceShannons: "0",
                     receivedTlcBalanceShannons: "0",
                     hasRecord: false,
+                    localReservedCkbShannons: null,
+                    fundingTxHash: null,
+                    closeTxHash: `0x${"8c".repeat(32)}`,
+                    remoteCloseScript: null,
+                    closure: "cooperative",
                 },
             ]);
             expect(h.node.calls().at(-1)).toEqual(LIST_CHANNELS_WITH_CLOSED_CALL);
@@ -1377,7 +1404,7 @@ describe("FiberLspSdk", () => {
             expect(h.node.calls().at(-1)).toEqual(LIST_CHANNELS_WITH_CLOSED_CALL);
         });
 
-        it("polls the channel step before the signing steps, announcing the opened channel ready and dropping its opening", async () => {
+        it("polls the channel step before the signing steps, announcing the opened channel ready and settling its opening", async () => {
             const h = await openingHarness();
             h.node.result(OPENING_ANSWER);
             await h.sdk.prepareChannelOpen(OPENING_AMOUNT, OPENING_USER_LOCK);
@@ -1394,7 +1421,10 @@ describe("FiberLspSdk", () => {
                 watchtowerStatusCall(OPENING_CHANNEL_ID),
             ]);
             expect(h.events).toStrictEqual([{ type: "CHANNEL_READY", channelId: OPENING_CHANNEL_ID }]);
-            expect(JSON.parse(h.storage.map.get("fiber-lsp-sdk:opening") ?? "null")).toEqual({ version: 1, opening: null });
+            expect(JSON.parse(h.storage.map.get("fiber-lsp-sdk:opening") ?? "null")).toMatchObject({
+                version: 2,
+                opening: { channelId: OPENING_CHANNEL_ID, outcome: { state: "ready" } },
+            });
         });
     });
 
@@ -1805,6 +1835,38 @@ describe("FiberLspSdk", () => {
         // With the two scripts of the opening and testnet's two cell deps, the device's fee at this rate is 100000001 shannons,
         // one past what a close's fee may take; with one cell dep, 92992425.
         const FEE_RATE = 189_393_942n;
+        const OPENING_RECORD_KEY = "fiber-lsp-sdk:channel:1791367200";
+
+        // Stands in for the first signed commitment, which pins the layout and which a prepared opening has yet to sign.
+        function pinLayout(storage: InMemorySignerStorage): void {
+            const record = JSON.parse(storage.map.get(OPENING_RECORD_KEY) ?? "null") as { pins: Record<string, unknown> };
+            storage.map.set(OPENING_RECORD_KEY, JSON.stringify({ ...record, pins: { ...record.pins, lockLayout: "fullPaymentHash" } }));
+        }
+
+        function readyListed(): Record<string, unknown> {
+            return {
+                channel_id: OPENING_CHANNEL_ID,
+                is_public: false,
+                is_acceptor: false,
+                is_one_way: false,
+                channel_outpoint: `${OPENING_SUBMIT_ANSWER.funding_tx_hash}00000000`,
+                pubkey: OPENING_LSP_PUBKEY,
+                funding_udt_type_script: null,
+                state: { state_name: "ChannelReady" },
+                local_balance: "0xe6f7cec00",
+                offered_tlc_balance: "0x0",
+                remote_balance: "0x44eaf9900",
+                received_tlc_balance: "0x0",
+                pending_tlcs: [],
+                latest_commitment_transaction_hash: `0x${"66".repeat(32)}`,
+                created_at: "0x19a4d4e6e00",
+                enabled: true,
+                tlc_expiry_delta: "0x5265c00",
+                tlc_fee_proportional_millionths: "0x3e8",
+                shutdown_transaction_hash: null,
+                failure_detail: null,
+            };
+        }
 
         async function openedHarness(network: FiberLspSdkOptions["network"]) {
             const storage = new InMemorySignerStorage();
@@ -1846,6 +1908,42 @@ describe("FiberLspSdk", () => {
             expect(error).toBeInstanceOf(SdkError);
             expect(error).toMatchObject({ code: "close_fee_too_high" });
             expect(h.node.calls()).toHaveLength(1);
+        });
+
+        it("estimates the close of a channel the facade opened over its own network, asking the node's open channels", async () => {
+            const h = await openedHarness("testnet");
+            pinLayout(h.storage);
+            h.node.result({ channels: [readyListed()] });
+            await expect(h.sdk.estimateChannelClose(OPENING_CHANNEL_ID)).resolves.toStrictEqual({
+                feeShannons: "528",
+                returnedShannons: "71999999472",
+            });
+            expect(h.node.calls().slice(1)).toEqual([{ method: "list_channels", params: {} }]);
+        });
+
+        it("estimates over the facade's network: one cell dep takes 37 bytes off the close", async () => {
+            const h = await openedHarness({ ...SDK_NETWORK_PRESETS.testnet, fundingLockCellDepsCount: 1 });
+            pinLayout(h.storage);
+            h.node.result({ channels: [readyListed()] });
+            await expect(h.sdk.estimateChannelClose(OPENING_CHANNEL_ID)).resolves.toStrictEqual({
+                feeShannons: "491",
+                returnedShannons: "71999999509",
+            });
+        });
+
+        it("refuses to estimate a channel the node lists as still opening, as channel_not_ready", async () => {
+            const h = await openedHarness("testnet");
+            h.node.result({
+                channels: [{ ...readyListed(), state: { state_name: "SigningCommitment", state_flags: "COMMITMENT_SIGNED_SENT" } }],
+            });
+            const error = await rejection(h.sdk.estimateChannelClose(OPENING_CHANNEL_ID));
+            expect(error).toEqual(
+                new SdkError(
+                    "channel_not_ready",
+                    `the node lists channel ${OPENING_CHANNEL_ID} as SigningCommitment: a cooperative close needs it ready`,
+                ),
+            );
+            expect(error).toMatchObject({ code: "channel_not_ready" });
         });
 
         it("sizes the device's fee over the facade's network: one cell dep sends the rate", async () => {

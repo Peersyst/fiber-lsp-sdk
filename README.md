@@ -22,24 +22,25 @@ These properties reflect the current specification and may evolve with it while 
 
 ## Modules
 
-| Module                           | Responsibility                                                                                                                                                                                                                                                                                                                       |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [`derivation`](./src/derivation) | Fiber key scheme port + SDK-owned derivations (channel seed, wallet identity key, hold invoice preimage, nonce seed)                                                                                                                                                                                                                 |
-| [`digest`](./src/digest)         | Rebuilds the four messages fiber signs, so the device never blind-signs; reads a watchtower spend's tx hash and settlement unlock; an opening's funding lock and channel id                                                                                                                                                          |
-| [`invoice`](./src/invoice)       | Fiber's invoice string, read and written bit for bit, so the device knows what it pays and what it asked for                                                                                                                                                                                                                         |
-| [`signer`](./src/signer)         | The entry of a signing request: the checks before the claim, the musig2 engine, the public material, the tenant identity, the hold invoice preimages, the watchtower's signature                                                                                                                                                     |
-| [`policy`](./src/policy)         | Policy engine + persisted per-channel records, and the watchtower's rules                                                                                                                                                                                                                                                            |
-| [`wire`](./src/wire)             | How fiber writes values in JSON, the readers that refuse anything else, and the writers that produce it                                                                                                                                                                                                                              |
-| [`protocol`](./src/protocol)     | Fiber's two signing statuses read strictly: the transition, its slot, the plaintext, the peer's evidence; the watchtower's spend                                                                                                                                                                                                     |
-| [`rpc`](./src/rpc)               | Typed fiber JSON-RPC client (Biscuit-authed)                                                                                                                                                                                                                                                                                         |
-| [`sdk`](./src/sdk)               | Public facade wiring the above: `FiberLspSdk`, its lifecycle, events and errors, the time index, the registration and the operator's client that makes it, the evidence, the channel opening and listing, the hold invoices and their cancel, the payments sent, the cooperative and the forced close, the poller and its five steps |
+| Module                           | Responsibility                                                                                                                                                                                                                                                                                                                                                               |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`derivation`](./src/derivation) | Fiber key scheme port + SDK-owned derivations (channel seed, wallet identity key, hold invoice preimage, nonce seed)                                                                                                                                                                                                                                                         |
+| [`digest`](./src/digest)         | Rebuilds the four messages fiber signs, so the device never blind-signs; reads a watchtower spend's tx hash and settlement unlock; an opening's funding lock and channel id                                                                                                                                                                                                  |
+| [`invoice`](./src/invoice)       | Fiber's invoice string, read and written bit for bit, so the device knows what it pays and what it asked for                                                                                                                                                                                                                                                                 |
+| [`signer`](./src/signer)         | The entry of a signing request: the checks before the claim, the musig2 engine, the public material, the tenant identity, the hold invoice preimages, the watchtower's signature                                                                                                                                                                                             |
+| [`policy`](./src/policy)         | Policy engine + persisted per-channel records, and the watchtower's rules                                                                                                                                                                                                                                                                                                    |
+| [`wire`](./src/wire)             | How fiber writes values in JSON, the readers that refuse anything else, and the writers that produce it                                                                                                                                                                                                                                                                      |
+| [`protocol`](./src/protocol)     | Fiber's two signing statuses read strictly: the transition, its slot, the plaintext, the peer's evidence; the watchtower's spend                                                                                                                                                                                                                                             |
+| [`rpc`](./src/rpc)               | Typed fiber JSON-RPC client (Biscuit-authed)                                                                                                                                                                                                                                                                                                                                 |
+| [`sdk`](./src/sdk)               | Public facade wiring the above: `FiberLspSdk`, its lifecycle, events and errors, the time index, the registration and the operator's client that makes it, the evidence, the durable channel opening and close and their reading, the listing and the close estimate, the hold invoices and their cancel, the payments sent, the forced close, the poller and its five steps |
 
 `derivation`, `digest`, `invoice`, `signer`, `policy`, `wire`, `protocol` and `rpc` are implemented; `sdk` has its core,
 construction, `connect`/`disconnect`, the events, the tenant's registration and token with the operator's side of it (the registration verified and registered through `LspOperatorClient`, the LSP's status checked), a channel's evidence, and the
-channel opening, checked against what was asked before anything is signed, with the listing of the node's channels,
+channel opening, checked against what was asked before anything is signed and kept under the host's key so a restart
+resumes it instead of opening a second channel, with the listing of the node's channels,
 and the hold invoices, each string checked against what was asked and each preimage released only once the device's
 channels hold the payment, with the cancel of an invoice not settled, and the payments sent, each invoice checked before its budget is approved and each outcome
-read back from the node, and the cooperative close, refused before the node is asked when its fee would exceed the bound the
+read back from the node, and the cooperative close, which a repeated ask settles and the device reads back and quotes, refused before the node is asked when its fee would exceed the bound the
 device signs under, and the forced close the host asks for. The public API is not settled yet. The upstream reference is the head of Fiber's hosted-LSP PR (nervosnetwork/fiber#1623, `d8dd6d28`), whose polled
 signing protocol the modules under the facade are being aligned to: `digest` and `policy` know both commitment-lock
 layouts, `rpc` writes the tenant API's forms, `invoice` reads the trampoline route hint every tenant invoice carries,
@@ -200,25 +201,28 @@ The user's lock funds the channel and is where the device's side of a close pays
 reserve included. The SDK checks and pins the node's answer before the host signs anything:
 
 ```js
-const channelId = await sdk.openChannel(amountShannons, userLock, async (unsignedFundingTx) => {
+// openingKey: the host's name for this opening, such as its deposit id; the same key resumes it or hands back its result
+const { channelId, fundingTxHash, fundingTx } = await sdk.openChannel(openingKey, amountShannons, userLock, async (unsignedFundingTx) => {
   // the host's signer checks what the inputs pay before it signs them, and resolves the witnesses alone: Uint8Array[]
   return wallet.signWitnesses(unsignedFundingTx);
 });
+const opening = await sdk.getChannelOpening(openingKey); // state: preparing, signing, submitted, ready, aborted or closed; signed
+await sdk.redeliverChannelOpening(openingKey); // submits the kept signed tx again, never signing: null when the key holds none
 // userLockCellDeps, the last argument of both forms, only for a lock whose cell deps are not among the chain's genesis scripts
 
 // or in two steps, the host signing in between
-const opening = await sdk.prepareChannelOpen(amountShannons, userLock); // channelId, unsignedFundingTx, openingContext
-await sdk.submitFundingTx(opening.channelId, await wallet.signInputs(opening.unsignedFundingTx)); // here the whole signed tx
+const prepared = await sdk.prepareChannelOpen(amountShannons, userLock); // channelId, fundingTxHash, unsignedFundingTx, openingContext
+await sdk.submitFundingTx(prepared.channelId, await wallet.signInputs(prepared.unsignedFundingTx)); // here the whole signed tx
 
 sdk.onEvent((event) => {
   if (event.type === "CHANNEL_READY") show(event.channelId);
-  if (event.type === "CHANNEL_CLOSED") hide(event.channelId); // an opening fiber aborted unfunded included
+  if (event.type === "CHANNEL_CLOSED") hide(event.channelId); // closure: cooperative, force, abandoned or aborted
 });
-const channels = await sdk.listChannels(); // channelId, state, the four balances, hasRecord
+const channels = await sdk.listChannels(); // channelId, state, the four balances, hasRecord, and null without a record or until known: localReservedCkbShannons, fundingTxHash, closeTxHash, remoteCloseScript, closure
 const balance = await sdk.getBalance(); // decimal shannons: the ready registered channels, offered TLCs taken out
 ```
 
-A retry with the same arguments resumes the opening the node still holds. A custom `network` object needs its
+A retry under the same key resumes the opening the node still holds, delivers again a tx the host already signed without asking for another signature, and hands back the result of one already settled, so a restart never opens a second channel; the same key with other arguments is `opening_key_conflict`, and a new opening while another key's signed one has not settled is `opening_in_flight`. The device runs its openings one at a time. A second submission of the same tx counts as delivered. `computeSdkChannelReserves(userLock)` gives the device's reserve on a channel that lock would fund under each commitment lock layout, `{ legacy, fullPaymentHash }`, for a host that quotes an opening before it is made: the node's first commitment picks one, and fiber opens a new channel under `fullPaymentHash`, the larger. A node that fails to build the funding tx once the LSP accepted it drops the opening as `funding_build_failed`, and an opening the LSP has not accepted when fiber's 30 s run out, such as one below its auto-accept floor, as `opening_not_accepted`; the next call opens a new one. A custom `network` object needs its
 `fundingLock` template beside its `commitmentLock`.
 
 ### Receiving a payment
@@ -296,9 +300,12 @@ sdk.onEvent((event) => {
 });
 
 await sdk.closeChannel(channelId); // or { feeRate: 2000n }, in shannons per 1000 bytes; fiber's minimum is the commitment's
+const close = await sdk.getChannelClosing(channelId); // state: requested, closing or closed, with closure and closeTxHash
 ```
 
-A close the peer starts is signed under the same checks. A `feeRate` whose fee would exceed what the device signs for
+Asking the close again while the node closes the channel settles too, so a host that lost the first answer can repeat it.
+
+`estimateChannelClose(channelId)` returns `{ feeShannons, returnedShannons }`, what that close costs the device and pays its lock, sending nothing; a channel the node does not list ready is `channel_not_ready`. A close the peer starts is signed under the same checks. A `feeRate` whose fee would exceed what the device signs for
 is refused (`close_fee_too_high`) before the node is asked.
 
 `forceCloseChannel` asks for a force close instead. The device signs nothing for it, so it needs no record of the channel,

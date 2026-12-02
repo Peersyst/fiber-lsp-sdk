@@ -16,18 +16,31 @@ export async function readSdkChannelEvidence(store: SignerStore, channelId: stri
 }
 
 /**
+ * Reads the record of a channel this device registered, with the index it is kept under.
+ * @param store The device's store.
+ * @param channelId The channel, under any name the node gave it.
+ * @returns The channel's index and record.
+ */
+export async function resolveSdkChannelRecord(
+    store: SignerStore,
+    channelId: string,
+): Promise<{ channelIndex: number; record: ChannelPolicyRecord }> {
+    assertWireHexBytes("channelId", channelId, HASH256_LENGTH);
+    const channelIndex = await store.resolveChannelIndex(channelId);
+    if (channelIndex === null) throw new SdkError("unknown_channel", unregisteredPolicyChannelMessage(channelId));
+    const record = await store.getChannelRecord(channelIndex);
+    if (record === null) throw missingPolicyRecord(channelId, channelIndex);
+    return { channelIndex, record };
+}
+
+/**
  * Reads the record of a channel this device registered, refusing any other as `unknown_channel`.
  * @param store The device's store.
  * @param channelId The channel, under any name the node gave it.
  * @returns The record.
  */
 export async function readSdkChannelRecord(store: SignerStore, channelId: string): Promise<ChannelPolicyRecord> {
-    assertWireHexBytes("channelId", channelId, HASH256_LENGTH);
-    const channelIndex = await store.resolveChannelIndex(channelId);
-    if (channelIndex === null) throw new SdkError("unknown_channel", unregisteredPolicyChannelMessage(channelId));
-    const record = await store.getChannelRecord(channelIndex);
-    if (record === null) throw missingPolicyRecord(channelId, channelIndex);
-    return record;
+    return (await resolveSdkChannelRecord(store, channelId)).record;
 }
 
 /**

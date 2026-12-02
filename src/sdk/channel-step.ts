@@ -3,6 +3,7 @@ import type { ActivityTracker } from "./activity";
 import type { PendingOpeningStore } from "./pending-opening";
 import type { PollRun, PollStep } from "./poller";
 import type { ActivityEntry, SdkEvent } from "./sdk.types";
+import { listedSdkChannelClosure } from "./channel-listing";
 import { answerEachPolled, deliverStepEvent } from "./utils";
 
 export type ChannelStepOptions = {
@@ -35,12 +36,13 @@ export function buildChannelStep(options: ChannelStepOptions): PollStep {
         if (stateName === "ChannelReady" && entry.status !== "ChannelReady") {
             deliverStepEvent(run, emit, { type: "CHANNEL_READY", channelId });
             if (run.abandoned) return;
-            await openings.clear(channelId);
+            await openings.settle(channelId, { state: "ready" });
             await activity.mark("channel", channelId, "ChannelReady");
         } else if (stateName === "Closed") {
-            deliverStepEvent(run, emit, { type: "CHANNEL_CLOSED", channelId });
+            const closure = listedSdkChannelClosure(channel.stateFlags);
+            deliverStepEvent(run, emit, { type: "CHANNEL_CLOSED", channelId, closure });
             if (run.abandoned) return;
-            await openings.clear(channelId);
+            await openings.settle(channelId, { state: "closed", closure });
             await activity.forget("channel", channelId);
         }
     };

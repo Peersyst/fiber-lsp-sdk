@@ -2,6 +2,7 @@ import { RpcError, RpcTransportError } from "../../../../src/rpc";
 import {
     assertSdkAnsweredHash,
     formatFiberHash256,
+    isAnyFiberRefusal,
     isFiberRefusal,
     isFiberRefusalByTemplate,
     isFiberRefusalUnderHash,
@@ -24,6 +25,47 @@ describe("isFiberRefusal", () => {
         ["nothing", undefined],
     ])("refuses %s", (_, error) => {
         expect(isFiberRefusal(error, ANSWER)).toBe(false);
+    });
+});
+
+describe("isAnyFiberRefusal", () => {
+    const ANSWERS = [
+        { code: -32000, messagePrefix: "Failed to build unsigned funding tx: " },
+        { code: -32000, message: "Timeout waiting for unsigned funding tx" },
+    ];
+
+    it.each<[string, string]>([
+        ["a prefix answer, whatever fiber writes after it", "Failed to build unsigned funding tx: Failed to build CKB tx: x"],
+        ["a prefix answer with nothing after it", "Failed to build unsigned funding tx: "],
+        ["a whole answer", "Timeout waiting for unsigned funding tx"],
+    ])("takes %s", (_, message) => {
+        expect(isAnyFiberRefusal(new RpcError("open_channel_with_external_funding", -32000, message), ANSWERS)).toBe(true);
+    });
+
+    it.each<[string, unknown]>([
+        ["a prefix cut short", new RpcError("open_channel_with_external_funding", -32000, "Failed to build unsigned funding tx")],
+        [
+            "a prefix not at the start",
+            new RpcError("open_channel_with_external_funding", -32000, " Failed to build unsigned funding tx: x"),
+        ],
+        [
+            "a whole answer with text past it",
+            new RpcError("open_channel_with_external_funding", -32000, "Timeout waiting for unsigned funding tx: x"),
+        ],
+        ["another code", new RpcError("open_channel_with_external_funding", -32603, "Failed to build unsigned funding tx: x")],
+        [
+            "an unknown outcome with the same message",
+            new RpcTransportError("open_channel_with_external_funding", "Failed to build unsigned funding tx: x"),
+        ],
+        ["nothing", undefined],
+    ])("refuses %s", (_, error) => {
+        expect(isAnyFiberRefusal(error, ANSWERS)).toBe(false);
+    });
+
+    it("refuses everything against no answer", () => {
+        expect(
+            isAnyFiberRefusal(new RpcError("open_channel_with_external_funding", -32000, "Timeout waiting for unsigned funding tx"), []),
+        ).toBe(false);
     });
 });
 

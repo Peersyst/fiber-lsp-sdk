@@ -1,4 +1,5 @@
 import type { DepType, ITimer, Script, ScriptTemplate, Transaction } from "../common";
+import type { CommitmentLockLayout } from "../digest";
 import type { InvoiceCurrency } from "../invoice";
 import type {
     IAsyncSignerStorage,
@@ -16,6 +17,7 @@ import type {
     IFetchLike,
     NewInvoiceParams,
     RegisterTenantParams,
+    RpcChannel,
     RpcChannelStateName,
     RpcInvoiceStatus,
     RpcPaymentStatus,
@@ -28,13 +30,19 @@ import type { PaymentHistory } from "./payment-history";
 import type { DeviceChannelList } from "./device-channels";
 import type { PendingOpeningStore } from "./pending-opening";
 import type { ActivityPoller } from "./poller";
+import type { TransactionWire } from "../wire";
 import type {
     ACTIVITY_KINDS,
+    CHANNEL_CLOSING_RECORD_VERSION,
     ACTIVITY_RECORD_VERSION,
     ALLOCATION_KINDS,
     DEVICE_CHANNELS_RECORD_VERSION,
     PAYMENT_HISTORY_RECORD_VERSION,
+    PENDING_OPENING_RECORD_V1,
     PENDING_OPENING_RECORD_VERSION,
+    SDK_CHANNEL_CLOSING_STATES,
+    SDK_CHANNEL_CLOSURES,
+    SDK_CHANNEL_OPENING_STATES,
     SDK_CHANNEL_STATES,
     SDK_ERROR_CODES,
     SDK_EVENT_TYPES,
@@ -132,7 +140,10 @@ type WatchtowerSigningEventPayload = {
 // Keyed by every event type, so one added to `SDK_EVENT_TYPES` alone fails to compile.
 type SdkEventPayloads = {
     CHANNEL_READY: { channelId: string };
-    CHANNEL_CLOSED: { channelId: string };
+    /**
+     * `closure` is `null` when the flags of fiber's `Closed` state name none, or more than one.
+     */
+    CHANNEL_CLOSED: { channelId: string; closure: SdkChannelClosure | null };
     /**
      * `feeShannons` is the fee fiber charged.
      */
@@ -265,10 +276,28 @@ export type PendingOpening = {
     userLock: string;
     userLockCellDeps?: PendingOpeningCellDep[];
     /**
+     * The host's key for `openChannel`; `null` for an opening `prepareChannelOpen` asked.
+     */
+    key: string | null;
+    /**
      * `null` until the node's answer passes the check.
      */
     channelId: string | null;
+    /**
+     * `0x`-prefixed lowercase hex, set with the channel, except on a keyless opening of the first version.
+     */
+    fundingTxHash: string | null;
+    /**
+     * Kept from the host's signature on, so a retry delivers the same tx without signing again.
+     */
+    signedFundingTx: TransactionWire | null;
+    /**
+     * Set once the node lists the channel ready or closed, and kept until another opening replaces it.
+     */
+    outcome: PendingOpeningOutcome | null;
 };
+
+export type PendingOpeningOutcome = { state: "ready" } | { state: "closed"; closure: SdkChannelClosure | null };
 
 /**
  * The tx hash in lowercase hex without the prefix, as the store keeps bytes.
@@ -283,6 +312,64 @@ export type PendingOpeningRecord = {
     opening: PendingOpening | null;
 };
 
+export type PendingOpeningRecordV1 = {
+    version: typeof PENDING_OPENING_RECORD_V1;
+    opening: Pick<PendingOpening, "channelIndex" | "fundedShannons" | "userLock" | "userLockCellDeps" | "channelId"> | null;
+};
+
+export type SdkOpenedChannel = {
+    channelId: string;
+    /**
+     * `0x`-prefixed lowercase hex.
+     */
+    fundingTxHash: string;
+    /**
+     * The signed funding tx the node took, a copy.
+     */
+    fundingTx: Transaction;
+};
+
+export type SdkChannelOpeningState = (typeof SDK_CHANNEL_OPENING_STATES)[number];
+
+export type SdkChannelOpeningStatus = {
+    /**
+     * `null` while `preparing`.
+     */
+    channelId: string | null;
+    fundingTxHash: string | null;
+    state: SdkChannelOpeningState;
+    /**
+     * Set for `aborted` and `closed`, when the node's flags name one.
+     */
+    closure: SdkChannelClosure | null;
+    /**
+     * Whether the device keeps the host's signed funding tx, which the node may hold from then on.
+     */
+    signed: boolean;
+};
+
+export type ChannelClosingRecord = {
+    version: typeof CHANNEL_CLOSING_RECORD_VERSION;
+    channelId: string;
+    requestedAtMs: number;
+};
+
+export type SdkChannelClosingState = (typeof SDK_CHANNEL_CLOSING_STATES)[number];
+
+export type SdkChannelClosingStatus = {
+    state: SdkChannelClosingState;
+    /**
+     * When this device asked the close; `null` for a close it never asked, such as the peer's.
+     */
+    requestedAtMs: number | null;
+    closure: SdkChannelClosure | null;
+    closeTxHash: string | null;
+    /**
+     * The device's balance plus its pinned reserve, before the close's fee; `null` while not closing or the reserve is unknown.
+     */
+    localSettledShannons: string | null;
+};
+
 export type DeviceChannelsRecord = {
     version: typeof DEVICE_CHANNELS_RECORD_VERSION;
     /**
@@ -292,6 +379,17 @@ export type DeviceChannelsRecord = {
 };
 
 export type SdkChannelState = (typeof SDK_CHANNEL_STATES)[number];
+
+export type SdkChannelClosure = (typeof SDK_CHANNEL_CLOSURES)[number];
+
+export type SdkChannelRegistration = {
+    channel: RpcChannel;
+    state: SdkChannelState;
+    /**
+     * `null` for a channel this device never registered.
+     */
+    channelIndex: number | null;
+};
 
 export type SdkChannelInfo = {
     channelId: string;
@@ -304,6 +402,26 @@ export type SdkChannelInfo = {
      * Whether this device registered the channel.
      */
     hasRecord: boolean;
+    /**
+     * The device's reserve under the lock layout its first commitment pinned; `null` without a record or before that commitment.
+     */
+    localReservedCkbShannons: string | null;
+    /**
+     * `0x`-prefixed lowercase hex of the tx the opening froze; `null` without a record or its funding cell.
+     */
+    fundingTxHash: string | null;
+    /**
+     * `0x`-prefixed lowercase hex of the closing tx, the commitment on a force close; `null` until fiber saw it confirmed.
+     */
+    closeTxHash: string | null;
+    /**
+     * The LSP's close script the opening pinned, a copy; `null` without a record or that pin.
+     */
+    remoteCloseScript: Script | null;
+    /**
+     * How fiber's flags say the channel closed; `null` while it is not closed, or when its flags name no single way.
+     */
+    closure: SdkChannelClosure | null;
 };
 
 /**
@@ -311,8 +429,28 @@ export type SdkChannelInfo = {
  */
 export type SdkChannelOpening = {
     channelId: string;
+    /**
+     * `0x`-prefixed lowercase hex: the hash the signed tx keeps, since CKB's covers no witness.
+     */
+    fundingTxHash: string;
     unsignedFundingTx: Transaction;
     openingContext: TenantChannelOpeningContext;
+};
+
+/**
+ * The device's reserve under each commitment lock layout, which the node's first commitment picks and no earlier answer states.
+ */
+export type SdkChannelReserves = Record<CommitmentLockLayout, string>;
+
+export type SdkChannelCloseEstimate = {
+    /**
+     * The device's fee on a close it starts at the channel's commitment fee rate, fiber's default.
+     */
+    feeShannons: string;
+    /**
+     * What that close pays the device's lock at least: its balance less its offered TLCs, plus its reserve, less the fee.
+     */
+    returnedShannons: string;
 };
 
 /**
@@ -381,6 +519,11 @@ export type SdkCloseOptions = {
      * The device's own, in shannons per kilobyte; defaults to the channel's commitment fee rate, which fiber refuses to go below.
      */
     feeRate?: bigint;
+};
+
+export type SdkCloseFee = {
+    closeScript: Script;
+    feeShannons: bigint;
 };
 
 export type SdkPayment = {
@@ -479,6 +622,7 @@ export type SdkContext = {
     network: SdkNetworkConfig;
     lspPubkey: Uint8Array;
     now: () => number;
+    timer: ITimer;
     store: SignerStore;
     identity: TenantIdentity;
     preimages: HoldInvoicePreimages;
