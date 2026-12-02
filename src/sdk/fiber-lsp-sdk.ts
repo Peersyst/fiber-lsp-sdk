@@ -19,10 +19,12 @@ import { ActivityTracker } from "./activity";
 import { DeviceChannelList } from "./device-channels";
 import { IndexAllocator } from "./allocator";
 import { getSdkBalance } from "./balance-query";
-import { closeSdkChannel, forceCloseSdkChannel } from "./channel-closing";
+import { estimateSdkChannelClose } from "./channel-close-estimating";
+import { closeSdkChannel, forceCloseSdkChannel, readSdkChannelClosing } from "./channel-closing";
 import { readSdkChannelEvidence } from "./channel-evidence";
 import { listSdkChannels } from "./channel-listing";
-import { openSdkChannel, prepareSdkChannelOpen, submitSdkFundingTx } from "./channel-opening";
+import { openSdkChannel, prepareSdkChannelOpen, redeliverSdkChannelOpening, submitSdkFundingTx } from "./channel-opening";
+import { readSdkChannelOpening } from "./channel-opening-status";
 import { buildChannelStep } from "./channel-step";
 import { cancelSdkInvoice } from "./invoice-cancelling";
 import { createSdkInvoice } from "./invoice-creation";
@@ -38,9 +40,12 @@ import { DEFAULT_POLL_INTERVAL_MS, POLL_STEP_TIMEOUT_MS } from "./sdk.constants"
 import { buildChannelSigningStep } from "./signing-step";
 import type {
     FiberLspSdkOptions,
+    SdkChannelCloseEstimate,
     SdkChannelEvidence,
+    SdkChannelClosingStatus,
     SdkChannelInfo,
     SdkChannelOpening,
+    SdkChannelOpeningStatus,
     SdkCloseOptions,
     SdkContext,
     SdkEvent,
@@ -56,6 +61,7 @@ import type {
     SdkTenantRegistrationRequest,
     SdkTransferOptions,
     SdkWatchtowerOptions,
+    SdkOpenedChannel,
 } from "./sdk.types";
 import { resolveSdkNetwork, runtimeTimer } from "./utils";
 import { buildWatchtowerSigningStep } from "./watchtower-step";
@@ -126,6 +132,7 @@ export class FiberLspSdk {
             network,
             lspPubkey: Uint8Array.from(options.lspPubkey),
             now,
+            timer,
             store,
             identity: new TenantIdentity(masterSeed),
             preimages,
@@ -223,30 +230,68 @@ export class FiberLspSdk {
     }
 
     /**
-     * Opens a channel to the LSP in one call, the host's signer signing the funding inputs in between.
+     * Opens a channel to the LSP in one call under the host's key; a retry with it resumes the opening or returns its result.
+     * @param openingKey The host's key for this opening, 1 to 128 characters: the same key with other arguments is `opening_key_conflict`.
      * @param amountShannons What the user pays in, reserve included, in decimal shannons.
      * @param userLock The lock that funds the channel and that the device's side of a close pays to.
      * @param signFundingInputs The host's signer, which checks what the inputs pay before signing them and resolves the witnesses.
      * @param userLockCellDeps The cell deps the node needs to spend the user's lock, when the chain's defaults lack them.
-     * @returns The channel id, once the node took the signed tx.
+     * @returns The channel, its funding tx's hash and the signed tx, once the node took it; `getChannelOpening` tells how it ends.
      */
     openChannel(
+        openingKey: string,
         amountShannons: string,
         userLock: Script,
         signFundingInputs: SdkSignFundingInputs,
         userLockCellDeps?: CellDep[],
-    ): Promise<string> {
-        return openSdkChannel(this.context, amountShannons, userLock, signFundingInputs, userLockCellDeps);
+    ): Promise<SdkOpenedChannel> {
+        return openSdkChannel(this.context, openingKey, amountShannons, userLock, signFundingInputs, userLockCellDeps);
     }
 
     /**
-     * Asks the node to close a channel cooperatively once the device's fee on it is one it signs; `CHANNEL_CLOSED` tells when it closed.
+     * Delivers again the signed funding tx kept under the host's key, never signing and never starting an opening.
+     * @param openingKey The host's key.
+     * @returns The channel, its funding tx's hash and the signed tx, or `null` when the key holds no signed opening.
+     */
+    redeliverChannelOpening(openingKey: string): Promise<SdkOpenedChannel | null> {
+        return redeliverSdkChannelOpening(this.context, openingKey);
+    }
+
+    /**
+     * Reads where the opening under the host's key stands, asking the node while it has not settled.
+     * @param openingKey The host's key.
+     * @returns The opening, or `null` when the device holds none under the key.
+     */
+    getChannelOpening(openingKey: string): Promise<SdkChannelOpeningStatus | null> {
+        return readSdkChannelOpening(this.context, openingKey);
+    }
+
+    /**
+     * Asks the node to close a channel cooperatively at a fee the device signs; asked again, it settles while the node closes it.
      * @param channelId The channel, under any name the node gave it.
      * @param options The device's fee rate, the channel's commitment fee rate by default.
-     * @returns Settles once the node took the request.
+     * @returns Settles once the node took the request, or lists the channel closing or closed.
      */
     closeChannel(channelId: string, options?: SdkCloseOptions): Promise<void> {
         return closeSdkChannel(this.context, channelId, options);
+    }
+
+    /**
+     * Reads where a channel's close stands, whoever started it.
+     * @param channelId The channel, under any name the node gave it.
+     * @returns The close, or `null` when the node lists it neither closing nor closed and the device never asked it.
+     */
+    getChannelClosing(channelId: string): Promise<SdkChannelClosingStatus | null> {
+        return readSdkChannelClosing(this.context, channelId);
+    }
+
+    /**
+     * Estimates a cooperative close of the channel at fiber's default fee rate, sending nothing.
+     * @param channelId The channel, under any name the node gave it.
+     * @returns The device's fee on the close and what the close pays the user's lock at least, exactly once no TLC is in flight.
+     */
+    estimateChannelClose(channelId: string): Promise<SdkChannelCloseEstimate> {
+        return estimateSdkChannelClose(this.context, channelId);
     }
 
     /**

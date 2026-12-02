@@ -1,8 +1,8 @@
 import { equalBytes } from "@noble/curves/utils.js";
 import { keyAggExport, keyAggregate } from "@scure/btc-signer/musig2.js";
 import { assertCompressedPoint, assertUnsignedBigInt, compareBytes, uint128Le } from "../../common";
-import { MAX_CAPACITY_SHANNONS } from "../digest.constants";
-import type { CommitmentTxInput } from "../digest.types";
+import { COMMITMENT_LOCK_LAYOUTS, MAX_CAPACITY_SHANNONS } from "../digest.constants";
+import type { CommitmentLockLayout, CommitmentTxInput } from "../digest.types";
 
 export type CommitmentCellValue = {
     capacityShannons: bigint;
@@ -11,6 +11,15 @@ export type CommitmentCellValue = {
      */
     data: Uint8Array;
 };
+
+/**
+ * Reads a name as a commitment lock layout.
+ * @param name The name, if any.
+ * @returns The layout, or `null` for an absent or unknown name.
+ */
+export function findCommitmentLockLayout(name: string | undefined): CommitmentLockLayout | null {
+    return COMMITMENT_LOCK_LAYOUTS.find((layout) => layout === name) ?? null;
+}
 
 /**
  * Aggregates two pubkeys in the order given into the x-only key fiber bakes into lock args.

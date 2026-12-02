@@ -21,9 +21,16 @@ const PAYMENT_HASH = "ab".repeat(32);
 const LOCK = { codeHash: new Uint8Array(32).fill(0x9b), hashType: "type", args: new Uint8Array(20).fill(0x11) } as const;
 const ONLY_PENDING_CALL: SentCall = { method: "list_channels", params: { only_pending: true } };
 const READY = { state_name: "ChannelReady" };
+const FUNDING_TX_HASH = `0x${"33".repeat(32)}`;
 const AWAITING_READY = { state_name: "AwaitingChannelReady", state_flags: "OUR_CHANNEL_READY" };
 const ABORTED = { state_name: "Closed", state_flags: "FUNDING_ABORTED" };
 const COOPERATIVE = { state_name: "Closed", state_flags: "COOPERATIVE" };
+const V1_OPENING = {
+    channelIndex: 1_790_812_800,
+    fundedShannons: "10000000000",
+    userLock: `49000000100000003000000031000000${"9b".repeat(32)}0114000000${"11".repeat(20)}`,
+    channelId: CHANNEL_ID,
+};
 
 type Harness = {
     node: ScriptedNode;
@@ -59,7 +66,7 @@ async function watching(h: Harness, ...channelIds: string[]): Promise<void> {
 
 async function pendingFor(h: Harness, channelId: string): Promise<void> {
     await h.openings.write(1_790_812_800, "10000000000", LOCK);
-    await h.openings.setChannelId(1_790_812_800, channelId);
+    await h.openings.setChannelId(1_790_812_800, channelId, FUNDING_TX_HASH);
 }
 
 async function channelsOf(h: Harness): Promise<Record<string, { status: string | null }>> {
@@ -121,15 +128,15 @@ describe("buildChannelStep", () => {
             expect(writes(h.storage)).toEqual([]);
         });
 
-        it("emits, then drops its pending opening, then records it", async () => {
+        it("emits, then settles its pending opening as ready, then records it", async () => {
             const order: string[] = [];
             const h = harness((event) => order.push(event.type));
             await watching(h, CHANNEL_ID);
             await pendingFor(h, CHANNEL_ID);
-            const clear = h.openings.clear.bind(h.openings);
-            jest.spyOn(h.openings, "clear").mockImplementation(async (channelId) => {
-                order.push("clear");
-                return clear(channelId);
+            const settle = h.openings.settle.bind(h.openings);
+            jest.spyOn(h.openings, "settle").mockImplementation(async (...args) => {
+                order.push("settle");
+                return settle(...args);
             });
             const mark = h.activity.mark.bind(h.activity);
             jest.spyOn(h.activity, "mark").mockImplementation(async (...args) => {
@@ -138,26 +145,29 @@ describe("buildChannelStep", () => {
             });
             h.node.result(listing([CHANNEL_ID, READY]));
             await h.step(live());
-            expect(order).toEqual(["CHANNEL_READY", "clear", "mark"]);
-            await expect(h.openings.read()).resolves.toBeNull();
+            expect(order).toEqual(["CHANNEL_READY", "settle", "mark"]);
+            await expect(h.openings.read()).resolves.toMatchObject({ channelId: CHANNEL_ID, outcome: { state: "ready" } });
         });
     });
 
     describe("a channel that closed", () => {
         it.each([
-            "COOPERATIVE",
-            "UNCOOPERATIVE_LOCAL",
-            "UNCOOPERATIVE_REMOTE",
-            "ABANDONED",
-            "FUNDING_ABORTED",
-            "UNCOOPERATIVE_LOCAL|WAITING_ONCHAIN_SETTLEMENT",
-        ])("emits CHANNEL_CLOSED for %s, then stops watching it", async (flags) => {
+            ["COOPERATIVE", "cooperative"],
+            ["UNCOOPERATIVE_LOCAL", "force"],
+            ["UNCOOPERATIVE_REMOTE", "force"],
+            ["ABANDONED", "abandoned"],
+            ["FUNDING_ABORTED", "aborted"],
+            ["UNCOOPERATIVE_LOCAL|WAITING_ONCHAIN_SETTLEMENT", "force"],
+            ["WAITING_ONCHAIN_SETTLEMENT", null],
+            ["COOPERATIVE|UNCOOPERATIVE_LOCAL", null],
+            ["COOPERATIVE|SOME_FUTURE_FLAG", "cooperative"],
+        ])("emits CHANNEL_CLOSED for %s with its closure, then stops watching it", async (flags, closure) => {
             const h = harness();
             await watching(h, CHANNEL_ID);
             h.node.result(listing([CHANNEL_ID, { state_name: "Closed", state_flags: flags }]));
             await h.step(live());
             expect(h.node.calls()).toEqual([LIST_CHANNELS_WITH_CLOSED_CALL]);
-            expect(h.events).toStrictEqual([{ type: "CHANNEL_CLOSED", channelId: CHANNEL_ID }]);
+            expect(h.events).toStrictEqual([{ type: "CHANNEL_CLOSED", channelId: CHANNEL_ID, closure }]);
             expect(await channelsOf(h)).toStrictEqual({});
         });
 
@@ -169,20 +179,20 @@ describe("buildChannelStep", () => {
             await h.step(live());
             expect(h.events).toStrictEqual([
                 { type: "CHANNEL_READY", channelId: CHANNEL_ID },
-                { type: "CHANNEL_CLOSED", channelId: CHANNEL_ID },
+                { type: "CHANNEL_CLOSED", channelId: CHANNEL_ID, closure: "cooperative" },
             ]);
             expect(await channelsOf(h)).toStrictEqual({});
         });
 
-        it("emits, then drops its pending opening, then stops watching it", async () => {
+        it("emits, then settles its pending opening with the closure, then stops watching it", async () => {
             const order: string[] = [];
             const h = harness((event) => order.push(event.type));
             await watching(h, CHANNEL_ID);
             await pendingFor(h, CHANNEL_ID);
-            const clear = h.openings.clear.bind(h.openings);
-            jest.spyOn(h.openings, "clear").mockImplementation(async (channelId) => {
-                order.push("clear");
-                return clear(channelId);
+            const settle = h.openings.settle.bind(h.openings);
+            jest.spyOn(h.openings, "settle").mockImplementation(async (...args) => {
+                order.push("settle");
+                return settle(...args);
             });
             const forget = h.activity.forget.bind(h.activity);
             jest.spyOn(h.activity, "forget").mockImplementation(async (...args) => {
@@ -191,8 +201,11 @@ describe("buildChannelStep", () => {
             });
             h.node.result(listing([CHANNEL_ID, ABORTED]));
             await h.step(live());
-            expect(order).toEqual(["CHANNEL_CLOSED", "clear", "forget"]);
-            await expect(h.openings.read()).resolves.toBeNull();
+            expect(order).toEqual(["CHANNEL_CLOSED", "settle", "forget"]);
+            await expect(h.openings.read()).resolves.toMatchObject({
+                channelId: CHANNEL_ID,
+                outcome: { state: "closed", closure: "aborted" },
+            });
         });
     });
 
@@ -240,9 +253,9 @@ describe("buildChannelStep", () => {
             h.node.result(listing()).result(listing([CHANNEL_ID, ABORTED]));
             await h.step(live());
             expect(h.node.calls()).toEqual([LIST_CHANNELS_WITH_CLOSED_CALL, ONLY_PENDING_CALL]);
-            expect(h.events).toStrictEqual([{ type: "CHANNEL_CLOSED", channelId: CHANNEL_ID }]);
+            expect(h.events).toStrictEqual([{ type: "CHANNEL_CLOSED", channelId: CHANNEL_ID, closure: "aborted" }]);
             expect(await channelsOf(h)).toStrictEqual({});
-            await expect(h.openings.read()).resolves.toBeNull();
+            await expect(h.openings.read()).resolves.toMatchObject({ outcome: { state: "closed", closure: "aborted" } });
         });
 
         it("reads the pending channels once for every channel left out, after settling the listed ones", async () => {
@@ -254,8 +267,8 @@ describe("buildChannelStep", () => {
             expect(h.node.calls()).toEqual([LIST_CHANNELS_WITH_CLOSED_CALL, ONLY_PENDING_CALL]);
             expect(h.events).toStrictEqual([
                 { type: "CHANNEL_READY", channelId: third },
-                { type: "CHANNEL_CLOSED", channelId: OTHER_ID },
-                { type: "CHANNEL_CLOSED", channelId: CHANNEL_ID },
+                { type: "CHANNEL_CLOSED", channelId: OTHER_ID, closure: "aborted" },
+                { type: "CHANNEL_CLOSED", channelId: CHANNEL_ID, closure: "aborted" },
             ]);
             expect(await channelsOf(h)).toStrictEqual({ [third]: { status: "ChannelReady" } });
         });
@@ -295,7 +308,7 @@ describe("buildChannelStep", () => {
             await h.step(live());
             expect(h.events).toStrictEqual([
                 { type: "CHANNEL_READY", channelId: CHANNEL_ID },
-                { type: "CHANNEL_CLOSED", channelId: OTHER_ID },
+                { type: "CHANNEL_CLOSED", channelId: OTHER_ID, closure: "aborted" },
             ]);
         });
     });
@@ -333,6 +346,36 @@ describe("buildChannelStep", () => {
             h.node.result(listing([CHANNEL_ID, AWAITING_READY]));
             await h.step(live());
             await expect(h.openings.read()).resolves.toMatchObject({ channelId: CHANNEL_ID });
+        });
+
+        it("of the first version, naming its channel, is settled ready once and the channel recorded", async () => {
+            const h = harness();
+            await watching(h, CHANNEL_ID);
+            h.storage.map.set(OPENING_KEY, JSON.stringify({ version: 1, opening: V1_OPENING }));
+            h.node.result(listing([CHANNEL_ID, READY])).result(listing([CHANNEL_ID, READY]));
+            await h.step(live());
+            await h.step(live());
+            expect(h.events).toEqual([{ type: "CHANNEL_READY", channelId: CHANNEL_ID }]);
+            await expect(h.openings.read()).resolves.toMatchObject({
+                channelId: CHANNEL_ID,
+                fundingTxHash: null,
+                outcome: { state: "ready" },
+            });
+            expect(await channelsOf(h)).toEqual({ [CHANNEL_ID]: { status: "ChannelReady" } });
+        });
+
+        it("of the first version, naming its channel, is settled closed and the channel forgotten", async () => {
+            const h = harness();
+            await watching(h, CHANNEL_ID);
+            h.storage.map.set(OPENING_KEY, JSON.stringify({ version: 1, opening: V1_OPENING }));
+            h.node.result(listing([CHANNEL_ID, COOPERATIVE]));
+            await h.step(live());
+            await expect(h.openings.read()).resolves.toMatchObject({
+                channelId: CHANNEL_ID,
+                fundingTxHash: null,
+                outcome: { state: "closed", closure: "cooperative" },
+            });
+            expect(await channelsOf(h)).toEqual({});
         });
 
         it("is kept while it names no channel yet", async () => {
@@ -401,7 +444,7 @@ describe("buildChannelStep", () => {
             expect(summarized(h.events)).toStrictEqual([
                 { type: "CHANNEL_READY", channelId: CHANNEL_ID },
                 pollFailedEvent(`the channel poll of ${CHANNEL_ID} failed: storage is full`, expect.any(TypeError)),
-                { type: "CHANNEL_CLOSED", channelId: OTHER_ID },
+                { type: "CHANNEL_CLOSED", channelId: OTHER_ID, closure: "cooperative" },
             ]);
             expect(await channelsOf(h)).toStrictEqual({ [CHANNEL_ID]: { status: null } });
         });
@@ -420,11 +463,11 @@ describe("buildChannelStep", () => {
         it("reports a pending opening it cannot read as poll_failed naming the channel, recording nothing", async () => {
             const h = harness();
             await watching(h, CHANNEL_ID);
-            h.storage.map.set(OPENING_KEY, '{"version":2,"opening":null}');
+            h.storage.map.set(OPENING_KEY, '{"version":3,"opening":null}');
             h.node.result(listing([CHANNEL_ID, COOPERATIVE]));
             await h.step(live());
             expect(summarized(h.events)).toStrictEqual([
-                { type: "CHANNEL_CLOSED", channelId: CHANNEL_ID },
+                { type: "CHANNEL_CLOSED", channelId: CHANNEL_ID, closure: "cooperative" },
                 pollFailedEvent(
                     `the channel poll of ${CHANNEL_ID} failed: stored value at ${OPENING_KEY} is not a pending opening record`,
                     expect.any(TypeError),
@@ -445,7 +488,7 @@ describe("buildChannelStep", () => {
             await expect(h.step(live())).resolves.toBeUndefined();
             expect(h.events.map((event) => event.type)).toEqual(["CHANNEL_READY", "CHANNEL_CLOSED"]);
             expect(await channelsOf(h)).toStrictEqual({ [CHANNEL_ID]: { status: "ChannelReady" } });
-            await expect(h.openings.read()).resolves.toBeNull();
+            await expect(h.openings.read()).resolves.toMatchObject({ outcome: { state: "ready" } });
         });
     });
 
@@ -493,7 +536,7 @@ describe("buildChannelStep", () => {
                 { type: "CHANNEL_READY", channelId: CHANNEL_ID },
             ]);
             expect(await channelsOf(h)).toStrictEqual({ [CHANNEL_ID]: { status: "ChannelReady" } });
-            await expect(h.openings.read()).resolves.toBeNull();
+            await expect(h.openings.read()).resolves.toMatchObject({ outcome: { state: "ready" } });
         });
 
         it("keeps watching a closed channel once abandoned by its own event, and emits it again on the next tick", async () => {
@@ -508,11 +551,11 @@ describe("buildChannelStep", () => {
             expect(await channelsOf(h)).toStrictEqual({ [CHANNEL_ID]: { status: null } });
             await h.step(live());
             expect(h.events).toStrictEqual([
-                { type: "CHANNEL_CLOSED", channelId: CHANNEL_ID },
-                { type: "CHANNEL_CLOSED", channelId: CHANNEL_ID },
+                { type: "CHANNEL_CLOSED", channelId: CHANNEL_ID, closure: "cooperative" },
+                { type: "CHANNEL_CLOSED", channelId: CHANNEL_ID, closure: "cooperative" },
             ]);
             expect(await channelsOf(h)).toStrictEqual({});
-            await expect(h.openings.read()).resolves.toBeNull();
+            await expect(h.openings.read()).resolves.toMatchObject({ outcome: { state: "closed", closure: "cooperative" } });
         });
 
         it("reads no pending channels once abandoned while settling the listed ones", async () => {

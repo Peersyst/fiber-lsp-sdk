@@ -12,18 +12,24 @@ import {
     IndexAllocator,
     PendingOpeningStore,
     SDK_NETWORK_PRESETS,
+    SDK_OPENING_ACCEPT_RECHECK_MS,
     SdkError,
     buildChannelSigningStep,
     buildWatchtowerSigningStep,
+    computeSdkChannelReserves,
     openSdkChannel,
     prepareSdkChannelOpen,
+    redeliverSdkChannelOpening,
     submitSdkFundingTx,
 } from "../../../src/sdk";
 import { SignerDispatch } from "../../../src/signer";
+import { TimerMock } from "../../mocks/common";
 import { InMemorySignerStorage } from "../../mocks/policy";
 import type { SentCall } from "../../mocks/rpc";
 import { ScriptedNode } from "../../mocks/rpc";
+import { flush } from "../../utils/flush";
 import { asRecord } from "../../utils/json-shape";
+import { refusalOf } from "../../utils/refusal";
 import { rejection } from "../../utils/rejection";
 import { signingStatusCall } from "../../utils/rpc-answers";
 import { live } from "../../utils/step-run";
@@ -209,6 +215,7 @@ const UNSIGNED_TX: Transaction = {
 
 const OPENING: SdkChannelOpening = {
     channelId: CHANNEL_ID,
+    fundingTxHash: `0x${FUNDING_TX_HASH}`,
     unsignedFundingTx: UNSIGNED_TX,
     openingContext: {
         remoteFundingKey: hexToBytes(PEER_FUNDING_PUBKEY),
@@ -224,6 +231,7 @@ const OPENING: SdkChannelOpening = {
 };
 
 const SIGNED_TX: Transaction = { ...UNSIGNED_TX, witnesses: [hexToBytes(SIGNED_WITNESS.slice(2)), hexToBytes(SIGNED_WITNESS.slice(2))] };
+const SIGNED_TX_WIRE = { ...UNSIGNED_TX_WIRE, witnesses: [SIGNED_WITNESS, SIGNED_WITNESS] };
 
 const SUBMIT_CALL: SentCall = {
     method: "submit_signed_funding_tx",
@@ -231,6 +239,11 @@ const SUBMIT_CALL: SentCall = {
 };
 const SUBMIT_ANSWER = { channel_id: CHANNEL_ID, funding_tx_hash: `0x${FUNDING_TX_HASH}` };
 const ONLY_PENDING_CALL: SentCall = { method: "list_channels", params: { only_pending: true } };
+const INTERRUPTION = "tenant opening interrupted; retry the same request: timeout";
+// tenantTemporaryChannelId(DEVICE_TLC_BASE_PUBKEY), computed apart from the SDK.
+const TEMPORARY_ID = "0x430b1784c55c59a553ef3819657e979dbf790314a562e82126a08b001536087b";
+// `NegotiatingFunding(OUR_INIT_SENT)` as `list_channels` writes it.
+const UNACCEPTED = { state_name: "NegotiatingFunding", state_flags: "OUR_INIT_SENT|INIT_SENT" };
 const OPENING_STATE = { state_name: "NegotiatingFunding", state_flags: "AWAITING_EXTERNAL_FUNDING" };
 const ABORTED = { state_name: "Closed", state_flags: "FUNDING_ABORTED" };
 
@@ -255,6 +268,7 @@ type Harness = {
     store: SignerStore;
     policy: PolicyEngine;
     node: ScriptedNode;
+    timer: TimerMock;
     options: SdkChannelOpeningOptions;
 };
 
@@ -263,9 +277,11 @@ function harness(): Harness {
     const store = new SignerStore(storage);
     const policy = new PolicyEngine(store);
     const node = new ScriptedNode();
+    const timer = new TimerMock();
     const options: SdkChannelOpeningOptions = {
         network: SDK_NETWORK_PRESETS.testnet,
         lspPubkey: hexToBytes(LSP_PUBKEY),
+        timer,
         store,
         rpc: new FiberRpcClient({ url: URL, fetch: node.fetch }),
         policy,
@@ -281,17 +297,51 @@ function harness(): Harness {
         channels: new DeviceChannelList(store),
         openings: new PendingOpeningStore(store),
     };
-    return { storage, store, policy, node, options };
+    return { storage, store, policy, node, timer, options };
 }
 
-function pendingOf(channelIndex: number, channelId: string | null, fundedShannons: string = AMOUNT): unknown {
-    return { version: 1, opening: { channelIndex, fundedShannons, userLock: USER_LOCK_HEX, channelId } };
+async function rechecked(h: Harness, call: Promise<unknown>): Promise<unknown> {
+    const outcome = rejection(call);
+    await flush();
+    h.timer.advance(SDK_OPENING_ACCEPT_RECHECK_MS);
+    return outcome;
+}
+
+function fundingTxHashOf(channelId: string | null): unknown {
+    if (channelId === null) return null;
+    return channelId === CHANNEL_ID ? `0x${FUNDING_TX_HASH}` : expect.stringMatching(/^0x[0-9a-f]{64}$/);
+}
+
+function pendingOf(channelIndex: number, channelId: string | null, fundedShannons: string = AMOUNT, key: string | null = null): unknown {
+    return {
+        version: 2,
+        opening: {
+            channelIndex,
+            fundedShannons,
+            userLock: USER_LOCK_HEX,
+            key,
+            channelId,
+            fundingTxHash: fundingTxHashOf(channelId),
+            signedFundingTx: null,
+            outcome: null,
+        },
+    };
 }
 
 function pendingWithDepsOf(channelIndex: number, channelId: string | null): unknown {
     return {
-        version: 1,
-        opening: { channelIndex, fundedShannons: AMOUNT, userLock: USER_LOCK_HEX, userLockCellDeps: CELL_DEPS_STORED, channelId },
+        version: 2,
+        opening: {
+            channelIndex,
+            fundedShannons: AMOUNT,
+            userLock: USER_LOCK_HEX,
+            userLockCellDeps: CELL_DEPS_STORED,
+            key: null,
+            channelId,
+            fundingTxHash: fundingTxHashOf(channelId),
+            signedFundingTx: null,
+            outcome: null,
+        },
     };
 }
 
@@ -316,6 +366,10 @@ function seeded(opening: unknown): Harness {
     h.storage.map.set(OPENING_KEY, JSON.stringify(opening));
     h.storage.map.set(ALLOCATOR_KEY, JSON.stringify(INDEX));
     return h;
+}
+
+function sentAfterTheFirstCall(h: Harness): SentCall[] {
+    return h.node.calls().slice(2);
 }
 
 function openCall(params: unknown = OPEN_PARAMS): SentCall {
@@ -360,7 +414,7 @@ describe("prepareSdkChannelOpen", () => {
         expect(await h.store.resolveChannelIndex(CHANNEL_ID)).toBeNull();
     });
 
-    it("hands back the node's channel id, unsigned funding tx and opening context", async () => {
+    it("hands back the node's channel id, the hash of the tx it froze, which the pins and the submission hold, the tx and the context", async () => {
         const h = harness();
         h.node.result(OPEN_ANSWER);
         await expect(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK)).resolves.toStrictEqual(OPENING);
@@ -475,7 +529,7 @@ describe("prepareSdkChannelOpen", () => {
 
         it("keeps it through an interruption fiber answers as an error, and the next call resends the identical request", async () => {
             const h = harness();
-            h.node.error(-32000, "tenant opening interrupted; retry the same request: Timeout");
+            h.node.error(-32000, "tenant opening interrupted; retry the same request: Timeout").result({ channels: [] });
             const error = await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
             expect(error).toBeInstanceOf(RpcError);
             expect(error).toMatchObject({
@@ -486,7 +540,7 @@ describe("prepareSdkChannelOpen", () => {
             expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, null));
             h.node.result(OPEN_ANSWER);
             await expect(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK)).resolves.toStrictEqual(OPENING);
-            expect(h.node.calls()).toEqual([openCall(), openCall()]);
+            expect(h.node.calls()).toEqual([openCall(), ONLY_PENDING_CALL, openCall()]);
             expect(writes(h.storage).filter((key) => key === ALLOCATOR_KEY)).toHaveLength(1);
         });
 
@@ -500,6 +554,232 @@ describe("prepareSdkChannelOpen", () => {
             h.node.error(-32000, message);
             expect(await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK))).toMatchObject({ code: -32000, message });
             expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, null));
+        });
+
+        // Fiber's answers to a failed funding build, the first two as the devnet wrote them.
+        it.each<[string, string]>([
+            [
+                "the balancer's want of capacity",
+                "Failed to build unsigned funding tx: Failed to build CKB tx: balance capacity error: `capacity not enough: `need more capacity, value=300.00000819``",
+            ],
+            [
+                "the balancer's change cell under a cell's capacity",
+                "Failed to build unsigned funding tx: Failed to build CKB tx: balance capacity error: `capacity not enough: `can not create change cell, left capacity=29.99999645``",
+            ],
+            ["an empty build", "Failed to build unsigned funding tx: empty result"],
+            [
+                "a collaboration that never started",
+                `Failed to start external funding tx collaboration: Channel not found error: Hash256(${CHANNEL_ID})`,
+            ],
+            ["the chain actor's lost reply", "Channel recv error: channel closed"],
+            ["the chain actor's timeout", "Timeout waiting for unsigned funding tx"],
+        ])(
+            "drops it as funding_build_failed when the node could not build the funding tx, %s, the next call under a fresh index",
+            async (_, message) => {
+                const h = harness();
+                h.node.error(-32000, message);
+                const error = await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
+                expect(error).toBeInstanceOf(SdkError);
+                expect(error).toMatchObject({
+                    code: "funding_build_failed",
+                    message: `the node could not build the opening's funding tx, so the next call opens under a fresh index: ${message}`,
+                });
+                expect((error as SdkError).cause).toEqual(new RpcError("open_channel_with_external_funding", -32000, message));
+                expect(storedAt(h.storage, OPENING_KEY)).toEqual({ version: 2, opening: null });
+                expect(writes(h.storage)).toEqual([ALLOCATOR_KEY, OPENING_KEY, OPENING_KEY]);
+                h.node.result(nextIndexAnswer());
+                await expect(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK)).resolves.toMatchObject({ channelId: NEXT_CHANNEL_ID });
+                expect(h.node.calls()).toEqual([openCall(), expect.objectContaining({ method: "open_channel_with_external_funding" })]);
+                expect(baseKeysSent(h, 1)).toEqual(NEXT_BASE_PUBLIC_KEYS);
+                expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(NEXT_INDEX, NEXT_CHANNEL_ID));
+            },
+        );
+
+        it("drops it from the one-call opening too, before the host's signer is handed anything", async () => {
+            const h = harness();
+            const sign = jest.fn(async () => SIGNED_TX.witnesses);
+            h.node.error(-32000, "Failed to build unsigned funding tx: empty result");
+            expect(await rejection(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, sign))).toMatchObject({
+                code: "funding_build_failed",
+            });
+            expect(sign).not.toHaveBeenCalled();
+            expect(storedAt(h.storage, OPENING_KEY)).toEqual({ version: 2, opening: null });
+        });
+
+        it.each<[string, number, string]>([
+            ["the build's prefix without its separator", -32000, "Failed to build unsigned funding tx"],
+            ["the build's prefix in other case", -32000, "failed to build unsigned funding tx: empty result"],
+            ["the chain actor's timeout with words fiber never adds", -32000, "Timeout waiting for unsigned funding tx: 30s"],
+            ["a build refusal under another code", -32602, "Failed to build unsigned funding tx: empty result"],
+        ])("keeps it for %s, which is no build refusal, letting the error through", async (_, code, message) => {
+            const h = harness();
+            h.node.error(code, message);
+            const error = await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
+            expect(error).toEqual(new RpcError("open_channel_with_external_funding", code, message));
+            expect(error).toBeInstanceOf(RpcError);
+            expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, null));
+        });
+
+        describe("an opening the LSP does not accept", () => {
+            it.each<[string, string]>([
+                ["fiber's form of the state", "OUR_INIT_SENT|INIT_SENT"],
+                ["the same flags in another order", "INIT_SENT|OUR_INIT_SENT"],
+            ])(
+                "drops it as opening_not_accepted when the interruption leaves it unaccepted, in %s, the next call under a fresh index",
+                async (_, flags) => {
+                    const h = harness();
+                    const listed = { channels: [{ channel_id: TEMPORARY_ID, state: { ...UNACCEPTED, state_flags: flags } }] };
+                    h.node.error(-32000, INTERRUPTION).result(listed).result(listed);
+                    const error = await rechecked(h, prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
+                    expect(error).toBeInstanceOf(SdkError);
+                    expect(error).toMatchObject({
+                        code: "opening_not_accepted",
+                        message: `the LSP did not accept the opening, so the next call opens under a fresh index: ${INTERRUPTION}`,
+                    });
+                    expect((error as SdkError).cause).toEqual(new RpcError("open_channel_with_external_funding", -32000, INTERRUPTION));
+                    expect(h.node.calls()).toEqual([openCall(), ONLY_PENDING_CALL, ONLY_PENDING_CALL]);
+                    expect(h.timer.delays).toEqual([SDK_OPENING_ACCEPT_RECHECK_MS]);
+                    expect(storedAt(h.storage, OPENING_KEY)).toEqual({ version: 2, opening: null });
+                    expect(writes(h.storage)).toEqual([ALLOCATOR_KEY, OPENING_KEY, OPENING_KEY]);
+                    h.node.result(nextIndexAnswer());
+                    await expect(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK)).resolves.toMatchObject({
+                        channelId: NEXT_CHANNEL_ID,
+                    });
+                    expect(baseKeysSent(h, 3)).toEqual(NEXT_BASE_PUBLIC_KEYS);
+                },
+            );
+
+            it("asks again after the wait, the second lookup made only once the timer fires", async () => {
+                const h = harness();
+                const listed = { channels: [{ channel_id: TEMPORARY_ID, state: UNACCEPTED }] };
+                h.node.error(-32000, INTERRUPTION).result(listed).result(listed);
+                const outcome = rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
+                await flush();
+                expect(h.node.calls()).toEqual([openCall(), ONLY_PENDING_CALL]);
+                expect(h.timer.pendingDelays).toEqual([SDK_OPENING_ACCEPT_RECHECK_MS]);
+                h.timer.advance(SDK_OPENING_ACCEPT_RECHECK_MS - 1);
+                await flush();
+                expect(h.node.calls()).toEqual([openCall(), ONLY_PENDING_CALL]);
+                h.timer.advance(1);
+                expect(await outcome).toMatchObject({ code: "opening_not_accepted" });
+                expect(h.node.calls()).toEqual([openCall(), ONLY_PENDING_CALL, ONLY_PENDING_CALL]);
+            });
+
+            // Fiber lists an accepted opening as unaccepted a moment longer (`fiber/channel.rs:639-649`).
+            it.each<[string, (h: Harness) => void]>([
+                ["the record moved, the temporary id gone", (h) => h.node.result({ channels: [] })],
+                [
+                    "the record moved beside the final id's channel",
+                    (h) => h.node.result({ channels: [{ channel_id: CHANNEL_ID, state: OPENING_STATE }] }),
+                ],
+                ["the second lookup failing", (h) => h.node.reject(new Error("offline"))],
+            ])("keeps an opening the LSP accepted in the window that lists it unaccepted, %s", async (_, second) => {
+                const h = harness();
+                h.node.error(-32000, INTERRUPTION).result({ channels: [{ channel_id: TEMPORARY_ID, state: UNACCEPTED }] });
+                second(h);
+                const error = await rechecked(h, prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
+                expect(error).toEqual(new RpcError("open_channel_with_external_funding", -32000, INTERRUPTION));
+                expect(error).toBeInstanceOf(RpcError);
+                expect(h.node.calls()).toEqual([openCall(), ONLY_PENDING_CALL, ONLY_PENDING_CALL]);
+                expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, null));
+            });
+
+            it("drops it from the one-call opening too, before the host's signer is handed anything", async () => {
+                const h = harness();
+                const sign = jest.fn(async () => SIGNED_TX.witnesses);
+                const listed = { channels: [{ channel_id: TEMPORARY_ID, state: UNACCEPTED }] };
+                h.node.error(-32000, INTERRUPTION).result(listed).result(listed);
+                expect(await rechecked(h, openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, sign))).toMatchObject({
+                    code: "opening_not_accepted",
+                });
+                expect(sign).not.toHaveBeenCalled();
+                expect(storedAt(h.storage, OPENING_KEY)).toEqual({ version: 2, opening: null });
+            });
+
+            it.each<[string, unknown[]]>([
+                [
+                    "the LSP accepted it, both inits sent",
+                    [{ channel_id: TEMPORARY_ID, state: { ...UNACCEPTED, state_flags: "OUR_INIT_SENT|THEIR_INIT_SENT|INIT_SENT" } }],
+                ],
+                ["its funding tx built", [{ channel_id: TEMPORARY_ID, state: OPENING_STATE }]],
+                [
+                    "OUR_INIT_SENT alone, which fiber never writes",
+                    [{ channel_id: TEMPORARY_ID, state: { ...UNACCEPTED, state_flags: "OUR_INIT_SENT" } }],
+                ],
+                [
+                    "a flag beyond fiber's two",
+                    [
+                        {
+                            channel_id: TEMPORARY_ID,
+                            state: { ...UNACCEPTED, state_flags: "OUR_INIT_SENT|INIT_SENT|AWAITING_EXTERNAL_FUNDING" },
+                        },
+                    ],
+                ],
+                [
+                    "its temporary id in another state",
+                    [{ channel_id: TEMPORARY_ID, state: { state_name: "CollaboratingFundingTx", state_flags: "OUR_TX_COMPLETE_SENT" } }],
+                ],
+                ["its temporary id aborted", [{ channel_id: TEMPORARY_ID, state: ABORTED }]],
+                ["another channel unaccepted", [{ channel_id: OTHER_ID, state: UNACCEPTED }]],
+                ["nothing pending", []],
+            ])("keeps it, as slow rather than refused, when the node lists %s, letting the interruption through", async (_, channels) => {
+                const h = harness();
+                h.node.error(-32000, INTERRUPTION).result({ channels });
+                const error = await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
+                expect(error).toEqual(new RpcError("open_channel_with_external_funding", -32000, INTERRUPTION));
+                expect(error).toBeInstanceOf(RpcError);
+                expect(h.node.calls()).toEqual([openCall(), ONLY_PENDING_CALL]);
+                expect(h.timer.delays).toEqual([]);
+                expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, null));
+            });
+
+            it.each<[string, (h: Harness) => void]>([
+                ["fails in transport", (h) => h.node.reject(new Error("offline"))],
+                ["is refused by the node", (h) => h.node.error(-32000, "internal error")],
+                ["cannot be read", (h) => h.node.result({ channels: [{ channel_id: TEMPORARY_ID }] })],
+            ])("keeps it when the lookup %s, letting the interruption through rather than the lookup's error", async (_, answer) => {
+                const h = harness();
+                h.node.error(-32000, INTERRUPTION);
+                answer(h);
+                const error = await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
+                expect(error).toEqual(new RpcError("open_channel_with_external_funding", -32000, INTERRUPTION));
+                expect(error).toBeInstanceOf(RpcError);
+                expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, null));
+            });
+
+            it("looks nothing up for an opening already named, which the LSP accepted", async () => {
+                const h = seeded(pendingOf(INDEX, CHANNEL_ID));
+                h.node.result({ channels: [] }).error(-32000, INTERRUPTION);
+                expect(await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK))).toEqual(
+                    new RpcError("open_channel_with_external_funding", -32000, INTERRUPTION),
+                );
+                expect(h.node.calls()).toEqual([ONLY_PENDING_CALL, openCall()]);
+                expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, CHANNEL_ID));
+            });
+
+            it.each<[string, number, string]>([
+                ["a stopped opening", -32000, "tenant channel opening stopped: Normal"],
+                ["the interruption under another code", -32602, INTERRUPTION],
+                ["the interruption's words without its separator", -32000, "tenant opening interrupted; retry the same request"],
+            ])("looks nothing up for %s", async (_, code, message) => {
+                const h = harness();
+                h.node.error(code, message);
+                expect(await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK))).toEqual(
+                    new RpcError("open_channel_with_external_funding", code, message),
+                );
+                expect(h.node.calls()).toEqual([openCall()]);
+                expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, null));
+            });
+        });
+
+        it("drops a resumed opening the node then could not build, leaving one another call wrote meanwhile", async () => {
+            const h = seeded(pendingOf(INDEX, null));
+            const meanwhile = pendingOf(NEXT_INDEX, null, "50000000000");
+            h.node.onCall("open_channel_with_external_funding", () => h.storage.map.set(OPENING_KEY, JSON.stringify(meanwhile)));
+            h.node.error(-32000, "Failed to build unsigned funding tx: empty result");
+            expect(await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK))).toMatchObject({ code: "funding_build_failed" });
+            expect(h.node.calls()).toEqual([openCall()]);
+            expect(storedAt(h.storage, OPENING_KEY)).toEqual(meanwhile);
         });
 
         it("resumes one that named its channel while the node lists the channel opening, pinning nothing new", async () => {
@@ -538,7 +818,7 @@ describe("prepareSdkChannelOpen", () => {
             h.node.result({ channels: [{ channel_id: CHANNEL_ID, state: ABORTED }] });
             expect(await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK))).toEqual(new Error("storage offline"));
             expect(h.node.calls()).toEqual([ONLY_PENDING_CALL]);
-            expect(storedAt(h.storage, OPENING_KEY)).toEqual({ version: 1, opening: null });
+            expect(storedAt(h.storage, OPENING_KEY)).toEqual({ version: 2, opening: null });
         });
 
         it.each([
@@ -592,7 +872,11 @@ describe("prepareSdkChannelOpen", () => {
                 channelIndex: NEXT_INDEX,
                 fundedShannons: amount,
                 userLock: expect.any(String),
+                key: null,
                 channelId: null,
+                fundingTxHash: null,
+                signedFundingTx: null,
+                outcome: null,
             });
         });
 
@@ -605,7 +889,7 @@ describe("prepareSdkChannelOpen", () => {
                 code: "opening_rejected",
                 message: "the node's opening is refused: openingContext.commitmentDelayEpoch is 1099511627776, not the 1099511627777 asked",
             });
-            expect(storedAt(h.storage, OPENING_KEY)).toEqual({ version: 1, opening: null });
+            expect(storedAt(h.storage, OPENING_KEY)).toEqual({ version: 2, opening: null });
             expect(writes(h.storage)).toEqual([ALLOCATOR_KEY, OPENING_KEY, OPENING_KEY]);
         });
 
@@ -712,7 +996,7 @@ describe("prepareSdkChannelOpen", () => {
         it("sends them from openChannel too", async () => {
             const h = harness();
             h.node.reject(new Error("offline"));
-            await rejection(openSdkChannel(h.options, AMOUNT, USER_LOCK, async () => SIGNED_TX.witnesses, CELL_DEPS));
+            await rejection(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, async () => SIGNED_TX.witnesses, CELL_DEPS));
             expect(h.node.calls()).toEqual([openCall({ ...OPEN_PARAMS, funding_lock_script_cell_deps: CELL_DEPS_WIRE })]);
         });
 
@@ -790,7 +1074,7 @@ describe("prepareSdkChannelOpen", () => {
             const error = await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
             if (!(error instanceof SdkError)) throw new Error("not an SdkError");
             expect(error.code).toBe("opening_conflict");
-            expect(storedAt(h.storage, OPENING_KEY)).toEqual({ version: 1, opening: null });
+            expect(storedAt(h.storage, OPENING_KEY)).toEqual({ version: 2, opening: null });
             return error;
         }
 
@@ -895,6 +1179,38 @@ describe("prepareSdkChannelOpen", () => {
             expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, null));
         });
 
+        it("keeps funding_build_failed and its cause, telling the failed drop in its message, and leaves the opening", async () => {
+            const h = harness();
+            failingDrop(h);
+            h.node.error(-32000, "Failed to build unsigned funding tx: empty result");
+            const error = await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
+            expect(error).toBeInstanceOf(SdkError);
+            expect(error).toMatchObject({
+                code: "funding_build_failed",
+                message:
+                    "the node could not build the opening's funding tx, so the next call opens under a fresh index: " +
+                    "Failed to build unsigned funding tx: empty result; the pending opening could not be dropped: storage offline",
+            });
+            expect((error as SdkError).cause).toBeInstanceOf(RpcError);
+            expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, null));
+        });
+
+        it("keeps opening_not_accepted and its cause, telling the failed drop in its message, and leaves the opening", async () => {
+            const h = harness();
+            failingDrop(h);
+            const listed = { channels: [{ channel_id: TEMPORARY_ID, state: UNACCEPTED }] };
+            h.node.error(-32000, INTERRUPTION).result(listed).result(listed);
+            const error = await rechecked(h, prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
+            expect(error).toMatchObject({
+                code: "opening_not_accepted",
+                message:
+                    `the LSP did not accept the opening, so the next call opens under a fresh index: ${INTERRUPTION}; ` +
+                    "the pending opening could not be dropped: storage offline",
+            });
+            expect((error as SdkError).cause).toBeInstanceOf(RpcError);
+            expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, null));
+        });
+
         it("keeps opening_conflict and its cause, telling the failed drop in its message, and leaves the opening", async () => {
             const h = await opened();
             failingDrop(h);
@@ -914,7 +1230,9 @@ describe("prepareSdkChannelOpen", () => {
                     "the pending opening could not be dropped: storage offline",
             });
             expect((error as SdkError).cause).toBeInstanceOf(ChannelPinError);
-            expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, CHANNEL_ID));
+            expect(storedAt(h.storage, OPENING_KEY)).toEqual(
+                withField(pendingOf(INDEX, CHANNEL_ID), "opening.fundingTxHash", expect.stringMatching(/^0x[0-9a-f]{64}$/)),
+            );
         });
     });
 
@@ -1121,15 +1439,27 @@ describe("submitSdkFundingTx", () => {
         expect(h.node.calls().at(-1)).toEqual(SUBMIT_CALL);
     });
 
-    it("lets the node's refusal through unwrapped", async () => {
+    it("counts the node's answer to a second submission of the tx as delivered", async () => {
         const h = await opened();
         h.node.error(-32000, "Repeated processing message: Signed funding tx has already been submitted");
+        await expect(submitSdkFundingTx(h.options, CHANNEL_ID, SIGNED_TX)).resolves.toBeUndefined();
+        expect(h.node.calls().at(-1)).toEqual(SUBMIT_CALL);
+    });
+
+    it.each<[string, number, string]>([
+        ["another refusal", -32000, "Invalid parameter: the funding tx does not match"],
+        ["the repeated answer under another code", -32602, "Repeated processing message: Signed funding tx has already been submitted"],
+        [
+            "a repeated answer that only begins alike",
+            -32000,
+            "Repeated processing message: Signed funding tx has already been submitted twice",
+        ],
+    ])("lets %s through unwrapped", async (_, code, message) => {
+        const h = await opened();
+        h.node.error(code, message);
         const error = await rejection(submitSdkFundingTx(h.options, CHANNEL_ID, SIGNED_TX));
         expect(error).toBeInstanceOf(RpcError);
-        expect(error).toMatchObject({
-            method: "submit_signed_funding_tx",
-            message: "Repeated processing message: Signed funding tx has already been submitted",
-        });
+        expect(error).toMatchObject({ method: "submit_signed_funding_tx", code, message });
     });
 
     it("lets an unknown outcome through, keeping the pending opening", async () => {
@@ -1231,7 +1561,7 @@ describe("openSdkChannel", () => {
             return SIGNED_TX.witnesses;
         };
         h.node.result(OPEN_ANSWER).result(SUBMIT_ANSWER);
-        await expect(openSdkChannel(h.options, AMOUNT, USER_LOCK, sign)).resolves.toBe(CHANNEL_ID);
+        await expect(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, sign)).resolves.toMatchObject({ channelId: CHANNEL_ID });
         expect(received).toStrictEqual([{ tx: UNSIGNED_TX, receiver: undefined }]);
         expect(h.node.calls()).toEqual([openCall(), SUBMIT_CALL]);
     });
@@ -1247,7 +1577,7 @@ describe("openSdkChannel", () => {
             return SIGNED_TX.witnesses;
         };
         h.node.result(OPEN_ANSWER).result(SUBMIT_ANSWER);
-        await expect(openSdkChannel(h.options, AMOUNT, USER_LOCK, sign)).resolves.toBe(CHANNEL_ID);
+        await expect(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, sign)).resolves.toMatchObject({ channelId: CHANNEL_ID });
         expect(h.node.calls()).toEqual([openCall(), SUBMIT_CALL]);
     });
 
@@ -1263,7 +1593,7 @@ describe("openSdkChannel", () => {
             return witnesses;
         };
         h.node.result(OPEN_ANSWER).result(SUBMIT_ANSWER);
-        await openSdkChannel(h.options, AMOUNT, USER_LOCK, sign);
+        await openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, sign);
         expect(h.node.calls()).toEqual([openCall(), SUBMIT_CALL]);
     });
 
@@ -1273,9 +1603,9 @@ describe("openSdkChannel", () => {
     ])("sets no rule on %s, which only CKB judges at broadcast", async (_, count) => {
         const h = harness();
         h.node.result(OPEN_ANSWER).result(SUBMIT_ANSWER);
-        await expect(openSdkChannel(h.options, AMOUNT, USER_LOCK, async () => SIGNED_TX.witnesses.slice(0, count))).resolves.toBe(
-            CHANNEL_ID,
-        );
+        await expect(
+            openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, async () => SIGNED_TX.witnesses.slice(0, count)),
+        ).resolves.toMatchObject({ channelId: CHANNEL_ID });
         expect(h.node.calls()).toEqual([
             openCall(),
             {
@@ -1292,15 +1622,191 @@ describe("openSdkChannel", () => {
         const h = harness();
         const declined = new Error("the user declined");
         h.node.result(OPEN_ANSWER);
-        expect(await rejection(openSdkChannel(h.options, AMOUNT, USER_LOCK, () => Promise.reject(declined)))).toBe(declined);
+        expect(await rejection(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, () => Promise.reject(declined)))).toBe(declined);
         expect(h.node.calls()).toEqual([openCall()]);
-        expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, CHANNEL_ID));
+        expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, CHANNEL_ID, AMOUNT, "deposit-1"));
         h.node
             .result({ channels: [{ channel_id: CHANNEL_ID, state: OPENING_STATE }] })
             .result(OPEN_ANSWER)
             .result(SUBMIT_ANSWER);
-        await expect(openSdkChannel(h.options, AMOUNT, USER_LOCK, async () => SIGNED_TX.witnesses)).resolves.toBe(CHANNEL_ID);
+        await expect(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, async () => SIGNED_TX.witnesses)).resolves.toMatchObject({
+            channelId: CHANNEL_ID,
+        });
         expect(h.node.calls()).toEqual([openCall(), ONLY_PENDING_CALL, openCall(), SUBMIT_CALL]);
+    });
+
+    it("hands back the channel, the funding tx's hash and a copy of the signed tx, kept in the record before it leaves", async () => {
+        const h = harness();
+        let kept: unknown;
+        h.node.onCall("submit_signed_funding_tx", () => {
+            kept = storedAt(h.storage, OPENING_KEY);
+        });
+        h.node.result(OPEN_ANSWER).result(SUBMIT_ANSWER);
+        const opened = await openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, async () => SIGNED_TX.witnesses);
+        expect(opened).toStrictEqual({ channelId: CHANNEL_ID, fundingTxHash: `0x${FUNDING_TX_HASH}`, fundingTx: SIGNED_TX });
+        expect(kept).toEqual(withField(pendingOf(INDEX, CHANNEL_ID, AMOUNT, "deposit-1"), "opening.signedFundingTx", SIGNED_TX_WIRE));
+        opened.fundingTx.witnesses.length = 0;
+        expect(storedAt(h.storage, OPENING_KEY)).toEqual(kept);
+    });
+
+    it("delivers the kept tx again on a retry after a lost answer, signing nothing new and counting fiber's repeat as delivered", async () => {
+        const h = harness();
+        const sign = jest.fn(async () => SIGNED_TX.witnesses);
+        h.node.result(OPEN_ANSWER).reject(new Error("offline"));
+        expect(await rejection(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, sign))).toBeInstanceOf(RpcTransportError);
+        h.node.error(-32000, "Repeated processing message: Signed funding tx has already been submitted");
+        await expect(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, sign)).resolves.toStrictEqual({
+            channelId: CHANNEL_ID,
+            fundingTxHash: `0x${FUNDING_TX_HASH}`,
+            fundingTx: SIGNED_TX,
+        });
+        expect(sign).toHaveBeenCalledTimes(1);
+        expect(h.node.calls()).toEqual([openCall(), SUBMIT_CALL, SUBMIT_CALL]);
+    });
+
+    it.each<[string, unknown]>([
+        ["ready", { state: "ready" }],
+        ["closed by force", { state: "closed", closure: "force" }],
+        ["aborted after its tx was signed", { state: "closed", closure: "aborted" }],
+    ])("hands back an opening the node settled %s without asking the node anything", async (_, outcome) => {
+        const stored = withField(
+            withField(pendingOf(INDEX, CHANNEL_ID, AMOUNT, "deposit-1"), "opening.signedFundingTx", SIGNED_TX_WIRE),
+            "opening.outcome",
+            outcome,
+        );
+        const h = seeded(stored);
+        const sign = jest.fn(async () => SIGNED_TX.witnesses);
+        await expect(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, sign)).resolves.toStrictEqual({
+            channelId: CHANNEL_ID,
+            fundingTxHash: `0x${FUNDING_TX_HASH}`,
+            fundingTx: SIGNED_TX,
+        });
+        expect(sign).not.toHaveBeenCalled();
+        expect(h.node.calls()).toEqual([]);
+        expect(writes(h.storage)).toEqual([]);
+    });
+
+    it("starts over under a fresh index when the node aborted the key's opening before it was signed", async () => {
+        const h = seeded(
+            withField(pendingOf(INDEX, CHANNEL_ID, AMOUNT, "deposit-1"), "opening.outcome", { state: "closed", closure: "aborted" }),
+        );
+        h.node.reject(new Error("offline"));
+        await rejection(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, async () => SIGNED_TX.witnesses));
+        expect(h.node.calls()).toHaveLength(1);
+        expect(baseKeysSent(h, 0)).toEqual(NEXT_BASE_PUBLIC_KEYS);
+        expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(NEXT_INDEX, null, AMOUNT, "deposit-1"));
+    });
+
+    it("refuses a ready outcome on an opening the device kept no signed tx for as opening_conflict, sending and writing nothing", async () => {
+        const h = seeded(withField(pendingOf(INDEX, CHANNEL_ID, AMOUNT, "deposit-1"), "opening.outcome", { state: "ready" }));
+        const sign = jest.fn(async () => SIGNED_TX.witnesses);
+        const error = await rejection(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, sign));
+        expect(error).toBeInstanceOf(SdkError);
+        expect(error).toMatchObject({
+            code: "opening_conflict",
+            message: `channel ${CHANNEL_ID} is ready though the device kept no signed funding tx for it`,
+        });
+        expect(sign).not.toHaveBeenCalled();
+        expect(h.node.calls()).toEqual([]);
+        expect(writes(h.storage)).toEqual([]);
+    });
+
+    it("runs two calls under the same key one after the other: one opening, one signature, the second delivering the kept tx", async () => {
+        const h = harness();
+        const sign = jest.fn(async () => SIGNED_TX.witnesses);
+        h.node.result(OPEN_ANSWER).result(SUBMIT_ANSWER).result(SUBMIT_ANSWER);
+        const [first, second] = await Promise.all([
+            openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, sign),
+            openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, sign),
+        ]);
+        expect(second).toStrictEqual(first);
+        expect(sign).toHaveBeenCalledTimes(1);
+        expect(h.node.calls()).toEqual([openCall(), SUBMIT_CALL, SUBMIT_CALL]);
+    });
+
+    describe("an opening in flight under another key", () => {
+        async function inFlight(): Promise<Harness> {
+            const h = harness();
+            h.node.result(OPEN_ANSWER).reject(new Error("offline"));
+            await rejection(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, async () => SIGNED_TX.witnesses));
+            return h;
+        }
+
+        const REFUSAL = {
+            code: "opening_in_flight",
+            message: "the opening under key deposit-1 delivered its funding tx and has not settled; getChannelOpening settles it",
+        };
+
+        it("refuses a call under a new key as opening_in_flight, sending and writing nothing", async () => {
+            const h = await inFlight();
+            const before = storedAt(h.storage, OPENING_KEY);
+            h.storage.ops.length = 0;
+            const error = await rejection(openSdkChannel(h.options, "deposit-2", AMOUNT, USER_LOCK, async () => SIGNED_TX.witnesses));
+            expect(error).toBeInstanceOf(SdkError);
+            expect(error).toMatchObject(REFUSAL);
+            expect(sentAfterTheFirstCall(h)).toEqual([]);
+            expect(writes(h.storage)).toEqual([]);
+            expect(storedAt(h.storage, OPENING_KEY)).toEqual(before);
+        });
+
+        it("refuses a keyless preparation as opening_in_flight, sending nothing", async () => {
+            const h = await inFlight();
+            const error = await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
+            expect(error).toMatchObject(REFUSAL);
+            expect(sentAfterTheFirstCall(h)).toEqual([]);
+        });
+
+        it("lets a new key open once the opening settled", async () => {
+            const h = await inFlight();
+            await h.options.openings.settle(CHANNEL_ID, { state: "ready" });
+            h.node.reject(new Error("offline"));
+            await rejection(openSdkChannel(h.options, "deposit-2", AMOUNT, USER_LOCK, async () => SIGNED_TX.witnesses));
+            expect(baseKeysSent(h, 2)).toEqual(NEXT_BASE_PUBLIC_KEYS);
+            expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(NEXT_INDEX, null, AMOUNT, "deposit-2"));
+        });
+    });
+
+    it.each<[string, string, Script, CellDep[] | undefined]>([
+        ["another amount", "50000000000", USER_LOCK, undefined],
+        ["another lock", AMOUNT, OTHER_LOCK, undefined],
+        ["cell deps it was not asked with", AMOUNT, USER_LOCK, CELL_DEPS],
+    ])(
+        "refuses the key's opening asked again with %s as opening_key_conflict, sending and writing nothing",
+        async (_, amount, lock, deps) => {
+            const h = seeded(pendingOf(INDEX, CHANNEL_ID, AMOUNT, "deposit-1"));
+            const error = await rejection(openSdkChannel(h.options, "deposit-1", amount, lock, async () => SIGNED_TX.witnesses, deps));
+            expect(error).toBeInstanceOf(SdkError);
+            expect(error).toMatchObject({
+                code: "opening_key_conflict",
+                message: "opening key deposit-1 names an opening asked with other arguments",
+            });
+            expect(h.node.calls()).toEqual([]);
+            expect(writes(h.storage)).toEqual([]);
+        },
+    );
+
+    it.each<[string, unknown]>([
+        ["a keyless opening asked with the same arguments", pendingOf(INDEX, CHANNEL_ID)],
+        ["another key's opening", pendingOf(INDEX, CHANNEL_ID, AMOUNT, "deposit-0")],
+    ])("opens under a fresh index over %s, without listing", async (_, stored) => {
+        const h = seeded(stored);
+        h.node.reject(new Error("offline"));
+        await rejection(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, async () => SIGNED_TX.witnesses));
+        expect(h.node.calls()).toHaveLength(1);
+        expect(baseKeysSent(h, 0)).toEqual(NEXT_BASE_PUBLIC_KEYS);
+        expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(NEXT_INDEX, null, AMOUNT, "deposit-1"));
+    });
+
+    it.each<[string, unknown]>([
+        ["empty", ""],
+        ["past 128 characters", "k".repeat(129)],
+        ["not a string", 7],
+    ])("refuses a key that is %s before anything else, writing and sending nothing", async (_, key) => {
+        const h = harness();
+        const error = await rejection(openSdkChannel(h.options, key as string, "1e10", USER_LOCK, async () => SIGNED_TX.witnesses));
+        expect(error).toEqual(new TypeError("openingKey must be a string of 1 to 128 characters"));
+        expect(h.storage.ops).toEqual([]);
+        expect(h.node.calls()).toEqual([]);
     });
 
     it("lets a host signer that throws, rather than rejects, through as itself", async () => {
@@ -1310,9 +1816,9 @@ describe("openSdkChannel", () => {
             throw declined;
         };
         h.node.result(OPEN_ANSWER);
-        expect(await rejection(openSdkChannel(h.options, AMOUNT, USER_LOCK, sign))).toBe(declined);
+        expect(await rejection(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, sign))).toBe(declined);
         expect(h.node.calls()).toEqual([openCall()]);
-        expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, CHANNEL_ID));
+        expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, CHANNEL_ID, AMOUNT, "deposit-1"));
     });
 
     it.each<[string, unknown, string]>([
@@ -1327,11 +1833,11 @@ describe("openSdkChannel", () => {
     ])("refuses a host signer that resolves %s, submitting nothing and keeping the opening", async (_, resolved, message) => {
         const h = harness();
         h.node.result(OPEN_ANSWER);
-        const thrown = await rejection(openSdkChannel(h.options, AMOUNT, USER_LOCK, async () => resolved as Uint8Array[]));
+        const thrown = await rejection(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, async () => resolved as Uint8Array[]));
         expect(thrown).toEqual(new TypeError(message));
         expect(thrown).toBeInstanceOf(TypeError);
         expect(h.node.calls()).toEqual([openCall()]);
-        expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, CHANNEL_ID));
+        expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, CHANNEL_ID, AMOUNT, "deposit-1"));
     });
 
     it.each<[string, unknown, unknown, unknown, unknown, Error]>([
@@ -1397,11 +1903,128 @@ describe("openSdkChannel", () => {
     ])("refuses %s, writing and sending nothing", async (_, amount, lock, sign, deps, error) => {
         const h = harness();
         const thrown = await rejection(
-            openSdkChannel(h.options, amount as string, lock as Script, sign as () => Promise<Uint8Array[]>, deps as CellDep[]),
+            openSdkChannel(
+                h.options,
+                "deposit-1",
+                amount as string,
+                lock as Script,
+                sign as () => Promise<Uint8Array[]>,
+                deps as CellDep[],
+            ),
         );
         expect(thrown).toEqual(error);
         expect(thrown).toBeInstanceOf(error.constructor);
         expect(h.storage.ops).toEqual([]);
         expect(h.node.calls()).toEqual([]);
+    });
+});
+
+describe("redeliverSdkChannelOpening", () => {
+    async function lostAnswer(): Promise<Harness> {
+        const h = harness();
+        h.node.result(OPEN_ANSWER).reject(new Error("offline"));
+        await rejection(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, async () => SIGNED_TX.witnesses));
+        return h;
+    }
+
+    const OPENED = { channelId: CHANNEL_ID, fundingTxHash: `0x${FUNDING_TX_HASH}`, fundingTx: SIGNED_TX };
+
+    it("delivers the kept tx again and hands back the opening's result", async () => {
+        const h = await lostAnswer();
+        h.node.result(SUBMIT_ANSWER);
+        await expect(redeliverSdkChannelOpening(h.options, "deposit-1")).resolves.toStrictEqual(OPENED);
+        expect(sentAfterTheFirstCall(h)).toEqual([SUBMIT_CALL]);
+    });
+
+    it("counts fiber's answer to a repeated submission as delivered", async () => {
+        const h = await lostAnswer();
+        h.node.error(-32000, "Repeated processing message: Signed funding tx has already been submitted");
+        await expect(redeliverSdkChannelOpening(h.options, "deposit-1")).resolves.toStrictEqual(OPENED);
+    });
+
+    it("passes through a submission that fails", async () => {
+        const h = await lostAnswer();
+        h.node.reject(new Error("offline"));
+        expect(await rejection(redeliverSdkChannelOpening(h.options, "deposit-1"))).toBeInstanceOf(RpcTransportError);
+    });
+
+    it("hands back a settled opening's result without asking the node", async () => {
+        const h = await lostAnswer();
+        await h.options.openings.settle(CHANNEL_ID, { state: "ready" });
+        await expect(redeliverSdkChannelOpening(h.options, "deposit-1")).resolves.toStrictEqual(OPENED);
+        expect(sentAfterTheFirstCall(h)).toEqual([]);
+    });
+
+    it.each<[string, unknown]>([
+        ["nothing was written", undefined],
+        [
+            "the opening is under another key",
+            withField(pendingOf(INDEX, CHANNEL_ID, AMOUNT, "deposit-0"), "opening.signedFundingTx", SIGNED_TX_WIRE),
+        ],
+        ["the host has not signed", pendingOf(INDEX, CHANNEL_ID, AMOUNT, "deposit-1")],
+        ["the opening has no key", pendingOf(INDEX, CHANNEL_ID)],
+    ])("resolves null when %s, sending and writing nothing", async (_, stored) => {
+        const h = stored === undefined ? harness() : seeded(stored);
+        await expect(redeliverSdkChannelOpening(h.options, "deposit-1")).resolves.toBeNull();
+        expect(h.node.calls()).toEqual([]);
+        expect(writes(h.storage)).toEqual([]);
+    });
+
+    it("refuses a key that is not one, reading nothing", async () => {
+        const h = harness();
+        await expect(redeliverSdkChannelOpening(h.options, "")).rejects.toThrow(
+            new TypeError("openingKey must be a string of 1 to 128 characters"),
+        );
+        expect(h.storage.ops).toEqual([]);
+    });
+});
+
+describe("computeSdkChannelReserves", () => {
+    it("computes the device's reserve over the lock under each layout, the ones the opening registers", async () => {
+        expect(computeSdkChannelReserves(USER_LOCK)).toStrictEqual({ legacy: "9900000000", fullPaymentHash: "10000000000" });
+        const h = await opened();
+        expect((await h.store.getChannelRecord(INDEX))?.pins.localReservedCkbShannons).toStrictEqual(computeSdkChannelReserves(USER_LOCK));
+    });
+
+    it.each<[string, number, string, string]>([
+        ["no args", 0, "9900000000", "10000000000"],
+        ["the 57 bytes of args of the legacy commitment lock", 57, "9900000000", "10000000000"],
+        ["the 58 bytes of args of the full payment hash commitment lock", 58, "10000000000", "10000000000"],
+        ["59 bytes of args, past both", 59, "10100000000", "10100000000"],
+    ])("sizes a lock with %s at no fewer args than each layout's commitment lock", (_, length, legacy, fullPaymentHash) => {
+        expect(computeSdkChannelReserves({ ...USER_LOCK, args: new Uint8Array(length) })).toStrictEqual({ legacy, fullPaymentHash });
+    });
+
+    it("reads the lock's args alone: another code hash and hash type size it the same", () => {
+        expect(computeSdkChannelReserves({ ...PEER_LOCK, hashType: "data2" })).toStrictEqual({
+            legacy: "9900000000",
+            fullPaymentHash: "10000000000",
+        });
+    });
+
+    it.each<[string, unknown, string]>([
+        ["no lock", undefined, "userLock must be an object"],
+        ["a null lock", null, "userLock must be an object"],
+        ["a lock in molecule hex", USER_LOCK_HEX, "userLock must be an object"],
+        ["a lock without a code hash", { hashType: "type", args: USER_LOCK.args }, "userLock.codeHash must be a Uint8Array"],
+        ["a lock with a short code hash", { ...USER_LOCK, codeHash: new Uint8Array(31) }, "userLock.codeHash must be 32 bytes, got 31"],
+        [
+            "a lock without a hash type",
+            { codeHash: USER_LOCK.codeHash, args: USER_LOCK.args },
+            "userLock.hashType must be one of data, type, data1, data2",
+        ],
+        [
+            "a lock with an unknown hash type",
+            { ...USER_LOCK, hashType: "data3" },
+            "userLock.hashType must be one of data, type, data1, data2",
+        ],
+        ["a lock without args", { codeHash: USER_LOCK.codeHash, hashType: "type" }, "userLock.args must be a Uint8Array"],
+        [
+            "a lock with args in hex",
+            { ...USER_LOCK, args: "8d66477ba3b60a96feb27a3f57fe11f6697be87d" },
+            "userLock.args must be a Uint8Array",
+        ],
+    ])("refuses %s, naming the field", (_, lock, message) => {
+        expect(refusalOf(TypeError, () => computeSdkChannelReserves(lock as Script))).toEqual(new TypeError(message));
     });
 });

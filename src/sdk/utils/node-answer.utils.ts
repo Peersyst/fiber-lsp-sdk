@@ -12,6 +12,23 @@ export function isFiberRefusal(error: unknown, answer: { code: number; message: 
 }
 
 /**
+ * Tells whether a call failed with one of fiber's answers, matched by whole message or prefix.
+ * @param error What the call threw.
+ * @param answers The answers' codes, each with its whole message or its prefix.
+ * @returns Whether it is one of those answers.
+ */
+export function isAnyFiberRefusal(
+    error: unknown,
+    answers: readonly ({ code: number; message: string } | { code: number; messagePrefix: string })[],
+): error is RpcError {
+    return answers.some((answer) =>
+        "message" in answer
+            ? isFiberRefusal(error, answer)
+            : error instanceof RpcError && error.code === answer.code && error.message.startsWith(answer.messagePrefix),
+    );
+}
+
+/**
  * Tells whether a call failed with one of fiber's `format!` answers, matched whole.
  * @param error What the call threw.
  * @param code The answers' code.

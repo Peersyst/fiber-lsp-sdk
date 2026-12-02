@@ -245,8 +245,8 @@ policy's.
 ## The funding lock and the channel id
 
 Opening a tenant channel, the node answers with the channel's id and the funding tx its cell sits in
-([sdk.md](./sdk.md)). Both are deterministic in the two parties' keys, so the device recomputes them rather than taking
-them as stated:
+([sdk.md](./sdk.md)). Both are deterministic in the parties' keys, so the device recomputes them rather than taking them as
+stated, and so is the temporary id an opening is listed under before the LSP accepts it:
 
 - `fundingLockArgs(fundingPubkeyA, fundingPubkeyB)` is the args of fiber's `get_funding_lock_script`
   (`channel.rs:8608-8637`): the `blake160` of the x-only musig2 aggregate of the two funding keys, sorted, aggregated by the
@@ -256,8 +256,15 @@ them as stated:
   (`channel.rs:5914-5922`): CKB's blake2b-256 (`ckbBlake2b`, fiber-lib's `blake2b_256`) of the two TLC base keys, sorted and
   concatenated. The peer's is the opening context's `remote_settlement_key`. The id comes back as fiber's JSON writes it,
   `0x` and lowercase hex, written here rather than through `wire`, which `digest` does not depend on.
+- `tenantTemporaryChannelId(tlcBasePubkey)` is fiber-lib's `derive_temp_channel_id_from_tlc_key`
+  (`channel.rs:5924-5927`): the same blake2b-256 of the device's TLC base key followed by 33 zero bytes, the id the opening
+  carries until the peer accepts it, which the SDK looks up to tell an opening the LSP never accepted.
 
-Both refuse what `sortDistinctPubkeys` refuses ([Two key orderings](#two-key-orderings)), with a `TypeError`.
+`findCommitmentLockLayout(name)` reads a stored layout name back as one of the two commitment-lock layouts, `null` for any
+other, so the pins, the signing terms and the listing share one reader.
+
+The first two refuse what `sortDistinctPubkeys` refuses ([Two key orderings](#two-key-orderings)), and the temporary id a key
+that is not a compressed point, each with a `TypeError`.
 
 ## Network pinning
 
@@ -498,3 +505,16 @@ broken the same way (`test/tests/digest`, still 100% on all four metrics):
 | The testnet funding lock's hash type is data1                      | 1                 |
 
 The mainnet preset is pinned where the network presets are, by the `sdk` specs.
+
+The temporary id an opening is listed under before the LSP accepts it, `tenantTemporaryChannelId`, and the layout reader
+`findCommitmentLockLayout` were broken the same way (`npx jest --coverage test/tests/digest`, still 100% on all four
+metrics):
+
+| Mutation                                     | Tests that failed |
+| -------------------------------------------- | ----------------- |
+| The temporary id's key is not checked        | 6                 |
+| An unknown layout name reads as legacy       | 4                 |
+| A layout name is matched ignoring case       | 1                 |
+| The temporary id has no 0x prefix            | 1                 |
+| The temporary id hashes 32 zero bytes        | 1                 |
+| The temporary id hashes the zero bytes first | 1                 |

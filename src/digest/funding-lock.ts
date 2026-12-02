@@ -1,5 +1,5 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { blake160, ckbBlake2b } from "../common";
+import { COMPRESSED_POINT_LENGTH, assertCompressedPoint, blake160, ckbBlake2b } from "../common";
 import { aggregateXOnlyPubkey, sortDistinctPubkeys } from "./utils";
 
 /**
@@ -21,4 +21,14 @@ export function fundingLockArgs(fundingPubkeyA: Uint8Array, fundingPubkeyB: Uint
 export function tenantChannelId(localTlcBasePubkey: Uint8Array, remoteSettlementKey: Uint8Array): string {
     const sortedKeys = sortDistinctPubkeys("localTlcBasePubkey", localTlcBasePubkey, "remoteSettlementKey", remoteSettlementKey);
     return `0x${bytesToHex(ckbBlake2b(...sortedKeys))}`;
+}
+
+/**
+ * Port of fiber's `derive_temp_channel_id_from_tlc_key`: the CKB blake2b-256 of the TLC base key and 33 zero bytes.
+ * @param tlcBasePubkey The opener's TLC base pubkey.
+ * @returns The channel's id until the peer accepts it, `0x`-prefixed lowercase hex.
+ */
+export function tenantTemporaryChannelId(tlcBasePubkey: Uint8Array): string {
+    assertCompressedPoint("tlcBasePubkey", tlcBasePubkey);
+    return `0x${bytesToHex(ckbBlake2b(tlcBasePubkey, new Uint8Array(COMPRESSED_POINT_LENGTH)))}`;
 }

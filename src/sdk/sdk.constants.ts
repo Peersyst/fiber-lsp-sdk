@@ -67,7 +67,25 @@ export const ACTIVITY_KINDS = ["channel", "payment", "invoice"] as const;
  */
 export const PENDING_OPENING_RECORD_KEY = `${STORAGE_KEY_NAMESPACE}:opening`;
 
-export const PENDING_OPENING_RECORD_VERSION = 1;
+export const PENDING_OPENING_RECORD_VERSION = 2;
+
+/**
+ * Read as an opening with no key and no outcome.
+ */
+export const PENDING_OPENING_RECORD_V1 = 1;
+
+/**
+ * Bounds what the host's key adds to the opening's record.
+ */
+export const MAX_SDK_OPENING_KEY_LENGTH = 128;
+
+export const SDK_CHANNEL_OPENING_STATES = ["preparing", "signing", "submitted", "ready", "aborted", "closed"] as const;
+
+export const CHANNEL_CLOSING_RECORD_KEY_PREFIX = `${STORAGE_KEY_NAMESPACE}:closing:`;
+
+export const CHANNEL_CLOSING_RECORD_VERSION = 1;
+
+export const SDK_CHANNEL_CLOSING_STATES = ["requested", "closing", "closed"] as const;
 
 /**
  * The channels the device opened, kept past their close while fiber's watchtower may still ask for a spend of them.
@@ -96,6 +114,11 @@ export const SDK_RECEIVE_CANCELLED_REASON = "the invoice was cancelled";
  * `stale` is fiber's channel restored from an old database, audited with the peer before it resumes.
  */
 export const SDK_CHANNEL_STATES = ["opening", "ready", "closing", "closed", "stale"] as const;
+
+/**
+ * `abandoned` and `aborted` are openings that were never funded.
+ */
+export const SDK_CHANNEL_CLOSURES = ["cooperative", "force", "abandoned", "aborted"] as const;
 
 export const SDK_EVENT_TYPES = [
     "CHANNEL_READY",
@@ -146,6 +169,47 @@ export const DEFAULT_COMMITMENT_DELAY_EPOCH = 0x10000000001n;
  */
 export const DEFAULT_COMMITMENT_FEE_RATE = 1000n;
 
+/**
+ * Fiber's answer when a tenant opening outlasts the RPC's 30 s (`rpc/channel.rs:325-338`); the opening goes on.
+ */
+export const SDK_OPENING_INTERRUPTED_ERROR = {
+    code: RPC_CALL_FAILED_CODE,
+    messagePrefix: "tenant opening interrupted; retry the same request: ",
+} as const;
+
+/**
+ * An opening the peer has not accepted, as `list_channels` writes it under its temporary id (`fiber/channel.rs:5159-5161`).
+ */
+export const SDK_UNACCEPTED_OPENING_STATE = { stateName: "NegotiatingFunding", stateFlags: ["OUR_INIT_SENT", "INIT_SENT"] } as const;
+
+/**
+ * Outlasts the moment fiber still lists an accepted opening as unaccepted (`fiber/channel.rs:639-649`).
+ */
+export const SDK_OPENING_ACCEPT_RECHECK_MS = 2_000;
+
+/**
+ * Outlasts the gap between fiber's two listings of a channel moving from pending to open.
+ */
+export const SDK_OPENING_ABORT_RECHECK_MS = 2_000;
+
+/**
+ * Fiber's answers to a funding tx it failed to build (`fiber/network.rs:2876`, `:2892-2932`): it never builds it again.
+ */
+export const SDK_FUNDING_BUILD_FAILED_ERRORS = [
+    { code: RPC_CALL_FAILED_CODE, messagePrefix: "Failed to build unsigned funding tx: " },
+    { code: RPC_CALL_FAILED_CODE, messagePrefix: "Failed to start external funding tx collaboration: " },
+    { code: RPC_CALL_FAILED_CODE, messagePrefix: "Channel recv error: " },
+    { code: RPC_CALL_FAILED_CODE, message: "Timeout waiting for unsigned funding tx" },
+] as const;
+
+/**
+ * Fiber's answer to a funding tx it already took, which the device counts as delivered.
+ */
+export const SDK_FUNDING_RESUBMITTED_ERROR = {
+    code: RPC_CALL_FAILED_CODE,
+    message: "Repeated processing message: Signed funding tx has already been submitted",
+} as const;
+
 export const SDK_ERROR_CODES = [
     "poll_failed",
     "clock_before_floor",
@@ -153,12 +217,17 @@ export const SDK_ERROR_CODES = [
     "opening_rejected",
     "opening_conflict",
     "funding_tx_altered",
+    "funding_build_failed",
+    "opening_not_accepted",
+    "opening_key_conflict",
+    "opening_in_flight",
     "invoice_rejected",
     "invoice_unpayable",
     "payment_in_flight",
     "payment_charged",
     "own_invoice",
     "close_fee_too_high",
+    "channel_not_ready",
     "unknown_invoice",
     "invoice_released",
     "insufficient_balance",

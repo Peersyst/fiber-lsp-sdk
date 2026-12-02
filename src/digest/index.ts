@@ -39,7 +39,7 @@ export {
     readCommitmentLockVersion,
 } from "./commitment-tx";
 export { calculateCommitmentTxFee, calculateShutdownTxFee } from "./fee";
-export { fundingLockArgs, tenantChannelId } from "./funding-lock";
+export { fundingLockArgs, tenantChannelId, tenantTemporaryChannelId } from "./funding-lock";
 export { computeRevocationDigest } from "./revocation";
 export { settlementToCommitmentInput } from "./settlement-input";
 export {
@@ -54,4 +54,4 @@ export {
 export { computeClosingTxDigest, computeShutdownTxDigest, readClosingTx } from "./shutdown-tx";
 export { computeRevocationContentMessage, computeTxMessage } from "./tx-message";
 export { computeTxHash } from "./tx-hash";
-export { moleculeCellOutput, moleculeOutPoint } from "./utils";
+export { findCommitmentLockLayout, moleculeCellOutput, moleculeOutPoint } from "./utils";

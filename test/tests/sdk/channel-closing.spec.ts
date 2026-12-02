@@ -4,7 +4,14 @@ import type { PolicyChannelTerms } from "../../../src/policy";
 import { PolicyEngine, SignerStore } from "../../../src/policy";
 import { FiberRpcClient, RPC_CALL_FAILED_CODE, RpcError, RpcResponseError, RpcTransportError } from "../../../src/rpc";
 import type { SdkChannelClosingContext, SdkCloseOptions, SdkNetworkConfig } from "../../../src/sdk";
-import { ActivityPoller, SDK_NETWORK_PRESETS, SdkError, closeSdkChannel, forceCloseSdkChannel } from "../../../src/sdk";
+import {
+    ActivityPoller,
+    SDK_NETWORK_PRESETS,
+    SdkError,
+    closeSdkChannel,
+    forceCloseSdkChannel,
+    readSdkChannelClosing,
+} from "../../../src/sdk";
 import { TimerMock } from "../../mocks/common";
 import { InMemorySignerStorage } from "../../mocks/policy";
 import type { SentCall } from "../../mocks/rpc";
@@ -20,9 +27,13 @@ const AMOUNT = "72000000000";
 const UINT64_MAX = 18_446_744_073_709_551_615n;
 
 const RECORD_KEY = `fiber-lsp-sdk:channel:${INDEX}`;
+const CLOSING_KEY = `fiber-lsp-sdk:closing:${INDEX}`;
+const NOW_MS = 1_790_812_800_000;
 
-// The close only reads the channel's alias and its record.
 const RECORD_READS = [`get fiber-lsp-sdk:alias:${CHANNEL_ID}`, `get ${RECORD_KEY}`];
+const REQUEST_OPS = [...RECORD_READS, `get ${CLOSING_KEY}`, `set ${CLOSING_KEY}`];
+const REQUEST = { version: 1, channelId: CHANNEL_ID, requestedAtMs: NOW_MS };
+const LIST_CALL: SentCall = { method: "list_channels", params: { include_closed: true } };
 
 const PEER_FUNDING_PUBKEY = "026372d1f1bf5f44d3bf185fe8f69502f36c9a01760029db0a15f6c7dedb4f5638";
 const PEER_TLC_BASE_PUBKEY = "032559e1b167552782cab5be4294260d51edfc36aef4ca7cc165b3b21b15e98e21";
@@ -88,6 +99,7 @@ function harness(network: SdkNetworkConfig = SDK_NETWORK_PRESETS.testnet): Harne
     const pollNow = jest.spyOn(poller, "pollNow");
     const context: SdkChannelClosingContext = {
         network,
+        now: () => NOW_MS,
         store,
         rpc: new FiberRpcClient({ url: URL, fetch: node.fetch }),
         poller,
@@ -131,6 +143,39 @@ function withoutPin(pins: Record<string, unknown>, field: string): Record<string
     return Object.fromEntries(Object.entries(pins).filter(([name]) => name !== field));
 }
 
+function listed(stateName: string, stateFlags?: string, channelId: string = CHANNEL_ID): unknown {
+    return {
+        channels: [
+            { channel_id: channelId, state: { state_name: stateName, ...(stateFlags === undefined ? {} : { state_flags: stateFlags }) } },
+        ],
+    };
+}
+
+function listedChannel(state: unknown, shutdownTransactionHash: string | null = null, channelId: string = CHANNEL_ID): unknown {
+    return {
+        channel_id: channelId,
+        is_public: false,
+        is_acceptor: false,
+        is_one_way: false,
+        channel_outpoint: `0x${"a3".repeat(36)}`,
+        pubkey: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        funding_udt_type_script: null,
+        state,
+        local_balance: "0x10c388d000",
+        offered_tlc_balance: "0x0",
+        remote_balance: "0x6a3b5a700",
+        received_tlc_balance: "0x0",
+        pending_tlcs: [],
+        latest_commitment_transaction_hash: `0x${"66".repeat(32)}`,
+        created_at: "0x191dd9dec00",
+        enabled: true,
+        tlc_expiry_delta: "0x5265c00",
+        tlc_fee_proportional_millionths: "0x3e8",
+        shutdown_transaction_hash: shutdownTransactionHash,
+        failure_detail: null,
+    };
+}
+
 function expectNothingAsked(h: Harness): void {
     expect(h.node.calls()).toEqual([]);
     expect(writes(h.storage)).toEqual([]);
@@ -152,17 +197,43 @@ describe("closeSdkChannel", () => {
         expect(h.node.calls()).toEqual([closeCall({ fee_rate: "0x7d0" })]);
     });
 
-    it("reads the channel's record alone, writing nothing, and asks the poller for a tick once the node took the close", async () => {
+    it("records the request once the node took the close, then asks the poller for a tick", async () => {
         const h = await opened();
         let polls: number | undefined;
+        let recorded: unknown;
         h.node.onCall("shutdown_channel", () => {
             polls = h.pollNow.mock.calls.length;
+            recorded = storedAt(h.storage, CLOSING_KEY);
         });
         h.node.result(null);
         await closeSdkChannel(h.context, CHANNEL_ID);
         expect(polls).toBe(0);
+        expect(recorded).toBeUndefined();
+        expect(storedAt(h.storage, CLOSING_KEY)).toEqual(REQUEST);
         expect(h.pollNow).toHaveBeenCalledTimes(1);
-        expect(h.storage.ops).toEqual(RECORD_READS);
+        expect(h.storage.ops).toEqual(REQUEST_OPS);
+    });
+
+    it("keeps the first request's time when the close is asked again", async () => {
+        const h = await opened();
+        h.node.result(null).result(null);
+        await closeSdkChannel(h.context, CHANNEL_ID);
+        h.context = { ...h.context, now: () => NOW_MS + 60_000 };
+        h.storage.ops.splice(0);
+        await closeSdkChannel(h.context, CHANNEL_ID);
+        expect(storedAt(h.storage, CLOSING_KEY)).toEqual(REQUEST);
+        expect(writes(h.storage)).toEqual([]);
+        expect(h.node.calls()).toEqual([CLOSE_CALL, CLOSE_CALL]);
+    });
+
+    it.each<[string, () => number]>([
+        ["negative", () => -1],
+        ["not an integer", () => NOW_MS + 0.5],
+    ])("refuses a clock that is %s, asking the node nothing", async (_, now) => {
+        const h = await opened();
+        h.context = { ...h.context, now };
+        expect(await rejection(closeSdkChannel(h.context, CHANNEL_ID))).toBeInstanceOf(RangeError);
+        expectNothingAsked(h);
     });
 
     describe("the arguments", () => {
@@ -393,36 +464,224 @@ describe("closeSdkChannel", () => {
             expect(await rejection(closeSdkChannel(h.context, CHANNEL_ID))).toBe(failure);
             expectNothingAsked(h);
         });
+
+        it("passes through a failed write of the request the node took, asking no tick", async () => {
+            const h = await opened();
+            h.node.result(null);
+            const failure = new Error("storage is full");
+            jest.spyOn(h.storage, "set").mockImplementation(() => {
+                throw failure;
+            });
+            expect(await rejection(closeSdkChannel(h.context, CHANNEL_ID))).toBe(failure);
+            expect(h.node.calls()).toEqual([CLOSE_CALL]);
+            expect(h.pollNow).not.toHaveBeenCalled();
+        });
+
+        it("hands the store a format that refuses to write a request it would refuse on a read", async () => {
+            const h = await opened();
+            h.node.result(null);
+            const update = jest.spyOn(h.context.store, "updateRecord");
+            await closeSdkChannel(h.context, CHANNEL_ID);
+            const format = update.mock.calls[0]?.[1];
+            expect(() => format?.assert("updated record", { ...REQUEST, channelId: CHANNEL_ID.slice(2) })).toThrow(
+                new TypeError("updated record is not a valid channel closing record"),
+            );
+            expect(() => format?.assert("updated record", REQUEST)).not.toThrow();
+        });
+
+        it("refuses a stored request it cannot read once the node took the close, asking no tick", async () => {
+            const h = await opened();
+            h.node.result(null);
+            h.storage.map.set(CLOSING_KEY, JSON.stringify({ ...REQUEST, requestedAtMs: -1 }));
+            expect(await rejection(closeSdkChannel(h.context, CHANNEL_ID))).toEqual(
+                new TypeError(`stored value at ${CLOSING_KEY} is not a channel closing record`),
+            );
+            expect(h.node.calls()).toEqual([CLOSE_CALL]);
+            expect(h.pollNow).not.toHaveBeenCalled();
+        });
     });
 
     describe("the node's refusal", () => {
-        it.each<[string, string]>([
-            ["a TLC of the device's out", PENDING_TLCS],
-            ["a close already under way", SHUTTING_DOWN],
-            ["a channel whose close is confirmed", NOT_FOUND],
-        ])("comes through unwrapped for %s, writing nothing and asking no tick", async (_, message) => {
-            const h = await opened();
-            h.node.error(RPC_CALL_FAILED_CODE, message);
-            const error = await rejection(closeSdkChannel(h.context, CHANNEL_ID));
-            expect(error).toBeInstanceOf(RpcError);
-            expect(error).toMatchObject({ method: "shutdown_channel", code: RPC_CALL_FAILED_CODE, message });
-            expect(h.node.calls()).toEqual([CLOSE_CALL]);
-            expect(h.storage.ops).toEqual(RECORD_READS);
-            expect(h.pollNow).not.toHaveBeenCalled();
-        });
-
         it.each<[string, (h: Harness) => void, new (...args: never[]) => Error]>([
+            ["a TLC of the device's out", (h) => h.node.error(RPC_CALL_FAILED_CODE, PENDING_TLCS), RpcError],
+            ["a close already under way", (h) => h.node.error(RPC_CALL_FAILED_CODE, SHUTTING_DOWN), RpcError],
             ["a transport failure", (h) => h.node.reject(new Error("offline")), RpcTransportError],
             ["an answer that is not null", (h) => h.node.result(true), RpcResponseError],
             ["fiber's lost actor reply", (h) => h.node.error(RPC_CALL_FAILED_CODE, "Messaging failed because channel is closed"), RpcError],
-        ])("comes through unwrapped for %s, which may have closed, writing nothing and asking no tick", async (_, answer, errorClass) => {
+        ])(
+            "comes through unwrapped for %s while the node lists the channel ready, recording and asking nothing",
+            async (_, answer, errorClass) => {
+                const h = await opened();
+                answer(h);
+                h.node.result(listed("ChannelReady"));
+                expect(await rejection(closeSdkChannel(h.context, CHANNEL_ID))).toBeInstanceOf(errorClass);
+                expect(h.node.calls()).toEqual([CLOSE_CALL, LIST_CALL]);
+                expect(writes(h.storage)).toEqual([]);
+                expect(h.pollNow).not.toHaveBeenCalled();
+            },
+        );
+
+        it("comes through unwrapped, message and all, when the node lists another channel closing", async () => {
             const h = await opened();
-            answer(h);
-            expect(await rejection(closeSdkChannel(h.context, CHANNEL_ID))).toBeInstanceOf(errorClass);
-            expect(h.node.calls()).toEqual([CLOSE_CALL]);
-            expect(h.storage.ops).toEqual(RECORD_READS);
+            h.node.error(RPC_CALL_FAILED_CODE, NOT_FOUND).result(listed("ShuttingDown", "OUR_SHUTDOWN_SENT", UNKNOWN_ID));
+            const error = await rejection(closeSdkChannel(h.context, CHANNEL_ID));
+            expect(error).toBeInstanceOf(RpcError);
+            expect(error).toMatchObject({ method: "shutdown_channel", code: RPC_CALL_FAILED_CODE, message: NOT_FOUND });
             expect(h.pollNow).not.toHaveBeenCalled();
         });
+
+        it("settles a close asked under an older name once the node lists the channel closing under its recorded one", async () => {
+            const h = await opened();
+            await h.context.store.claimChannelAlias(UNKNOWN_ID, INDEX);
+            h.node.error(RPC_CALL_FAILED_CODE, NOT_FOUND).result(listed("ShuttingDown", "OUR_SHUTDOWN_SENT"));
+            await expect(closeSdkChannel(h.context, UNKNOWN_ID)).resolves.toBeUndefined();
+            expect(h.node.calls()).toEqual([
+                { method: "shutdown_channel", params: { channel_id: UNKNOWN_ID, close_script: USER_LOCK_WIRE } },
+                LIST_CALL,
+            ]);
+            expect(storedAt(h.storage, CLOSING_KEY)).toEqual(REQUEST);
+            expect(h.pollNow).toHaveBeenCalledTimes(1);
+        });
+
+        it("comes through unwrapped when the listing that would tell the close fails", async () => {
+            const h = await opened();
+            h.node.error(RPC_CALL_FAILED_CODE, SHUTTING_DOWN).reject(new Error("offline"));
+            const error = await rejection(closeSdkChannel(h.context, CHANNEL_ID));
+            expect(error).toBeInstanceOf(RpcError);
+            expect(error).toMatchObject({ method: "shutdown_channel", message: SHUTTING_DOWN });
+            expect(h.node.calls()).toEqual([CLOSE_CALL, LIST_CALL]);
+            expect(h.pollNow).not.toHaveBeenCalled();
+        });
+
+        it.each<[string, (h: Harness) => void, string, string | undefined]>([
+            ["a close already under way", (h) => h.node.error(RPC_CALL_FAILED_CODE, SHUTTING_DOWN), "ShuttingDown", "OUR_SHUTDOWN_SENT"],
+            ["a channel whose close is confirmed", (h) => h.node.error(RPC_CALL_FAILED_CODE, NOT_FOUND), "Closed", "COOPERATIVE"],
+            ["a transport failure", (h) => h.node.reject(new Error("offline")), "ShuttingDown", "OUR_SHUTDOWN_SENT"],
+            [
+                "fiber's lost actor reply",
+                (h) => h.node.error(RPC_CALL_FAILED_CODE, "Messaging failed because channel is closed"),
+                "Closed",
+                "UNCOOPERATIVE_LOCAL",
+            ],
+        ])("settles on %s once the node lists the channel %s, asking for a tick", async (_, answer, stateName, flags) => {
+            const h = await opened();
+            answer(h);
+            h.node.result(listed(stateName, flags));
+            await expect(closeSdkChannel(h.context, CHANNEL_ID)).resolves.toBeUndefined();
+            expect(h.node.calls()).toEqual([CLOSE_CALL, LIST_CALL]);
+            expect(storedAt(h.storage, CLOSING_KEY)).toEqual(REQUEST);
+            expect(h.pollNow).toHaveBeenCalledTimes(1);
+        });
+    });
+});
+
+describe("readSdkChannelClosing", () => {
+    const CLOSE_TX_HASH = `0x${"7c".repeat(32)}`;
+    const SHUTTING_DOWN_STATE = { state_name: "ShuttingDown", state_flags: "OUR_SHUTDOWN_SENT" };
+
+    async function requested(): Promise<Harness> {
+        const h = await opened();
+        h.storage.map.set(CLOSING_KEY, JSON.stringify(REQUEST));
+        return h;
+    }
+
+    it("reads null for a channel the node lists ready whose close the device never asked", async () => {
+        const h = await opened();
+        h.node.result({ channels: [listedChannel({ state_name: "ChannelReady" })] });
+        await expect(readSdkChannelClosing(h.context, CHANNEL_ID)).resolves.toBeNull();
+        expect(h.node.calls()).toEqual([LIST_CALL]);
+        expect(writes(h.storage)).toEqual([]);
+    });
+
+    it.each<[string, unknown]>([
+        ["lists ready", { channels: [listedChannel({ state_name: "ChannelReady" })] }],
+        ["does not list", { channels: [] }],
+    ])("reads requested for a close the node took while it still %s the channel", async (_, answer) => {
+        const h = await requested();
+        h.node.result(answer);
+        await expect(readSdkChannelClosing(h.context, CHANNEL_ID)).resolves.toEqual({
+            state: "requested",
+            requestedAtMs: NOW_MS,
+            closure: null,
+            closeTxHash: null,
+            localSettledShannons: null,
+        });
+    });
+
+    it("reads closing, with the request's time, while the node closes it", async () => {
+        const h = await requested();
+        h.node.result({ channels: [listedChannel(SHUTTING_DOWN_STATE)] });
+        await expect(readSdkChannelClosing(h.context, CHANNEL_ID)).resolves.toEqual({
+            state: "closing",
+            requestedAtMs: NOW_MS,
+            closure: null,
+            closeTxHash: null,
+            localSettledShannons: null,
+        });
+    });
+
+    it.each<[string, string, string]>([
+        ["cooperatively", "COOPERATIVE", "cooperative"],
+        ["by force", "UNCOOPERATIVE_LOCAL", "force"],
+    ])("reads closed %s with its closure and close tx", async (_, flags, closure) => {
+        const h = await requested();
+        h.node.result({ channels: [listedChannel({ state_name: "Closed", state_flags: flags }, CLOSE_TX_HASH)] });
+        await expect(readSdkChannelClosing(h.context, CHANNEL_ID)).resolves.toEqual({
+            state: "closed",
+            requestedAtMs: NOW_MS,
+            closure,
+            closeTxHash: CLOSE_TX_HASH,
+            localSettledShannons: null,
+        });
+    });
+
+    it("reads a close the peer started, which the device never asked, with no request time", async () => {
+        const h = await opened();
+        h.node.result({ channels: [listedChannel(SHUTTING_DOWN_STATE)] });
+        await expect(readSdkChannelClosing(h.context, CHANNEL_ID)).resolves.toMatchObject({ state: "closing", requestedAtMs: null });
+    });
+
+    it("reads a channel this device never registered from the node's listing alone", async () => {
+        const h = harness();
+        h.node.result({ channels: [listedChannel({ state_name: "Closed", state_flags: "COOPERATIVE" }, CLOSE_TX_HASH, UNKNOWN_ID)] });
+        await expect(readSdkChannelClosing(h.context, UNKNOWN_ID)).resolves.toEqual({
+            state: "closed",
+            requestedAtMs: null,
+            closure: "cooperative",
+            closeTxHash: CLOSE_TX_HASH,
+            localSettledShannons: null,
+        });
+    });
+
+    it("reads null for a channel neither the device nor the node knows", async () => {
+        const h = harness();
+        h.node.result({ channels: [listedChannel(SHUTTING_DOWN_STATE)] });
+        await expect(readSdkChannelClosing(h.context, UNKNOWN_ID)).resolves.toBeNull();
+    });
+
+    it("refuses a channel id that is not one, reading nothing", async () => {
+        const h = await requested();
+        h.storage.ops.splice(0);
+        await expect(readSdkChannelClosing(h.context, CHANNEL_ID.slice(2))).rejects.toThrow(
+            new TypeError("channelId must be 32 bytes of 0x-prefixed lowercase hex"),
+        );
+        expect(h.storage.ops).toEqual([]);
+        expect(h.node.calls()).toEqual([]);
+    });
+
+    it("refuses a stored request it cannot read, asking the node nothing", async () => {
+        const h = await opened();
+        h.storage.map.set(CLOSING_KEY, JSON.stringify({ ...REQUEST, version: 2 }));
+        await expect(readSdkChannelClosing(h.context, CHANNEL_ID)).rejects.toThrow(
+            new TypeError(`stored value at ${CLOSING_KEY} is not a channel closing record`),
+        );
+        expect(h.node.calls()).toEqual([]);
+    });
+
+    it("passes through a listing that fails", async () => {
+        const h = await requested();
+        h.node.reject(new Error("offline"));
+        expect(await rejection(readSdkChannelClosing(h.context, CHANNEL_ID))).toBeInstanceOf(RpcTransportError);
     });
 });
 

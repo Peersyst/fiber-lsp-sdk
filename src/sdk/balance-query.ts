@@ -1,6 +1,6 @@
 import type { SignerStore } from "../policy";
 import type { FiberRpcClient } from "../rpc";
-import { listSdkChannels } from "./channel-listing";
+import { listSdkChannelRegistrations } from "./channel-listing";
 
 /**
  * Sums what this device can spend: each ready channel it registered, its offered TLCs taken out, none below zero.
@@ -9,12 +9,12 @@ import { listSdkChannels } from "./channel-listing";
  * @returns The balance, in decimal shannons.
  */
 export async function getSdkBalance(rpc: FiberRpcClient, store: SignerStore): Promise<string> {
-    const channels = await listSdkChannels(rpc, store);
-    return channels
-        .filter(({ state, hasRecord }) => state === "ready" && hasRecord)
-        .reduce((balance, { localBalanceShannons, offeredTlcBalanceShannons }) => {
+    const registrations = await listSdkChannelRegistrations(rpc, store);
+    return registrations
+        .filter(({ state, channelIndex }) => state === "ready" && channelIndex !== null)
+        .reduce((balance, { channel }) => {
             // Fiber keeps an offered TLC inside the local balance until it is fulfilled.
-            const spendable = BigInt(localBalanceShannons) - BigInt(offeredTlcBalanceShannons);
+            const spendable = BigInt(channel.localBalanceShannons) - BigInt(channel.offeredTlcBalanceShannons);
             return spendable > 0n ? balance + spendable : balance;
         }, 0n)
         .toString();
