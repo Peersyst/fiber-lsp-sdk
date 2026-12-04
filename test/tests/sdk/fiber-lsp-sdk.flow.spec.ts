@@ -1,16 +1,15 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
-import type { Transaction } from "../../../src/common";
 import type { RegisterTenantResult } from "../../../src/rpc";
-import { FiberRpcClient, RpcError } from "../../../src/rpc";
-import type { SdkEvent, SdkSignFundingInputs } from "../../../src/sdk";
-import { FiberLspSdk } from "../../../src/sdk";
+import { FiberRpcClient, RpcError, RpcUnauthorizedError } from "../../../src/rpc";
+import type { SdkEvent } from "../../../src/sdk";
+import { FiberLspSdk, SdkError } from "../../../src/sdk";
 import { TENANT_REGISTRY_MAX_SIGNED_AT_AGE_MS, TENANT_REGISTRY_MAX_SIGNED_AT_FUTURE_SKEW_MS } from "../../../src/signer";
 import { TimerMock } from "../../mocks/common";
 import { InMemorySignerStorage } from "../../mocks/policy";
 import { flush } from "../../utils/flush";
 import { rejection } from "../../utils/rejection";
 import { loadSigningVectors } from "../../utils/signing-vectors";
-import { CHANNEL, FUNDED, LSP_PUBKEY, TENANT_NODE_URL, tenantNode, tick } from "../../utils/tenant-flow";
+import { CHANNEL, FUNDED, LSP_PUBKEY, TENANT_NODE_URL, settleOpening, signFundingInputs, tenantNode, tick } from "../../utils/tenant-flow";
 import type { InMemoryTenantNode } from "../../utils/tenant-node";
 
 const vectors = loadSigningVectors();
@@ -38,13 +37,17 @@ const OTHER_REQUEST_ID = new Uint8Array(32).fill(0x52);
 
 const THIRD_REQUEST_ID = new Uint8Array(32).fill(0x53);
 
-// A `WitnessArgs` whose 65-byte lock stands for the user's signature.
-const SIGNED_WITNESS = hexToBytes(`5500000010000000550000005500000041000000${"5a".repeat(65)}`);
+// Thirty days past NOW_MS, a whole second; a token issued a minute later expires a minute later.
+const EXPIRES_AT_MS = 1_793_959_200_000n;
+
+const LATER_EXPIRES_AT_MS = 1_793_959_260_000n;
+
+const TOKEN_REFUSED = "the node refuses the token: Unauthorized";
 
 type RegistrationFlow = {
     node: InMemoryTenantNode;
     sdk: FiberLspSdk;
-    // Tokenless, standing for the operator's: the double reads no token.
+    // Tokenless: the double takes a call without a token as the operator's.
     operator: FiberRpcClient;
     timer: TimerMock;
     clock: { nowMs: number };
@@ -64,7 +67,6 @@ function flow(lspPubkey = LSP_PUBKEY): RegistrationFlow {
         fetch: node.fetch,
         timer,
         now,
-        nonceReuse: "allow",
     });
     const events: SdkEvent[] = [];
     sdk.onEvent((event) => events.push(event));
@@ -75,10 +77,22 @@ function register(h: RegistrationFlow, requestId: Uint8Array, signedAtMs: bigint
     return h.operator.registerTenant(h.sdk.signTenantRegistration({ requestId, signedAtMs }));
 }
 
-const signFundingInputs: SdkSignFundingInputs = (unsigned: Transaction) => Promise.resolve(unsigned.witnesses.map(() => SIGNED_WITNESS));
+async function refusedToken(h: RegistrationFlow): Promise<void> {
+    const refused = await rejection(h.sdk.listChannels());
+    expect(refused).toBeInstanceOf(SdkError);
+    expect(refused).toMatchObject({
+        code: "unauthorized",
+        message: TOKEN_REFUSED,
+        cause: new RpcUnauthorizedError("list_channels", "Unauthorized"),
+    });
+}
+
+function eventsOf(h: RegistrationFlow): string[] {
+    return h.events.map((event) => (event.type === "ERROR" ? `ERROR ${event.error.code}` : event.type));
+}
 
 describe("the tenant registration over the tenant node", () => {
-    it("registers the RootSigner the device signs for, its runtime cold and no channel bound", async () => {
+    it("registers the RootSigner the device signs for, its runtime cold and no channel bound, under a token of thirty days", async () => {
         const h = flow();
         expect(await register(h, REQUEST_ID, BigInt(NOW_MS))).toEqual({
             tenant: {
@@ -89,7 +103,8 @@ describe("the tenant registration over the tenant node", () => {
                 createdAtMs: BigInt(NOW_MS),
                 runtimeStatus: "cold",
             },
-            accessToken: "tenant node token 1",
+            accessToken: "tenant-node-token-1",
+            expiresAtMs: EXPIRES_AT_MS,
         });
         expect(h.sdk.tenantId).toBe(TENANT_ID);
         expect(h.node.calls.map((call) => call.method)).toEqual(["lsp_register_tenant"]);
@@ -100,11 +115,10 @@ describe("the tenant registration over the tenant node", () => {
         await register(h, REQUEST_ID, BigInt(NOW_MS));
         h.sdk.connect();
         await flush();
-        expect((await h.sdk.openChannel("opening-1", FUNDED, CHANNEL.localCloseScript, signFundingInputs)).channelId).toBe(
-            OPENING_CHANNEL_ID,
-        );
-        await tick(h, 3);
-        expect(h.events.map((event) => event.type)).toEqual(["SIGNING", "SIGNING", "CHANNEL_READY"]);
+        const opened = await settleOpening(h.timer, h.sdk.openChannel("opening-1", FUNDED, CHANNEL.localCloseScript, signFundingInputs));
+        expect(opened.channelId).toBe(OPENING_CHANNEL_ID);
+        await tick(h);
+        expect(eventsOf(h)).toEqual(["SIGNING", "SIGNING", "CHANNEL_READY"]);
         h.clock.nowMs += 60_000;
         expect(await register(h, OTHER_REQUEST_ID, BigInt(h.clock.nowMs))).toEqual({
             tenant: {
@@ -115,7 +129,8 @@ describe("the tenant registration over the tenant node", () => {
                 createdAtMs: BigInt(NOW_MS),
                 runtimeStatus: "active",
             },
-            accessToken: "tenant node token 2",
+            accessToken: "tenant-node-token-2",
+            expiresAtMs: LATER_EXPIRES_AT_MS,
         });
     });
 
@@ -132,6 +147,15 @@ describe("the tenant registration over the tenant node", () => {
                     channelId: OPENING_CHANNEL_ID,
                     requestId: new Uint8Array(32).fill(0x61),
                     signature: new Uint8Array(65).fill(0x62),
+                    signedTransaction: {
+                        version: 0,
+                        cellDeps: [],
+                        headerDeps: [],
+                        inputs: [],
+                        outputs: [],
+                        outputsData: [],
+                        witnesses: [],
+                    },
                 }),
             ),
         ).toBeInstanceOf(RpcError);
@@ -160,7 +184,7 @@ describe("the tenant registration over the tenant node", () => {
             code: -32000,
             message: "tenant registration request was already consumed",
         });
-        expect((await register(h, OTHER_REQUEST_ID, BigInt(NOW_MS) + 1n)).accessToken).toBe("tenant node token 2");
+        expect((await register(h, OTHER_REQUEST_ID, BigInt(NOW_MS) + 1n)).accessToken).toBe("tenant-node-token-2");
     });
 
     it.each([
@@ -200,5 +224,60 @@ describe("the tenant registration over the tenant node", () => {
             code: -32000,
             message: "invalid RootSigner registration proof: signature failed verification",
         });
+    });
+});
+
+describe("the tenant's token over the tenant node", () => {
+    it("serves the device under its token until the second it expires, in whole seconds, then refuses it as unauthorized", async () => {
+        const h = flow();
+        // Issued 999 ms into the second, it expires with the second's start thirty days later.
+        h.clock.nowMs = NOW_MS + 999;
+        const registered = await register(h, REQUEST_ID, BigInt(NOW_MS));
+        expect(registered.expiresAtMs).toBe(EXPIRES_AT_MS);
+        h.sdk.setBiscuitToken(registered.accessToken);
+        h.clock.nowMs = Number(EXPIRES_AT_MS) - 1;
+        expect(await h.sdk.listChannels()).toEqual([]);
+        h.clock.nowMs = Number(EXPIRES_AT_MS);
+        await refusedToken(h);
+        // A registration then issues a fresh token, which the node serves for thirty days more.
+        const renewed = await register(h, OTHER_REQUEST_ID, EXPIRES_AT_MS);
+        expect(renewed).toMatchObject({ accessToken: "tenant-node-token-2", expiresAtMs: 1_796_551_200_000n });
+        h.sdk.setBiscuitToken(renewed.accessToken);
+        expect(await h.sdk.listChannels()).toEqual([]);
+    });
+
+    it("refuses every token issued before the operator's revocation as unauthorized, the poll's too, and serves one issued after", async () => {
+        const h = flow();
+        const first = await register(h, REQUEST_ID, BigInt(NOW_MS));
+        h.sdk.setBiscuitToken(first.accessToken);
+        h.sdk.connect();
+        await flush();
+        await settleOpening(h.timer, h.sdk.openChannel("opening-1", FUNDED, CHANNEL.localCloseScript, signFundingInputs));
+        await tick(h);
+        expect(eventsOf(h)).toEqual(["SIGNING", "SIGNING", "CHANNEL_READY"]);
+        expect(await h.operator.revokeTenantTokens({ tenantId: TENANT_ID })).toEqual({ tenantId: TENANT_ID, tokenEpoch: 1n });
+        await tick(h);
+        // Each of the poll's steps that reads the node is refused.
+        expect(eventsOf(h).slice(3)).toEqual(["ERROR unauthorized", "ERROR unauthorized", "ERROR unauthorized"]);
+        await refusedToken(h);
+        const second = await register(h, OTHER_REQUEST_ID, BigInt(NOW_MS));
+        expect(second.accessToken).toBe("tenant-node-token-2");
+        h.sdk.setBiscuitToken(second.accessToken);
+        expect((await h.sdk.listChannels()).map((channel) => channel.channelId)).toEqual([OPENING_CHANNEL_ID]);
+        await tick(h);
+        expect(eventsOf(h)).toHaveLength(6);
+        h.sdk.setBiscuitToken(first.accessToken);
+        await refusedToken(h);
+        // A second revocation takes the token issued after the first.
+        expect(await h.operator.revokeTenantTokens({ tenantId: TENANT_ID })).toEqual({ tenantId: TENANT_ID, tokenEpoch: 2n });
+        h.sdk.setBiscuitToken(second.accessToken);
+        await refusedToken(h);
+    });
+
+    it("is refused the revocation of a tenant the node never registered", async () => {
+        const h = flow();
+        expect(await rejection(h.operator.revokeTenantTokens({ tenantId: TENANT_ID }))).toEqual(
+            new RpcError("lsp_revoke_tenant_tokens", -32000, `tenant ${TENANT_ID} is not registered`),
+        );
     });
 });

@@ -1,8 +1,8 @@
 import type { ChannelSigningTransition } from "../protocol";
 
 /**
- * Funding-cell spends sort the keys (`fiber-lib/src/fiber/channel.rs:11196-11209`); a revocation keeps the role order of the
- * lock it revokes (`:11287-11296`). Any other order aggregates a key nothing is locked under.
+ * Funding-cell spends sort the keys (`fiber-lib/src/fiber/channel.rs:9966-9970`, `:8367-8369`); a revocation keeps the role order
+ * of the lock it revokes (`:9981-9983`, `:8375-8391`). Any other order aggregates a key nothing is locked under.
  */
 export const SIGNING_KEY_ORDERS = {
     SendCommitmentSigned: "ascending",

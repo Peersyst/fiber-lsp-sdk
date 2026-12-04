@@ -1,10 +1,9 @@
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { MAX_ACCOUNT_INDEX, MAX_CHANNEL_INDEX, MAX_COMMITMENT_NUMBER, NONCE_CONTEXTS } from "../../../src/derivation/derivation.constants";
+import { MAX_ACCOUNT_INDEX, MAX_CHANNEL_INDEX, MAX_COMMITMENT_NUMBER } from "../../../src/derivation/derivation.constants";
 import type { FiberChannelKeys } from "../../../src/derivation/derivation.types";
-import { deriveChannelSeed, deriveNonceSeed, deriveWalletIdentityKey } from "../../../src/derivation/device-scheme";
+import { deriveChannelSeed, deriveWalletIdentityKey } from "../../../src/derivation/device-scheme";
 import {
     deriveChannelKeys,
-    derivePrivateKey,
     derivePublicKey,
     deriveTlcKey,
     getCommitmentPoint,
@@ -30,7 +29,7 @@ const vectors = loadInteropVectors();
 describe("cross-implementation vectors", () => {
     it("declares the scheme and the fiber release they were generated for", () => {
         expect(vectors.scheme_version).toBe(1);
-        expect(vectors.fiber_ref).toBe("d8dd6d28");
+        expect(vectors.fiber_ref).toBe("b6f722f5");
     });
 
     it("covers the boundaries of every input range", () => {
@@ -42,7 +41,6 @@ describe("cross-implementation vectors", () => {
             expect.arrayContaining([0, MAX_CHANNEL_INDEX]),
         );
         expect(vectors.sdk_scheme.master_seeds.map((entry) => entry.account_index)).toEqual(expect.arrayContaining([0, MAX_ACCOUNT_INDEX]));
-        expect(new Set(vectors.sdk_scheme.channel.nonce_seeds.map((entry) => entry.context))).toEqual(new Set(NONCE_CONTEXTS));
     });
 
     describe("CKB hashing", () => {
@@ -72,11 +70,6 @@ describe("cross-implementation vectors", () => {
                     expect(bytesToHex(deriveTlcKey(keys, commitment.n))).toBe(commitment.tlc_privkey);
                     expect(bytesToHex(pubkeyOf(deriveTlcKey(keys, commitment.n)))).toBe(commitment.tlc_pubkey);
                     expect(bytesToHex(derivePublicKey(pubkeyOf(keys.tlcBaseKey), point))).toBe(commitment.tlc_pubkey);
-                });
-
-                it("derives the musig2 nonce secret fiber would derive", () => {
-                    const point = hexToBytes(commitment.point);
-                    expect(bytesToHex(derivePrivateKey(keys.musig2BaseNonce, point))).toBe(commitment.musig2_nonce_seckey);
                 });
             });
         }
@@ -111,12 +104,6 @@ describe("cross-implementation vectors", () => {
                 expect(bytesToHex(channelSeed)).toBe(vectors.sdk_scheme.channel.seed);
                 expectChannelKeys(keys, vectors.sdk_scheme.channel.channel_keys);
             });
-
-            for (const entry of vectors.sdk_scheme.channel.nonce_seeds) {
-                it(`derives the ${entry.context} nonce seed for commitment ${entry.commitment_number}`, () => {
-                    expect(bytesToHex(deriveNonceSeed(keys, entry.commitment_number, entry.context))).toBe(entry.seed);
-                });
-            }
         });
 
         it("derives the device of the signing vectors from its master seed and channel index", () => {

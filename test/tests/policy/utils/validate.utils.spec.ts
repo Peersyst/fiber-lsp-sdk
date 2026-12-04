@@ -1,4 +1,5 @@
 import type {
+    ChannelNonceRecord,
     ChannelPins,
     ChannelPolicyRecord,
     DebitIntentRecord,
@@ -7,40 +8,45 @@ import type {
     SignedCommitmentRecord,
     WatchtowerSpendRecord,
 } from "../../../../src/policy";
-import { isChannelPolicyRecord, isDebitIntentRecord, isHoldInvoicePolicyRecord } from "../../../../src/policy/utils/validate.utils";
+import { ChannelPolicyRecordVersionError } from "../../../../src/policy";
+import {
+    assertChannelPolicyRecordVersion,
+    isChannelPolicyRecord,
+    isDebitIntentRecord,
+    isHoldInvoicePolicyRecord,
+} from "../../../../src/policy/utils/validate.utils";
 
 const MAX_COMMITMENT_NUMBER = 2 ** 48 - 1;
 
 // The "ckb, no tlcs, for remote" commitment cell: molecule written by hand, its lock args committing the body below.
-const COMMITMENT_ARGS = "7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a00000000000000000d192bbc331c35aebda34ea9953c40f79a54bab89";
-const COMMITMENT_OUTPUT =
-    "8600000010000000180000008600000038e5c483160000006e000000100000003000000031000000740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc" +
-    `90b1a748438afcdf81d80139000000${COMMITMENT_ARGS}00`;
+const COMMITMENT_ARGS = "7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a00000000000000000a3fb323d57dc2dd514d0f7640d3a778b930ceb26";
+const LOCK_HEAD = "100000003000000031000000740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc90b1a748438afcdf81d801";
+// The settlement flag, then the feature byte.
+const COMMITMENT_OUTPUT = `8700000010000000180000008700000037c6ba89160000006f000000${LOCK_HEAD}3a000000${COMMITMENT_ARGS}0001`;
 // The same cell flagged as a settlement unlock's remainder.
-const REMAINDER_OUTPUT = COMMITMENT_OUTPUT.slice(0, -2) + "01";
+const REMAINDER_OUTPUT = COMMITMENT_OUTPUT.slice(0, -4) + "0101";
 const TYPED_OUTPUT =
-    "cf00000010000000180000008600000038e5c483160000006e000000100000003000000031000000740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc" +
-    `90b1a748438afcdf81d80139000000${COMMITMENT_ARGS}00` +
+    `d000000010000000180000008700000037c6ba89160000006f000000${LOCK_HEAD}3a000000${COMMITMENT_ARGS}0001` +
     "490000001000000030000000310000009bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce80114000000b502c4a25f89b69ac44329eed55950843ab24495";
 // Args of 20 bytes: a secp256k1 lock's, no commitment lock's.
 const SHORT_ARGS_OUTPUT =
     "6100000010000000180000006100000038e5c4831600000049000000100000003000000031000000740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc" +
     "90b1a748438afcdf81d801140000007ff980b4d180ee128bbfc295ef936f8d73a5dea5";
+// The same args without the feature byte, 57 bytes.
+const FEATURELESS_OUTPUT = `8600000010000000180000008600000037c6ba89160000006e000000${LOCK_HEAD}39000000${COMMITMENT_ARGS}00`;
 const SETTLEMENT_WITNESS =
-    "00e5b099614920970b0ec3c35f979f4d1a070336d600f831c60500000000000000000000006b5e8d9ad1828550472e07fe80b39585cc0837d600ef92bd10" +
+    "00e5b099614920970b0ec3c35f979f4d1a070336d600f831c60500000000000000000000006b5e8d9ad1828550472e07fe80b39585cc0837d600d088c310" +
     "0000000000000000000000";
-// 85 bytes: an entry of the legacy layout the record pins.
-const TLC_ENTRY = "cd".repeat(85);
+const TLC_ENTRY = "cd".repeat(97);
 
 describe("isChannelPolicyRecord", () => {
     function record(): ChannelPolicyRecord {
         return {
-            version: 1,
+            version: 2,
             channelId: "0x1f".padEnd(66, "a"),
-            lastSignedCommitmentNumbers: { "COMMITMENT:local": 5, "REVOKE:remote": 4 },
-            signedSessions: { "COMMITMENT:5": "ab".repeat(32), "REVOKE:4": "cd".repeat(32) },
-            nonceReuse: { "COMMITMENT:5": { sessionCommitment: "ef".repeat(32), message: "12".repeat(32) } },
-            commitmentHashes: { remote: { commitmentNumber: 5, txHash: "34".repeat(32) } },
+            lastSignedCommitmentNumbers: { "revocation:local": 5, "revocation:remote": 4, announcement: 0 },
+            nonces: nonces(),
+            commitmentHashes: { remote: { ...commitment(), commitmentNumber: 5, txHash: "34".repeat(32) } },
             revocations: [
                 { version: 2, forRemote: true, signature: "56".repeat(64) },
                 { version: 3, forRemote: true, signature: "78".repeat(64) },
@@ -50,11 +56,40 @@ describe("isChannelPolicyRecord", () => {
         };
     }
 
+    // An opening's nonce, one bound and the one its answer published.
+    function nonces(): ChannelNonceRecord[] {
+        return [
+            {
+                publicNonce: "02" + "a1".repeat(32) + "03" + "a2".repeat(32),
+                seed: "b1".repeat(32),
+                boundContent: null,
+                publishedWith: null,
+            },
+            {
+                publicNonce: "03" + "a3".repeat(32) + "02" + "a4".repeat(32),
+                seed: "b2".repeat(32),
+                boundContent: "c1".repeat(32),
+                publishedWith: null,
+            },
+            {
+                publicNonce: "02" + "a5".repeat(32) + "02" + "a6".repeat(32),
+                seed: "b3".repeat(32),
+                boundContent: null,
+                publishedWith: "c1".repeat(32),
+            },
+        ];
+    }
+
+    function withNonce(override: Record<string, unknown>): Record<string, unknown> {
+        const [first, ...rest] = nonces();
+        return { ...record(), nonces: [{ ...first, ...override }, ...rest] };
+    }
+
     function pins(): ChannelPins {
         return {
             fundedShannons: "71900000000",
             localCloseScript: "55000000100000003000000031000000" + "74".repeat(32) + "01" + "0400000000",
-            localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: "10000000000" },
+            localReservedCkbShannons: "10000000000",
             udtTypeScript: null,
             fundingOutPoint: `${"6f".repeat(32)}:0`,
             fundingCapacityShannons: "96700000000",
@@ -65,7 +100,6 @@ describe("isChannelPolicyRecord", () => {
             commitmentFeeRate: "1000",
             remoteReservedCkbShannons: "6300000000",
             remoteCloseScript: "55000000100000003000000031000000" + "01".repeat(32) + "02" + "20000000" + "06".repeat(32),
-            lockLayout: "legacy",
         };
     }
 
@@ -81,7 +115,7 @@ describe("isChannelPolicyRecord", () => {
                     direction: "offered",
                     hashAlgorithm: "ckb-hash",
                     boundPaymentHash: "33".repeat(20),
-                    fullPaymentHash: null,
+                    fullPaymentHash: "33".repeat(20) + "ab".repeat(12),
                     amountShannons: "100",
                     expirySeconds: "1700000000",
                 },
@@ -108,14 +142,13 @@ describe("isChannelPolicyRecord", () => {
             isChannelPolicyRecord({
                 ...record(),
                 lastSignedCommitmentNumbers: {},
-                signedSessions: {},
-                nonceReuse: {},
+                nonces: [],
                 commitmentHashes: {},
                 revocations: [],
                 pins: {
                     fundedShannons: "0",
                     localCloseScript: pins().localCloseScript,
-                    localReservedCkbShannons: { legacy: "0", fullPaymentHash: "0" },
+                    localReservedCkbShannons: "0",
                     udtTypeScript: null,
                 },
                 views: {
@@ -130,13 +163,27 @@ describe("isChannelPolicyRecord", () => {
         expect(
             isChannelPolicyRecord({
                 ...record(),
-                lastSignedCommitmentNumbers: { "COMMITMENT:local": MAX_COMMITMENT_NUMBER },
-                signedSessions: { [`COMMITMENT:${MAX_COMMITMENT_NUMBER}`]: "ab".repeat(32) },
-                nonceReuse: { [`COMMITMENT:${MAX_COMMITMENT_NUMBER}`]: { sessionCommitment: "ef".repeat(32), message: "12".repeat(32) } },
-                commitmentHashes: { local: { commitmentNumber: MAX_COMMITMENT_NUMBER, txHash: "34".repeat(32) } },
+                lastSignedCommitmentNumbers: { "revocation:local": MAX_COMMITMENT_NUMBER, "revocation:remote": MAX_COMMITMENT_NUMBER },
+                commitmentHashes: { local: { ...commitment(), commitmentNumber: MAX_COMMITMENT_NUMBER } },
                 revocations: [{ version: MAX_COMMITMENT_NUMBER - 1, forRemote: true, signature: "56".repeat(64) }],
             }),
         ).toBe(true);
+    });
+
+    // At most 8 rotations.
+    it.each([0, 1, 8])("accepts a commitment signed again under %i other nonces", (rotations) => {
+        expect(isChannelPolicyRecord({ ...record(), commitmentHashes: { remote: { ...commitment(), rotations } } })).toBe(true);
+        expect(isChannelPolicyRecord({ ...record(), commitmentHashes: { local: { ...commitment(), rotations } } })).toBe(true);
+    });
+
+    it.each<[string, unknown]>([
+        ["past the cap", 9],
+        ["negative", -1],
+        ["fractional", 1.5],
+        ["in a string", "1"],
+        ["null", null],
+    ])("rejects a commitment's rotations %s", (_, rotations) => {
+        expect(isChannelPolicyRecord({ ...record(), commitmentHashes: { remote: { ...commitment(), rotations } } })).toBe(false);
     });
 
     it("tolerates unknown extra fields", () => {
@@ -149,14 +196,14 @@ describe("isChannelPolicyRecord", () => {
         expect(isChannelPolicyRecord(value)).toBe(false);
     });
 
-    // JSON.parse creates __proto__ as an own property; it must neither pollute nor pass as a slot key.
+    // JSON.parse makes __proto__ an own property, which must not pass as a lane either.
     it("handles __proto__ keys without prototype pollution", () => {
         const withExtra = JSON.parse(`{"__proto__":{"polluted":true},${JSON.stringify(record()).slice(1)}`) as unknown;
         expect(isChannelPolicyRecord(withExtra)).toBe(true);
         expect(({} as Record<string, unknown>).polluted).toBeUndefined();
 
-        const inDigests = { ...record(), signedSessions: JSON.parse('{"__proto__":"' + "ab".repeat(32) + '"}') as unknown };
-        expect(isChannelPolicyRecord(inDigests)).toBe(false);
+        const inLanes = { ...record(), lastSignedCommitmentNumbers: JSON.parse('{"__proto__":4}') as unknown };
+        expect(isChannelPolicyRecord(inLanes)).toBe(false);
     });
 
     it.each([null, undefined, [], "record", 42])("rejects the non-object %p", (value) => {
@@ -165,63 +212,34 @@ describe("isChannelPolicyRecord", () => {
 
     it.each([
         ["a missing version", { version: undefined }],
-        ["a future version", { version: 2 }],
-        ["a string version", { version: "1" }],
+        // Signed under deterministic nonces: never migrated.
+        ["the retired version 1", { version: 1 }],
+        ["a future version", { version: 3 }],
+        ["a string version", { version: "2" }],
         ["an empty channel id", { channelId: "" }],
         ["a numeric channel id", { channelId: 3 }],
         ["counters that are not an object", { lastSignedCommitmentNumbers: [] }],
-        ["a counter for an unknown lane", { lastSignedCommitmentNumbers: { SETTLEMENT: 1 } }],
-        // The form before the lanes: one counter per context.
-        ["a counter keyed by its context alone", { lastSignedCommitmentNumbers: { COMMITMENT: 1 } }],
-        ["a commitment counter on the remote lane", { lastSignedCommitmentNumbers: { "COMMITMENT:remote": 1 } }],
-        ["a counter above the commitment cap", { lastSignedCommitmentNumbers: { "COMMITMENT:local": MAX_COMMITMENT_NUMBER + 1 } }],
-        ["a negative counter", { lastSignedCommitmentNumbers: { "REVOKE:local": -1 } }],
-        ["a fractional counter", { lastSignedCommitmentNumbers: { ANNOUNCEMENT: 0.5 } }],
-        ["digests that are not an object", { signedSessions: [] }],
-        ["a slot without a number", { signedSessions: { COMMITMENT: "ab".repeat(32) } }],
-        ["a slot with an unknown context", { signedSessions: { "SETTLEMENT:1": "ab".repeat(32) } }],
-        ["a slot with a non-canonical number", { signedSessions: { "COMMITMENT:01": "ab".repeat(32) } }],
-        ["a slot above the commitment cap", { signedSessions: { [`COMMITMENT:${MAX_COMMITMENT_NUMBER + 1}`]: "ab".repeat(32) } }],
-        ["a digest that is not 32 bytes", { signedSessions: { "COMMITMENT:5": "ab".repeat(31) } }],
-        ["an uppercase digest", { signedSessions: { "COMMITMENT:5": "AB".repeat(32) } }],
-        ["a slot of the retired close context", { signedSessions: { "CLOSE:5": "ab".repeat(32) } }],
-        ["a reuse log that is not an object", { nonceReuse: [] }],
-        ["a reuse entry that is not an object", { nonceReuse: { "COMMITMENT:5": "ef".repeat(32) } }],
-        [
-            "a reuse entry on a malformed slot",
-            { nonceReuse: { "COMMITMENT:05": { sessionCommitment: "ef".repeat(32), message: "12".repeat(32) } } },
-        ],
-        // Only a served slot can serve a second session.
-        [
-            "a reuse entry on a slot that served nothing",
-            { nonceReuse: { "COMMITMENT:6": { sessionCommitment: "ef".repeat(32), message: "12".repeat(32) } } },
-        ],
-        [
-            "a reuse entry repeating the slot's first session",
-            { nonceReuse: { "COMMITMENT:5": { sessionCommitment: "ab".repeat(32), message: "12".repeat(32) } } },
-        ],
-        ["a reuse entry without its session", { nonceReuse: { "COMMITMENT:5": { message: "12".repeat(32) } } }],
-        ["a reuse entry without its message", { nonceReuse: { "COMMITMENT:5": { sessionCommitment: "ef".repeat(32) } } }],
-        [
-            "a reuse entry with a short session",
-            { nonceReuse: { "COMMITMENT:5": { sessionCommitment: "ef".repeat(31), message: "12".repeat(32) } } },
-        ],
-        [
-            "a reuse entry with an uppercase message",
-            { nonceReuse: { "COMMITMENT:5": { sessionCommitment: "ef".repeat(32), message: "AB".repeat(32) } } },
-        ],
+        ["a counter for an unknown lane", { lastSignedCommitmentNumbers: { closing: 0 } }],
+        // Version 1's lanes: a commitment is ordered by its view now.
+        ["a counter on a lane of version 1", { lastSignedCommitmentNumbers: { "COMMITMENT:local": 1 } }],
+        ["a commitment counter", { lastSignedCommitmentNumbers: { "commitment:local": 1 } }],
+        ["a capitalised lane", { lastSignedCommitmentNumbers: { Announcement: 0 } }],
+        ["a counter above the commitment cap", { lastSignedCommitmentNumbers: { "revocation:local": MAX_COMMITMENT_NUMBER + 1 } }],
+        ["a negative counter", { lastSignedCommitmentNumbers: { "revocation:local": -1 } }],
+        ["a fractional counter", { lastSignedCommitmentNumbers: { announcement: 0.5 } }],
+        ["a numeric string counter", { lastSignedCommitmentNumbers: { "revocation:remote": "4" } }],
         ["commitment hashes that are not an object", { commitmentHashes: [] }],
-        ["a commitment hash under an unknown view", { commitmentHashes: { forRemote: { commitmentNumber: 5, txHash: "34".repeat(32) } } }],
+        ["a commitment hash under an unknown view", { commitmentHashes: { forRemote: commitment() } }],
         ["a commitment hash that is not an object", { commitmentHashes: { remote: "34".repeat(32) } }],
-        ["a commitment hash without its number", { commitmentHashes: { remote: { txHash: "34".repeat(32) } } }],
+        ["a commitment hash without its number", { commitmentHashes: { remote: { ...commitment(), commitmentNumber: undefined } } }],
         [
             "a commitment hash above the commitment cap",
-            { commitmentHashes: { remote: { commitmentNumber: MAX_COMMITMENT_NUMBER + 1, txHash: "34".repeat(32) } } },
+            { commitmentHashes: { remote: { ...commitment(), commitmentNumber: MAX_COMMITMENT_NUMBER + 1 } } },
         ],
-        ["a commitment hash with a negative number", { commitmentHashes: { local: { commitmentNumber: -1, txHash: "34".repeat(32) } } }],
-        ["a commitment hash without its hash", { commitmentHashes: { remote: { commitmentNumber: 5 } } }],
-        ["a commitment hash of 31 bytes", { commitmentHashes: { remote: { commitmentNumber: 5, txHash: "34".repeat(31) } } }],
-        ["a commitment hash in uppercase", { commitmentHashes: { remote: { commitmentNumber: 5, txHash: "AB".repeat(32) } } }],
+        ["a commitment hash with a negative number", { commitmentHashes: { local: { ...commitment(), commitmentNumber: -1 } } }],
+        ["a commitment hash without its hash", { commitmentHashes: { remote: { ...commitment(), txHash: undefined } } }],
+        ["a commitment hash of 31 bytes", { commitmentHashes: { remote: { ...commitment(), txHash: "34".repeat(31) } } }],
+        ["a commitment hash in uppercase", { commitmentHashes: { remote: { ...commitment(), txHash: "AB".repeat(32) } } }],
         ["revocations that are not an array", { revocations: {} }],
         ["a revocation that is not an object", { revocations: ["56".repeat(64)] }],
         ["a revocation without its version", { revocations: [{ forRemote: true, signature: "56".repeat(64) }] }],
@@ -258,6 +276,56 @@ describe("isChannelPolicyRecord", () => {
         ["a view that is not an object", { views: { remote: snapshot(), local: "snapshot" } }],
     ])("rejects a record with %s", (_, override) => {
         expect(isChannelPolicyRecord({ ...record(), ...override })).toBe(false);
+    });
+
+    it.each(["publicNonce", "seed", "boundContent", "publishedWith"])("rejects a nonce missing %s", (field) => {
+        const [first, ...rest] = nonces();
+        const nonce: Record<string, unknown> = { ...first };
+        delete nonce[field];
+        expect(isChannelPolicyRecord({ ...record(), nonces: [nonce, ...rest] })).toBe(false);
+    });
+
+    it.each([
+        ["a pool that is not an array", { ...record(), nonces: {} }],
+        ["a null pool", { ...record(), nonces: null }],
+        ["a nonce that is not an object", { ...record(), nonces: ["02" + "a1".repeat(65)] }],
+        ["a public nonce of 65 bytes", withNonce({ publicNonce: "02" + "a1".repeat(64) })],
+        ["a public nonce of 67 bytes", withNonce({ publicNonce: "02" + "a1".repeat(66) })],
+        ["an uppercase public nonce", withNonce({ publicNonce: "02" + "A1".repeat(32) + "03" + "a2".repeat(32) })],
+        ["a 0x-prefixed public nonce", withNonce({ publicNonce: "0x" + "a1".repeat(65) })],
+        ["a null public nonce", withNonce({ publicNonce: null })],
+        ["a seed of 31 bytes", withNonce({ seed: "b1".repeat(31) })],
+        ["a seed of 33 bytes", withNonce({ seed: "b1".repeat(33) })],
+        ["an uppercase seed", withNonce({ seed: "B1".repeat(32) })],
+        ["a seed that is not hex", withNonce({ seed: "zz".repeat(32) })],
+        ["a null seed", withNonce({ seed: null })],
+        ["a bound content of 31 bytes", withNonce({ boundContent: "c2".repeat(31) })],
+        ["a bound content of 33 bytes", withNonce({ boundContent: "c2".repeat(33) })],
+        ["an uppercase bound content", withNonce({ boundContent: "C2".repeat(32) })],
+        ["an empty bound content", withNonce({ boundContent: "" })],
+        ["a bound content that is undefined", withNonce({ boundContent: undefined })],
+        ["a bound content that is no string", withNonce({ boundContent: 1 })],
+        ["a published-with content of 31 bytes", withNonce({ publishedWith: "c1".repeat(31) })],
+        ["a published-with content of 33 bytes", withNonce({ publishedWith: "c1".repeat(33) })],
+        ["an uppercase published-with content", withNonce({ publishedWith: "C1".repeat(32) })],
+        ["a published-with content that is undefined", withNonce({ publishedWith: undefined })],
+        ["a published-with content that is false", withNonce({ publishedWith: false })],
+        // Published with an answer to a request the pool never signed.
+        ["a published-with content no nonce is bound to", withNonce({ publishedWith: "c2".repeat(32) })],
+        ["two nonces under one public nonce", withNonce({ publicNonce: "02" + "a5".repeat(32) + "02" + "a6".repeat(32) })],
+        // One seed is one secret nonce, which two records could sign twice under.
+        ["two nonces from one seed", withNonce({ seed: "b2".repeat(32) })],
+        ["two nonces bound to one content", withNonce({ boundContent: "c1".repeat(32) })],
+    ])("rejects a record with %s", (_, value) => {
+        expect(isChannelPolicyRecord(value)).toBe(false);
+    });
+
+    it("accepts a nonce bound to a content once its answer published it", () => {
+        expect(isChannelPolicyRecord(withNonce({ boundContent: "c2".repeat(32), publishedWith: "c1".repeat(32) }))).toBe(true);
+    });
+
+    it("accepts several nonces published with one answer", () => {
+        expect(isChannelPolicyRecord(withNonce({ publishedWith: "c1".repeat(32) }))).toBe(true);
     });
 
     it.each(["fundedShannons", "localCloseScript", "localReservedCkbShannons", "udtTypeScript"])(
@@ -306,41 +374,23 @@ describe("isChannelPolicyRecord", () => {
         ["an uppercase peer TLC base key", { remoteTlcBasePubkey: "03" + "AB".repeat(32) }],
         ["a delay above u64", { commitmentDelayEpoch: "18446744073709551616" }],
         ["a fee rate with a leading zero", { commitmentFeeRate: "01000" }],
-        ["a local reserve as one string, the form before the layouts", { localReservedCkbShannons: "9900000000" }],
+        // Version 1's form, one reserve per lock layout.
+        ["a local reserve by layout", { localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: "10000000000" } }],
         ["a null local reserve", { localReservedCkbShannons: null }],
-        ["a local reserve that is an array", { localReservedCkbShannons: ["9900000000", "10000000000"] }],
-        ["a local reserve missing the legacy layout", { localReservedCkbShannons: { fullPaymentHash: "10000000000" } }],
-        ["a local reserve missing the full-hash layout", { localReservedCkbShannons: { legacy: "9900000000" } }],
-        [
-            "a local reserve under a third layout",
-            { localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: "10000000000", future: "10100000000" } },
-        ],
-        ["a negative local reserve", { localReservedCkbShannons: { legacy: "-1", fullPaymentHash: "10000000000" } }],
-        ["a numeric local reserve", { localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: 10000000000 } }],
-        ["a local reserve in hex", { localReservedCkbShannons: { legacy: "0x1", fullPaymentHash: "10000000000" } }],
-        ["a local reserve with a leading zero", { localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: "010000000000" } }],
-        ["a local reserve above u64", { localReservedCkbShannons: { legacy: "18446744073709551616", fullPaymentHash: "10000000000" } }],
+        ["a negative local reserve", { localReservedCkbShannons: "-1" }],
+        ["a numeric local reserve", { localReservedCkbShannons: 10000000000 }],
+        ["a local reserve in hex", { localReservedCkbShannons: "0x1" }],
+        ["a local reserve with a leading zero", { localReservedCkbShannons: "010000000000" }],
+        ["an empty local reserve", { localReservedCkbShannons: "" }],
+        ["a local reserve above u64", { localReservedCkbShannons: "18446744073709551616" }],
         ["a remote reserve of more digits than u64 has", { remoteReservedCkbShannons: "1".repeat(21) }],
         ["a pin set to null", { commitmentFeeRate: null }],
-        ["a lock layout fiber does not define", { lockLayout: "full_payment_hash" }],
-        ["a capitalised lock layout", { lockLayout: "Legacy" }],
-        ["an empty lock layout", { lockLayout: "" }],
-        ["a null lock layout", { lockLayout: null }],
-        ["a numeric lock layout", { lockLayout: 1 }],
     ])("rejects pins with %s", (_, override) => {
         expect(isChannelPolicyRecord(withPins(override))).toBe(false);
     });
 
-    it.each(["legacy", "fullPaymentHash"])("accepts the %s lock layout", (lockLayout) => {
-        expect(isChannelPolicyRecord(withPins({ lockLayout }))).toBe(true);
-    });
-
-    it("accepts the reserves at u64's maximum under both layouts", () => {
-        expect(
-            isChannelPolicyRecord(
-                withPins({ localReservedCkbShannons: { legacy: "18446744073709551615", fullPaymentHash: "18446744073709551615" } }),
-            ),
-        ).toBe(true);
+    it("accepts the local reserve at u64's maximum", () => {
+        expect(isChannelPolicyRecord(withPins({ localReservedCkbShannons: "18446744073709551615" }))).toBe(true);
     });
 
     it("accepts the boundary out point index and u64 values", () => {
@@ -399,7 +449,9 @@ describe("isChannelPolicyRecord", () => {
     it.each([
         ["an unknown direction", { direction: "forwarded" }],
         ["an algorithm fiber does not define", { hashAlgorithm: "ckb_hash" }],
-        ["a full 32-byte hash", { boundPaymentHash: "33".repeat(32) }],
+        // The next two are prefixes of the full hash: only the bound hash's own form refuses them.
+        ["a bound hash that is the full 32-byte hash", { boundPaymentHash: "33".repeat(20) + "ab".repeat(12) }],
+        ["a bound hash of 19 bytes", { boundPaymentHash: "33".repeat(19) }],
         ["an uppercase hash", { boundPaymentHash: "AB".repeat(20) }],
         ["an amount that is not decimal", { amountShannons: "1e3" }],
         ["a numeric expiry", { expirySeconds: 1700000000 }],
@@ -417,6 +469,8 @@ describe("isChannelPolicyRecord", () => {
         ],
         ["a numeric full hash", { fullPaymentHash: 0 }],
         ["an undefined full hash", { fullPaymentHash: undefined }],
+        // Version 1's mark of a TLC under the legacy layout, which bound 20 bytes alone.
+        ["a null full hash", { fullPaymentHash: null }],
     ])("rejects a TLC with %s", (_, override) => {
         expect(isChannelPolicyRecord(withTlc(override))).toBe(false);
     });
@@ -425,8 +479,8 @@ describe("isChannelPolicyRecord", () => {
         expect(isChannelPolicyRecord(withTlc({ expirySeconds: "18446744073709551615" }))).toBe(true);
     });
 
-    it("accepts a TLC binding the whole hash its bound hash is the prefix of", () => {
-        expect(isChannelPolicyRecord(withTlc({ fullPaymentHash: "33".repeat(20) + "ab".repeat(12) }))).toBe(true);
+    it("accepts a TLC whose whole hash repeats its bound hash", () => {
+        expect(isChannelPolicyRecord(withTlc({ fullPaymentHash: "33".repeat(32) }))).toBe(true);
     });
 
     function commitment(): SignedCommitmentRecord {
@@ -445,8 +499,9 @@ describe("isChannelPolicyRecord", () => {
             view: "remote",
             commitmentNumber: 5,
             tlcEntry: TLC_ENTRY,
-            txHash: "5f".repeat(32),
+            templateHash: "5f".repeat(32),
             remainder: { output: REMAINDER_OUTPUT, outputData: "" },
+            payout: { output: SHORT_ARGS_OUTPUT, outputData: "" },
             signature: "b4".repeat(65),
             applied: false,
         };
@@ -466,23 +521,20 @@ describe("isChannelPolicyRecord", () => {
 
     function previous(): Record<string, unknown> {
         const { source, settlementWitness } = commitment();
-        return { commitmentNumber: 4, source, settlementWitness };
+        return { commitmentNumber: 4, source, settlementWitness, tlcs: snapshot().tlcs };
     }
 
     function withPrevious(override: Record<string, unknown>): Record<string, unknown> {
         return { ...record(), previousRemoteCommitment: { ...previous(), ...override } };
     }
 
-    it("accepts a commitment with its cell and settlement body, and one without, signed before the record kept them", () => {
-        expect(
-            isChannelPolicyRecord({
-                ...record(),
-                commitmentHashes: { remote: commitment(), local: { commitmentNumber: 5, txHash: "34".repeat(32) } },
-            }),
-        ).toBe(true);
+    it("accepts a commitment in each view, with its cell and settlement body", () => {
+        expect(isChannelPolicyRecord({ ...record(), commitmentHashes: { remote: commitment(), local: commitment() } })).toBe(true);
     });
 
     it.each([
+        // Version 1 kept neither for a commitment signed before it kept them.
+        ["neither its cell nor its settlement body", { source: undefined, settlementWitness: undefined }],
         ["a cell without its settlement body", { settlementWitness: undefined }],
         ["a settlement body without its cell", { source: undefined }],
         ["a cell that is not an object", { source: COMMITMENT_OUTPUT }],
@@ -494,8 +546,8 @@ describe("isChannelPolicyRecord", () => {
             {
                 source: {
                     output: COMMITMENT_OUTPUT.replace(
-                        "d192bbc331c35aebda34ea9953c40f79a54bab89",
-                        "555e6d27ea3c664b1aec27d6b30dbc42de99abbb",
+                        "a3fb323d57dc2dd514d0f7640d3a778b930ceb26",
+                        "516ca89c73629910da52e1c9a0a48ffec4787c3b",
                     ),
                     outputData: "",
                 },
@@ -503,7 +555,7 @@ describe("isChannelPolicyRecord", () => {
             },
         ],
         // A balance's amount moved by one: a body, but not the one the args commit.
-        ["a settlement body the lock args do not commit", { settlementWitness: SETTLEMENT_WITNESS.replace("00ef92bd10", "01ef92bd10") }],
+        ["a settlement body the lock args do not commit", { settlementWitness: SETTLEMENT_WITNESS.replace("00d088c310", "01d088c310") }],
     ])("rejects a commitment with %s", (_, override) => {
         expect(isChannelPolicyRecord(withCommitment(override))).toBe(false);
     });
@@ -515,6 +567,7 @@ describe("isChannelPolicyRecord", () => {
         ["an output no molecule reader takes", { output: COMMITMENT_OUTPUT.slice(0, -2) }],
         ["an output with a type", { output: TYPED_OUTPUT }],
         ["an output whose lock is no commitment lock's", { output: SHORT_ARGS_OUTPUT }],
+        ["an output whose lock args lack the feature byte", { output: FEATURELESS_OUTPUT }],
         ["the output of a remainder", { output: REMAINDER_OUTPUT }],
         ["output data", { outputData: "00" }],
         ["no output data", { outputData: undefined }],
@@ -536,7 +589,7 @@ describe("isChannelPolicyRecord", () => {
             "a previous remote commitment at a negative version, below a last one at 0",
             {
                 ...record(),
-                commitmentHashes: { remote: { commitmentNumber: 0, txHash: "34".repeat(32) } },
+                commitmentHashes: { remote: commitment() },
                 previousRemoteCommitment: { ...previous(), commitmentNumber: -1 },
             },
         ],
@@ -545,7 +598,13 @@ describe("isChannelPolicyRecord", () => {
         ["a previous remote commitment without its settlement body", withPrevious({ settlementWitness: undefined })],
         [
             "a previous remote commitment whose cell's lock args do not commit its settlement body",
-            withPrevious({ settlementWitness: SETTLEMENT_WITNESS.replace("00ef92bd10", "01ef92bd10") }),
+            withPrevious({ settlementWitness: SETTLEMENT_WITNESS.replace("00d088c310", "01d088c310") }),
+        ],
+        ["a previous remote commitment without its TLCs", withPrevious({ tlcs: undefined })],
+        ["a previous remote commitment whose TLCs are not an array", withPrevious({ tlcs: {} })],
+        [
+            "a previous remote commitment with a TLC that is not one",
+            withPrevious({ tlcs: [{ ...snapshot().tlcs[0], fullPaymentHash: null }] }),
         ],
     ])("rejects %s", (_, value) => {
         expect(isChannelPolicyRecord(value)).toBe(false);
@@ -565,20 +624,20 @@ describe("isChannelPolicyRecord", () => {
     });
 
     // One per TLC and one for the balance, in each of the three commitments a watchtower settles.
-    it("accepts 768 spends, and no more", () => {
+    it("accepts 765 spends, and no more", () => {
         const spends = (count: number) =>
             Array.from({ length: count }, (_, index) => ({
                 ...spend(),
                 requestId: index.toString(16).padStart(64, "0"),
                 commitmentNumber: index,
             }));
-        expect(isChannelPolicyRecord({ ...record(), watchtowerSpends: spends(768) })).toBe(true);
-        expect(isChannelPolicyRecord({ ...record(), watchtowerSpends: spends(769) })).toBe(false);
+        expect(isChannelPolicyRecord({ ...record(), watchtowerSpends: spends(765) })).toBe(true);
+        expect(isChannelPolicyRecord({ ...record(), watchtowerSpends: spends(766) })).toBe(false);
     });
 
     it.each([
         ["another commitment's", { commitmentNumber: 4 }],
-        ["another TLC's", { tlcEntry: "ce".repeat(85) }],
+        ["another TLC's", { tlcEntry: "ce".repeat(97) }],
         ["the balance's", { purpose: { kind: "settlement" }, tlcEntry: null }],
     ])("accepts a second spend of %s unlock", (_, override) => {
         const second = { ...spend(), requestId: "dd".repeat(32), ...override };
@@ -586,10 +645,7 @@ describe("isChannelPolicyRecord", () => {
     });
 
     it("accepts a second spend of the same unlock in the other view's commitment", () => {
-        const commitmentHashes = {
-            remote: { commitmentNumber: 5, txHash: "34".repeat(32) },
-            local: { commitmentNumber: 5, txHash: "35".repeat(32) },
-        };
+        const commitmentHashes = { remote: commitment(), local: commitment() };
         const second = { ...spend(), requestId: "dd".repeat(32), view: "local" };
         expect(isChannelPolicyRecord({ ...record(), commitmentHashes, watchtowerSpends: [spend(), second] })).toBe(true);
     });
@@ -626,19 +682,31 @@ describe("isChannelPolicyRecord", () => {
         ["a commitment number above the chain's last", { commitmentNumber: MAX_COMMITMENT_NUMBER + 1 }],
         ["a fractional commitment number", { commitmentNumber: 4.5 }],
         ["an empty TLC entry", { tlcEntry: "" }],
-        ["an uppercase TLC entry", { tlcEntry: "CD".repeat(85) }],
-        ["a TLC entry a byte short of its layout's", { tlcEntry: "cd".repeat(84) }],
-        ["a TLC entry a byte past its layout's", { tlcEntry: "cd".repeat(86) }],
-        ["a TLC entry of the layout the record did not pin", { tlcEntry: "cd".repeat(97) }],
+        ["an uppercase TLC entry", { tlcEntry: "CD".repeat(97) }],
+        ["a TLC entry a byte short", { tlcEntry: "cd".repeat(96) }],
+        ["a TLC entry a byte long", { tlcEntry: "cd".repeat(98) }],
+        // Version 1's legacy layout bound 20 bytes of the payment hash.
+        ["a TLC entry of the legacy layout", { tlcEntry: "cd".repeat(85) }],
         ["a TLC entry of half a byte", { tlcEntry: "c" }],
         ["no TLC entry under a TLC key", { tlcEntry: null }],
         ["a TLC entry under the settlement key", { purpose: { kind: "settlement" } }],
-        ["a tx hash of 31 bytes", { txHash: "5f".repeat(31) }],
+        ["a template hash of 31 bytes", { templateHash: "5f".repeat(31) }],
+        ["a template hash of 33 bytes", { templateHash: "5f".repeat(33) }],
+        ["an uppercase template hash", { templateHash: "5F".repeat(32) }],
         ["a remainder that is not an object", { remainder: REMAINDER_OUTPUT }],
         ["the commitment's own cell as its remainder", { remainder: { output: COMMITMENT_OUTPUT, outputData: "" } }],
         ["a remainder with a type", { remainder: { output: TYPED_OUTPUT, outputData: "" } }],
         ["a remainder with data", { remainder: { output: REMAINDER_OUTPUT, outputData: "00" } }],
         ["a remainder no molecule reader takes", { remainder: { output: REMAINDER_OUTPUT.slice(2), outputData: "" } }],
+        ["a null payout", { payout: null }],
+        ["a payout that is not an object", { payout: SHORT_ARGS_OUTPUT }],
+        ["a payout without its output", { payout: { outputData: "" } }],
+        ["a payout with an empty output", { payout: { output: "", outputData: "" } }],
+        ["a payout in uppercase", { payout: { output: SHORT_ARGS_OUTPUT.toUpperCase(), outputData: "" } }],
+        ["a payout no molecule reader takes", { payout: { output: SHORT_ARGS_OUTPUT.slice(2), outputData: "" } }],
+        ["a payout with a type", { payout: { output: TYPED_OUTPUT, outputData: "" } }],
+        ["a payout with data", { payout: { output: SHORT_ARGS_OUTPUT, outputData: "00" } }],
+        ["a payout without its data", { payout: { output: SHORT_ARGS_OUTPUT } }],
         ["a compact signature", { signature: "b4".repeat(64) }],
         ["an uppercase signature", { signature: "B4".repeat(65) }],
         ["an applied flag in a string", { applied: "true" }],
@@ -649,24 +717,6 @@ describe("isChannelPolicyRecord", () => {
         expect(isChannelPolicyRecord(withSpend(override))).toBe(false);
     });
 
-    it("accepts a TLC entry of the full payment hash layout once the record pins it", () => {
-        const value = withSpend({ tlcEntry: "cd".repeat(97) });
-        expect(isChannelPolicyRecord({ ...value, pins: { ...pins(), lockLayout: "fullPaymentHash" } })).toBe(true);
-        expect(
-            isChannelPolicyRecord({ ...value, pins: { ...pins(), lockLayout: "fullPaymentHash" }, watchtowerSpends: [{ ...spend() }] }),
-        ).toBe(false);
-    });
-
-    it.each([
-        [85, true],
-        [97, true],
-        [96, false],
-    ])("takes a TLC entry of %s bytes before the record pins a layout: %s", (length, accepted) => {
-        expect(isChannelPolicyRecord({ ...withSpend({ tlcEntry: "cd".repeat(length) }), pins: { ...pins(), lockLayout: undefined } })).toBe(
-            accepted,
-        );
-    });
-
     it("accepts a spend fiber applied, with its signature", () => {
         expect(isChannelPolicyRecord(withSpend({ applied: true }))).toBe(true);
     });
@@ -675,6 +725,45 @@ describe("isChannelPolicyRecord", () => {
         expect(isChannelPolicyRecord(withSpend({ purpose: { kind: "settlement" }, tlcEntry: null }))).toBe(true);
         expect(isChannelPolicyRecord(withSpend({ purpose: { kind: "tlc", commitmentNumber: MAX_COMMITMENT_NUMBER } }))).toBe(true);
         expect(isChannelPolicyRecord(withSpend({ commitmentNumber: MAX_COMMITMENT_NUMBER }))).toBe(true);
+    });
+});
+
+describe("assertChannelPolicyRecordVersion", () => {
+    it.each([
+        ["the retired version 1", 1],
+        ["a future version", 3],
+        ["the largest safe integer", Number.MAX_SAFE_INTEGER],
+    ])("refuses a record of %s with the typed error", (_, version) => {
+        let thrown: unknown;
+        try {
+            assertChannelPolicyRecordVersion(7, { version, channelId: "0x1f".padEnd(66, "a") });
+        } catch (error) {
+            thrown = error;
+        }
+        expect(thrown).toBeInstanceOf(ChannelPolicyRecordVersionError);
+        expect(thrown).toBeInstanceOf(TypeError);
+        expect(thrown).toMatchObject({ name: "ChannelPolicyRecordVersionError", channelIndex: 7, version });
+        expect((thrown as Error).message).toBe(`channel record 7 is of format version ${version}, and this SDK reads version 2 only`);
+    });
+
+    it("passes the current version, whatever the rest of the record holds", () => {
+        expect(() => assertChannelPolicyRecordVersion(7, { version: 2 })).not.toThrow();
+    });
+
+    // Not a version this SDK or another wrote: corruption, which the shape guard refuses.
+    it.each([
+        ["a missing version", {}],
+        ["version 0", { version: 0 }],
+        ["a negative version", { version: -1 }],
+        ["a fractional version", { version: 1.5 }],
+        ["a string version", { version: "1" }],
+        ["a null version", { version: null }],
+        ["a version past the safe integers", { version: Number.MAX_SAFE_INTEGER + 1 }],
+        ["an array", [1]],
+        ["null", null],
+        ["a number", 1],
+    ])("leaves %s to the shape guard", (_, value) => {
+        expect(() => assertChannelPolicyRecordVersion(7, value)).not.toThrow();
     });
 });
 

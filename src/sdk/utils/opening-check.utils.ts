@@ -1,7 +1,7 @@
 import { equalBytes } from "@noble/curves/utils.js";
 import type { Script } from "../../common";
 import { UINT64_MAX, copyScript, isCompressedPoint, moleculeScript } from "../../common";
-import { COMMITMENT_LOCK_LAYOUTS, fundingLockArgs, tenantChannelId } from "../../digest";
+import { fundingLockArgs, tenantChannelId } from "../../digest";
 import { reservedCkbShannons } from "../../policy";
 import type { OpenTenantChannelResult, TenantChannelOpeningContext } from "../../rpc";
 import { FUNDING_OUTPUT_INDEX } from "../sdk.constants";
@@ -75,22 +75,23 @@ function checkTenantChannelId(request: SdkOpeningRequest, answer: OpenTenantChan
 }
 
 /**
- * Checks that both reserves are fiber's over their close scripts, under one lock layout, whichever.
+ * Checks that both reserves are fiber's over their close scripts.
  * @param userLock The device's close script.
  * @param context The node's opening context.
  * @returns The two reserves.
  */
 function checkOpeningReserves(userLock: Script, context: TenantChannelOpeningContext): OpeningReserves {
     const local = BigInt(context.localReservedCkbShannons);
-    const layouts = COMMITMENT_LOCK_LAYOUTS.filter((layout) => reservedCkbShannons(userLock, layout) === local);
-    if (layouts.length === 0) {
-        rejectOpening("openingContext.localReservedCkbShannons", `${local} is not the device's reserve over its lock under either layout`);
+    const expectedLocal = reservedCkbShannons(userLock);
+    if (local !== expectedLocal) {
+        rejectOpening("openingContext.localReservedCkbShannons", `${local} is not the device's reserve over its lock, ${expectedLocal}`);
     }
     const remote = BigInt(context.remoteReservedCkbShannons);
-    if (!layouts.some((layout) => reservedCkbShannons(context.remoteShutdownScript, layout) === remote)) {
+    const expectedRemote = reservedCkbShannons(context.remoteShutdownScript);
+    if (remote !== expectedRemote) {
         rejectOpening(
             "openingContext.remoteReservedCkbShannons",
-            `${remote} is not the peer's reserve over its shutdown script under the device's layout`,
+            `${remote} is not the peer's reserve over its shutdown script, ${expectedRemote}`,
         );
     }
     return { local, remote };

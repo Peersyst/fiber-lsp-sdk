@@ -395,6 +395,19 @@ describe("readAuthorization", () => {
             refuses(patched(WATCHTOWER_BODY, { max_fee: -10000 }), "max_fee");
             refuses(patched(WATCHTOWER_BODY, { max_fee: 2 ** 53 }), "max_fee");
         });
+
+        it("reads a fee_sponsor_lock of null as absent, as fiber's agent does", () => {
+            assert.deepEqual(readAuthorization(patched(WATCHTOWER_BODY, { fee_sponsor_lock: null })), readAuthorization(WATCHTOWER_BODY));
+        });
+
+        it("refuses a fee_sponsor_lock: the SDK pays the fee from the payout", () => {
+            for (const lock of [FUNDING_SCRIPT, PEER_SHUTDOWN_SCRIPT, {}, "0x"]) {
+                assert.throws(() => readAuthorization(patched(WATCHTOWER_BODY, { fee_sponsor_lock: lock })), {
+                    name: "AgentRequestError",
+                    message: "fee_sponsor_lock is not supported: the SDK pays the watchtower's fee from the payout",
+                });
+            }
+        });
     });
 });
 

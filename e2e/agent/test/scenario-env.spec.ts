@@ -293,19 +293,14 @@ describe("readScenarioEnv on testnet", () => {
         });
     });
 
-    it("takes a peer response timeout just above backgrounded-round's inside margin", () => {
-        assert.deepEqual(pairOf(withPair("9001", "60000")), [9001, 60000]);
+    it("takes 1 for the peer response timeout", () => {
+        assert.deepEqual(pairOf(withPair("1", "60000")), [1, 60000]);
     });
 
-    it("refuses a peer response timeout at backgrounded-round's inside margin", () => {
-        const path = withPair("9000", "60000");
-        assert.throws(() => readTestnet(path), { message: `${path}'s PEER_CHANNEL_RESPONSE_TIMEOUT_MS must be above 9000` });
-    });
-
-    // 2^31 - 1 less the widest slack, 27 s: the longest a timer can wait past the watchdog's latest check.
+    // 2^31 - 1 less backgrounded-round's slack, 12 s: the longest a timer can wait past the timeout's latest check.
     for (const [name, timeout, interval] of [
-        ["the interval", "30000", "2147426647"],
-        ["the timeout", "2147456646", "1"],
+        ["the interval", "30000", "2147441647"],
+        ["the timeout", "2147471646", "1"],
     ] as const) {
         it(`takes a pair whose sum reaches what a timer waits, by ${name}`, () => {
             assert.deepEqual(pairOf(withPair(timeout, interval)), [Number(timeout), Number(interval)]);
@@ -313,14 +308,14 @@ describe("readScenarioEnv on testnet", () => {
     }
 
     for (const [name, timeout, interval] of [
-        ["the interval", "30000", "2147426648"],
-        ["the timeout", "2147456647", "1"],
+        ["the interval", "30000", "2147441648"],
+        ["the timeout", "2147471647", "1"],
         ["an interval past the safe integers", "30000", "9007199254740993"],
     ] as const) {
         it(`refuses a pair whose sum passes what a timer waits, by ${name}`, () => {
             const path = withPair(timeout, interval);
             assert.throws(() => readTestnet(path), {
-                message: `${path}'s PEER_CHANNEL_RESPONSE_TIMEOUT_MS and CHECK_CHANNELS_INTERVAL_MS add up past 2147456647`,
+                message: `${path}'s PEER_CHANNEL_RESPONSE_TIMEOUT_MS and CHECK_CHANNELS_INTERVAL_MS add up past 2147471647`,
             });
         });
     }

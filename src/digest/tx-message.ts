@@ -1,3 +1,4 @@
+import { concatBytes } from "@noble/hashes/utils.js";
 import type { CellDep, CellOutput, Transaction } from "../common";
 import {
     DEP_TYPES,
@@ -15,7 +16,7 @@ import {
     isPlainObject,
 } from "../common";
 import { MAX_CAPACITY_SHANNONS } from "./digest.constants";
-import { moleculeCellDep, moleculeCellInput, moleculeCellOutput, moleculeRawTransaction } from "./utils";
+import { moleculeCellDep, moleculeCellInput, moleculeCellOutput, moleculeRawTransaction, moleculeTransaction } from "./utils";
 
 /**
  * Port of fiber's `compute_tx_message`: the CKB blake2b of the raw tx with its cell deps emptied.
@@ -25,6 +26,23 @@ import { moleculeCellDep, moleculeCellInput, moleculeCellOutput, moleculeRawTran
 export function computeTxMessage(tx: Transaction): Uint8Array {
     // Emptied on purpose, so a script upgrade that moves the deps never invalidates a signature.
     return ckbBlake2b(serializeRawTransaction(tx, false));
+}
+
+/**
+ * Serializes a tx's molecule `Transaction`: its raw transaction with the cell deps, then its witnesses.
+ * @param tx The tx.
+ * @returns The Transaction bytes.
+ */
+export function serializeTransaction(tx: Transaction): Uint8Array {
+    const raw = serializeRawTransaction(tx, true);
+    if (!Array.isArray(tx.witnesses)) throw new TypeError("transaction.witnesses must be an array");
+    return moleculeTransaction(
+        raw,
+        tx.witnesses.map((witness, index) => {
+            assertAnyBytes(`transaction.witnesses[${index}]`, witness);
+            return witness;
+        }),
+    );
 }
 
 /**
@@ -64,17 +82,34 @@ export function serializeRawTransaction(tx: Transaction, withCellDeps: boolean):
 }
 
 /**
- * The message of fiber's `Musig2SignableContent::Revocation`: the CKB blake2b of the output, its data and the args.
+ * The message of fiber's `Musig2SignableContent::Revocation`: the CKB blake2b of its canonical bytes.
  * @param output The punishment output.
  * @param outputData The molecule `Bytes`, length header included.
- * @param args The revoked commitment cell's lock args.
+ * @param commitmentLockArgs The revoked commitment cell's lock args.
  * @returns The 32-byte message.
  */
-export function computeRevocationContentMessage(output: CellOutput, outputData: Uint8Array, args: Uint8Array): Uint8Array {
-    const serializedOutput = serializeOutput("output", output);
-    assertAnyBytes("outputData", outputData);
-    assertAnyBytes("args", args);
-    return ckbBlake2b(serializedOutput, outputData, args);
+export function computeRevocationContentMessage(output: CellOutput, outputData: Uint8Array, commitmentLockArgs: Uint8Array): Uint8Array {
+    return ckbBlake2b(canonicalRevocationContent(output, outputData, commitmentLockArgs, ""));
+}
+
+/**
+ * The canonical bytes of fiber's `Musig2SignableContent::Revocation`: the molecule output, its data and the args, in that order.
+ * @param output The punishment output.
+ * @param outputData The molecule `Bytes`, length header included.
+ * @param commitmentLockArgs The revoked commitment cell's lock args.
+ * @param path The prefix of each field's path, for the refusal.
+ * @returns The bytes.
+ */
+export function canonicalRevocationContent(
+    output: CellOutput,
+    outputData: Uint8Array,
+    commitmentLockArgs: Uint8Array,
+    path: string,
+): Uint8Array {
+    const serializedOutput = serializeOutput(`${path}output`, output);
+    assertAnyBytes(`${path}outputData`, outputData);
+    assertAnyBytes(`${path}commitmentLockArgs`, commitmentLockArgs);
+    return concatBytes(serializedOutput, outputData, commitmentLockArgs);
 }
 
 /**

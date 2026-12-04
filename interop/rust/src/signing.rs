@@ -1,6 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 
-use ckb_jsonrpc_types::{CellDep as JsonCellDep, Script as JsonScript, Transaction as JsonTransaction};
+use ckb_jsonrpc_types::{
+    CellDep as JsonCellDep, CellOutput as JsonCellOutput, OutPoint as JsonOutPoint, Script as JsonScript,
+    Transaction as JsonTransaction,
+};
 use ckb_types::core::{Capacity, EpochNumberWithFraction, FeeRate, TransactionBuilder};
 use ckb_types::packed::{
     Byte, BytesOpt, CellDep, CellInput, CellOutput, OutPoint as PackedOutPoint, Script as PackedScript, Transaction,
@@ -9,7 +12,8 @@ use ckb_types::packed::{
 use ckb_types::prelude::*;
 use fiber_json_types::{
     ChannelSigningStatus, ChannelSigningTransition, GetChannelSigningStatusResult, Hash256 as JsonHash256,
-    OnchainKeyPurpose as JsonOnchainKeyPurpose, SigningSessionEvidence, SigningSettlement, SigningSettlementTlc,
+    OnchainKeyPurpose as JsonOnchainKeyPurpose, OnchainSigningContent as JsonOnchainSigningContent, SigningSessionEvidence,
+    SigningSettlement, SigningSettlementTlc, WatchtowerSigningStatus,
 };
 use fiber_lsp_sdk::json::{musig2_from_rpc, musig2_to_rpc, settlement_from_rpc};
 use fiber_lsp_sdk::{
@@ -17,9 +21,8 @@ use fiber_lsp_sdk::{
 };
 use fiber_types::{
     compute_tx_message, settlement_data_to_witness, settlement_matches_commitment_tx, settlement_tlc_to_witness, ChannelData,
-    ChannelSigningContent, CommitmentContractFeatures, CommitmentCounter, Hash256, InMemorySigner, Musig2Context,
-    Musig2SignableContent, Musig2SigningContent, NoncePurpose, NonceSlot, OnchainKeyPurpose, OnchainSigningContent,
-    SettlementData, TLCId,
+    ChannelFeatures, ChannelSigningContent, Hash256, InMemorySigner, Musig2SignableContent, Musig2SigningContent, NoncePurpose,
+    NoncePurposeV2, NonceSlot, OnchainKeyPurpose, OnchainSigningContent, SettlementData, V2NonceBinding, TLCId,
 };
 use musig2::secp256k1::{PublicKey as MusigPublicKey, SecretKey as MusigSecretKey};
 use musig2::{
@@ -33,7 +36,7 @@ use serde_json::Value;
 
 use crate::{
     blake160, blake2b_256, build_announcement, build_commitment, build_revocation, build_shutdown, channel_seed, ckb_blake2b,
-    derive_public_key, derived_channel_id, fiber_pubkey, lock_layout_features, nonce_seed, packed_script, pubkey_of, reserved_capacity,
+    derive_public_key, derived_channel_id, fiber_pubkey, packed_script, pubkey_of, reserved_capacity,
     AnnouncementCaseVector, CommitmentCaseVector, FiberSigner, OutPointVector, RevocationCaseVector, ScriptVector,
     ShutdownCaseVector, TlcVector, COMMITMENT_LOCK_TESTNET_CODE_HASH, DEFAULT_DELAY_EPOCH, FIBER_REF, MASTER_SEED,
     REMOTE_SIGNER_SEED, SINCE_RELATIVE_EPOCH_FLAGS,
@@ -41,7 +44,7 @@ use crate::{
 
 /// An index as the SDK allocates one, the open's time in seconds: well past the small indices.
 const DEVICE_CHANNEL_INDEX: u64 = 1_760_572_800;
-/// The funding lock's cell deps on the presets, which fiber sizes the commitment fee with (crates/fiber-lib/src/fiber/fee.rs:27-35).
+/// The funding lock's cell deps on the presets, which fiber sizes the commitment fee with (crates/fiber-lib/src/fiber/fee.rs:36-42).
 const FUNDING_LOCK_CELL_DEPS_COUNT: u32 = 2;
 pub(crate) const DEVICE: &str = "device";
 pub(crate) const PEER: &str = "peer";
@@ -78,7 +81,6 @@ pub(crate) struct PeerVector {
 struct SigningChannelVector {
     channel_id: String,
     funding_out_point: OutPointVector,
-    lock_layout: String,
     commitment_lock: ScriptVector,
     funding_lock_cell_deps_count: u32,
     delay_epoch: String,
@@ -110,19 +112,35 @@ struct SigningExpected {
     /// Whose key is first and whose second in the case's `key_agg_ctx`.
     key_order: [String; 2],
     message: String,
+    /// The pool seed of the binding's nonce, a fixed stand-in for the random one a device draws.
+    nonce_seed: String,
     public_nonce: String,
     partial_signature: String,
+    /// fiber's `content_hash` of the request, and the bytes it hashes after its salt.
+    content_hash: String,
+    content_preimage: String,
     next_material: Option<NextMaterialVector>,
     /// The aggregated Schnorr signature, on the one transition whose evidence the device keeps.
     signature: Option<String>,
 }
 
-/// The device's public material for the slot's number plus one.
+/// The device's public material after the slot, on the transitions that advance a commitment.
 #[derive(Serialize, Deserialize)]
 struct NextMaterialVector {
-    next_commitment_point: String,
-    next_commitment_nonce: String,
-    next_revocation_nonce: String,
+    v2_nonces: Vec<PoolNonceVector>,
+    commitment_points: Vec<CommitmentPointVector>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PoolNonceVector {
+    seed: String,
+    public_nonce: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CommitmentPointVector {
+    commitment_number: u64,
+    point: String,
 }
 
 /// One case's result with a field malformed, and what fiber's own client codec makes of it.
@@ -144,10 +162,13 @@ struct Verdict {
 #[derive(Serialize, Deserialize)]
 struct WatchtowerVectors {
     funding_cell_deps: Vec<JsonCellDep>,
+    /// The deps of every template, the commitment lock's two, which the device's funding adds none to.
     settlement_cell_deps: Vec<JsonCellDep>,
     destination: JsonScript,
-    /// The device's bound on what a spend may leave unpaid, decimal shannons.
+    /// The device's bound on the fee it takes out of a payout, decimal shannons.
     max_fee: String,
+    /// The rate the device's funding pays, shannons per thousand bytes of the funded transaction.
+    fee_rate: String,
     /// The TLCs both commitments carry, in place of the channel's: these come with a preimage to claim by.
     tlcs: Vec<TlcVector>,
     views: Vec<WatchtowerViewVector>,
@@ -186,9 +207,13 @@ struct BroadcastCommitmentVector {
 struct WatchtowerSpendVector {
     name: String,
     key_purpose: JsonOnchainKeyPurpose,
-    /// The spend as the watchtower hands it over: the unlock's signature 65 zero bytes.
+    /// `get_watchtower_signing_status`'s status as fiber-json-types writes it: the template, unfunded and unsigned.
+    status: Value,
+    /// The wallet cell a timeout's funding spends for the timestamp since its template requires.
+    wallet_cell: Option<WalletCellVector>,
+    /// The template as the device funds it, its unlock's signature 65 zero bytes: the `signed_transaction` it submits.
     transaction: JsonTransaction,
-    request_id: String,
+    fee: String,
     message: String,
     tx_hash: String,
     released_shannons: String,
@@ -196,15 +221,21 @@ struct WatchtowerSpendVector {
     signature: String,
 }
 
-/// One spend with a part changed, and the verdict of fiber-lsp-sdk's `validate` on it.
+/// A plain cell of the device's wallet at the destination's lock.
+#[derive(Serialize, Deserialize, Clone)]
+struct WalletCellVector {
+    out_point: JsonOutPoint,
+    output: JsonCellOutput,
+}
+
+/// One spend's template with a part changed, the device's funding of it, and the verdict of fiber-lsp-sdk's `validate`.
 #[derive(Serialize, Deserialize)]
 struct WatchtowerVariant {
     name: String,
     view_for_remote: bool,
     spend: String,
+    status: Value,
     transaction: JsonTransaction,
-    key_purpose: JsonOnchainKeyPurpose,
-    request_id: String,
     fiber_error: String,
 }
 
@@ -245,28 +276,27 @@ impl Signers {
         musig_pubkey(&pubkey_of(&self.peer.funding_key).serialize())
     }
 
-    /// BIP-327 `NonceGen` as the SDK calls it: the slot's seed, the funding key and its public key, and an empty
-    /// extra input whose length is still hashed.
-    fn device_secnonce(&self, number: u64, context: &str) -> SecNonce {
-        SecNonceBuilder::new(nonce_seed(&self.device, number, context))
+    /// BIP-327 `NonceGen` as the SDK calls it on a pool seed: the funding key and its public key, and an empty extra
+    /// input whose length is still hashed.
+    fn device_secnonce(&self, seed: [u8; 32]) -> SecNonce {
+        SecNonceBuilder::new(seed)
             .with_seckey(musig_seckey(&self.device.funding_key.secret_bytes()))
             .with_pubkey(self.device_pubkey())
             .with_extra_input(b"")
             .build()
     }
 
-    /// As a fiber node derives it: `derive_musig2_nonce` (crates/fiber-types/src/channel.rs:1343-1350), or the salted
-    /// base nonce for the announcement (crates/fiber-lib/src/fiber/channel.rs:8639-8649).
-    fn peer_secnonce(&self, slot: NonceSlot) -> SecNonce {
-        match slot.purpose {
-            NoncePurpose::Commitment => self.peer_native.derive_musig2_nonce(slot.commitment_number, Musig2Context::Commitment),
-            NoncePurpose::Revocation => self.peer_native.derive_musig2_nonce(slot.commitment_number, Musig2Context::Revoke),
-            NoncePurpose::ChannelAnnouncement => SecNonce::build(fiber_types::blake2b_hash_with_salt(
-                self.peer_native.musig2_base_nonce.as_ref(),
-                b"channel_announcement",
-            ))
-            .build(),
-        }
+    /// As a fiber node derives a pool nonce from its record: `secret_nonce_v2_parts`
+    /// (crates/fiber-types/src/channel_v2_validation.rs:95-115).
+    fn peer_secnonce(&self, allocation: &Allocation) -> SecNonce {
+        fiber_types::channel_v2_validation::secret_nonce_v2_parts(
+            allocation.peer_seed(),
+            allocation.channel_id,
+            allocation.owner,
+            allocation.slot.commitment_number,
+            purpose_v2(allocation.slot.purpose),
+            &self.peer_native.funding_key,
+        )
     }
 
     fn peer_seckey(&self) -> MusigSecretKey {
@@ -282,16 +312,41 @@ fn musig_seckey(bytes: &[u8]) -> MusigSecretKey {
     MusigSecretKey::from_slice(bytes).unwrap()
 }
 
-fn nonce_context(purpose: NoncePurpose) -> &'static str {
+fn purpose_v2(purpose: NoncePurpose) -> NoncePurposeV2 {
     match purpose {
-        NoncePurpose::Commitment => "COMMITMENT",
-        NoncePurpose::Revocation => "REVOKE",
-        NoncePurpose::ChannelAnnouncement => "ANNOUNCEMENT",
+        NoncePurpose::Commitment => NoncePurposeV2::Commitment,
+        NoncePurpose::Revocation => NoncePurposeV2::Revocation,
+        NoncePurpose::Closing => NoncePurposeV2::Closing,
+        NoncePurpose::ChannelAnnouncement => NoncePurposeV2::ChannelAnnouncement,
     }
 }
 
-/// Funding-cell spends sort the keys (crates/fiber-lib/src/fiber/channel.rs:11196-11209); a revocation keeps the
-/// revoked lock's role order (:11120-11129), `[remote, local]` sent and `[local, remote]` received.
+/// One session's pool allocation: the binding's channel and owner, its slot, and the label both parties' seeds are fixed
+/// from, where a device draws its seed at random.
+struct Allocation {
+    label: String,
+    channel_id: Hash256,
+    owner: fiber_types::Pubkey,
+    slot: NonceSlot,
+}
+
+impl Allocation {
+    fn device_seed(&self) -> [u8; 32] {
+        blake2b_256(format!("device v2 nonce {}", self.label).as_bytes())
+    }
+
+    fn peer_seed(&self) -> [u8; 32] {
+        blake2b_256(format!("peer v2 nonce {}", self.label).as_bytes())
+    }
+}
+
+/// The channel's id as a binding carries it: the blake2b of the sorted TLC base keys.
+fn channel_hash(channel: &SigningChannelVector) -> Hash256 {
+    Hash256::from(bytes_of::<32>(channel.channel_id.trim_start_matches("0x")))
+}
+
+/// Funding-cell spends sort the keys (crates/fiber-lib/src/fiber/channel.rs:9966-9970); a revocation keeps the
+/// revoked lock's role order (:11093, :9981-9983, :8375-8391), `[remote, local]` sent and `[local, remote]` received.
 #[derive(Clone, Copy)]
 enum KeyOrder {
     Sorted,
@@ -309,7 +364,7 @@ impl KeyOrder {
     }
 }
 
-/// fiber `to_rpc_signing_settlement` (crates/fiber-lib/src/rpc/channel.rs:885-917), ported: fiber-lib keeps it private.
+/// fiber `to_rpc_signing_settlement` (crates/fiber-lib/src/rpc/channel.rs:1060-1092), ported: fiber-lib keeps it private.
 pub(crate) fn to_rpc_signing_settlement(
     settlement: &SettlementData,
     local_settlement_key: fiber_types::Pubkey,
@@ -345,16 +400,21 @@ struct Request {
     name: &'static str,
     transition: ChannelSigningTransition,
     slot: NonceSlot,
-    counter: Option<CommitmentCounter>,
     order: KeyOrder,
+    /// Whose commitment the binding names: the peer's on `SendCommitmentSigned` and `CompleteReceivedRevokeAndAck`
+    /// (crates/fiber-lsp-sdk/src/lifecycle.rs:182-186).
+    owner: Side,
     signable: Musig2SignableContent,
     /// The harness builders' digest, which fiber's `signing_message` must equal.
     digest: [u8; 32],
-    /// The peer signs first on `CompleteReceived*` (crates/fiber-lib/src/fiber/channel.rs:11221-11246).
+    /// The peer signs first on `CompleteReceived*` (crates/fiber-lib/src/fiber/channel.rs:13725-13793).
     peer_signed: bool,
     settlement: Option<SigningSettlement>,
-    /// Only the transitions that advance a commitment (crates/fiber-types/src/channel_signer.rs:380-388).
+    /// Only the transitions that advance a commitment (crates/fiber-types/src/channel_signer.rs:406-416).
     next_material: bool,
+    /// The two next points too, on the transitions of the device's own commitment
+    /// (crates/fiber-lib/src/fiber/channel.rs:13519-13545).
+    commitment_points: bool,
     keeps_signature: bool,
 }
 
@@ -378,19 +438,16 @@ struct MusigSession {
     aggregated: MusigPublicKey,
 }
 
-fn musig_session(signers: &Signers, device_first: bool, slot: NonceSlot, message: [u8; 32]) -> MusigSession {
+fn musig_session(signers: &Signers, device_first: bool, allocation: &Allocation, message: [u8; 32]) -> MusigSession {
     let (device_pubkey, peer_pubkey) = (signers.device_pubkey(), signers.peer_pubkey());
     let keys = if device_first { vec![device_pubkey, peer_pubkey] } else { vec![peer_pubkey, device_pubkey] };
     let key_agg_ctx = KeyAggContext::new(keys).unwrap();
 
-    let device_secnonce = signers.device_secnonce(slot.commitment_number, nonce_context(slot.purpose));
-    let peer_secnonce = signers.peer_secnonce(slot);
+    let device_secnonce = signers.device_secnonce(allocation.device_seed());
+    let peer_secnonce = signers.peer_secnonce(allocation);
     let (device_nonce, peer_nonce) = (device_secnonce.public_nonce(), peer_secnonce.public_nonce());
-    let agg_nonce = AggNonce::sum(if device_first {
-        [device_nonce.clone(), peer_nonce.clone()]
-    } else {
-        [peer_nonce.clone(), device_nonce.clone()]
-    });
+    // The binding's nonce first, as fiber-lsp-sdk sums them (crates/fiber-lsp-sdk/src/lifecycle.rs:198-201).
+    let agg_nonce = AggNonce::sum([device_nonce.clone(), peer_nonce.clone()]);
 
     let device_partial: PartialSignature =
         sign_partial(&key_agg_ctx, musig_seckey(&signers.device.funding_key.secret_bytes()), device_secnonce, &agg_nonce, message)
@@ -411,15 +468,27 @@ fn signing_case(signers: &Signers, channel: &SigningChannelVector, request: Requ
     let key_order = if device_first { [DEVICE, PEER] } else { [PEER, DEVICE] }.map(str::to_string);
     let message = request.signable.signing_message();
     assert_eq!(message, request.digest, "{}: fiber's signing_message is not the harness's digest", request.name);
-    let session = musig_session(signers, device_first, request.slot, message);
-    let content = Musig2SigningContent {
+    let allocation = Allocation {
+        label: request.name.to_string(),
+        channel_id: channel_hash(channel),
+        owner: request.owner.funding_pubkey(signers),
         slot: request.slot,
-        commitment_counter: request.counter,
+    };
+    let session = musig_session(signers, device_first, &allocation, message);
+    let content = Musig2SigningContent {
+        v2: Some(V2NonceBinding {
+            channel_id: allocation.channel_id,
+            owner: allocation.owner,
+            public_nonce: session.device_nonce.clone(),
+        }),
+        slot: request.slot,
+        commitment_counter: None,
         key_agg_ctx: session.key_agg_ctx.clone(),
         agg_nonce: session.agg_nonce.clone(),
         content: request.signable,
     };
     assert_aggregated_key(request.name, &content.content, &session.aggregated);
+    let (content_hash, content_preimage) = content_hash_of(&content);
     let MusigSession { peer_nonce, device_nonce, device_partial, peer_partial, signature, .. } = session;
 
     let status = ChannelSigningStatus::SignatureRequired {
@@ -439,7 +508,6 @@ fn signing_case(signers: &Signers, channel: &SigningChannelVector, request: Requ
     .unwrap();
     assert_round_trip(request.name, &result, &content, message);
 
-    let next = request.slot.commitment_number + 1;
     SigningCase {
         name: request.name.to_string(),
         transition: transition_name(request.transition),
@@ -447,16 +515,78 @@ fn signing_case(signers: &Signers, channel: &SigningChannelVector, request: Requ
         expected: SigningExpected {
             key_order,
             message: hex::encode(message),
+            nonce_seed: hex::encode(allocation.device_seed()),
             public_nonce: hex::encode(device_nonce.serialize()),
             partial_signature: hex::encode(device_partial.serialize()),
-            next_material: request.next_material.then(|| NextMaterialVector {
-                next_commitment_point: hex::encode(signers.device.get_commitment_point(next).serialize()),
-                next_commitment_nonce: hex::encode(signers.device_secnonce(next, "COMMITMENT").public_nonce().serialize()),
-                next_revocation_nonce: hex::encode(signers.device_secnonce(next, "REVOKE").public_nonce().serialize()),
-            }),
+            content_hash: hex::encode(content_hash),
+            content_preimage: hex::encode(content_preimage),
+            next_material: request
+                .next_material
+                .then(|| next_material(signers, request.name, request.slot, request.commitment_points)),
             signature: request.keeps_signature.then(|| hex::encode(signature.serialize())),
         },
     }
+}
+
+/// The device's material after a slot as fiber-lsp-sdk's `next_material_inner` shapes it
+/// (crates/fiber-lsp-sdk/src/signer.rs:459-495): one fresh pool nonce, and the two next commitment points on the
+/// transitions of the device's own commitment. Its legacy `next_commitment_point` is left out: the node never reads it.
+fn next_material(signers: &Signers, label: &str, slot: NonceSlot, commitment_points: bool) -> NextMaterialVector {
+    let seed = blake2b_256(format!("device v2 nonce {label}, next material").as_bytes());
+    let next = slot.commitment_number + 1;
+    let point = |number: u64| hex::encode(signers.device.get_commitment_point(number).serialize());
+    NextMaterialVector {
+        v2_nonces: vec![PoolNonceVector {
+            seed: hex::encode(seed),
+            public_nonce: hex::encode(signers.device_secnonce(seed).public_nonce().serialize()),
+        }],
+        commitment_points: if commitment_points {
+            (next..next + 2).map(|number| CommitmentPointVector { commitment_number: number, point: point(number) }).collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// fiber's `ChannelSigningContent::content_hash` of a musig2 request (crates/fiber-types/src/channel_signer.rs:253-284),
+/// its preimage written out byte by byte and checked against fiber's: the bincode of each session field, in order.
+fn content_hash_of(content: &Musig2SigningContent) -> ([u8; 32], Vec<u8>) {
+    let binding = content.v2.as_ref().expect("a V2 request");
+    let canonical = content.content.canonical_bytes();
+    let mut preimage = b"FIBER_SIGNER_CANONICAL_SIGNING_CONTENT".to_vec();
+    preimage.extend_from_slice(&canonical);
+    preimage.push(0x00);
+    // `v2`: the option's tag; the channel id as its `0x` hex string behind its length; the owner's 33 bytes; the nonce's
+    // 66 behind their length.
+    preimage.push(0x01);
+    let channel_id = hex_0x(binding.channel_id.as_ref());
+    preimage.extend_from_slice(&(channel_id.len() as u64).to_le_bytes());
+    preimage.extend_from_slice(channel_id.as_bytes());
+    preimage.extend_from_slice(&binding.owner.serialize());
+    let public_nonce = binding.public_nonce.serialize();
+    preimage.extend_from_slice(&(public_nonce.len() as u64).to_le_bytes());
+    preimage.extend_from_slice(&public_nonce);
+    // `slot`: the purpose's variant index as a u32, then the number.
+    let purpose: u32 = match content.slot.purpose {
+        NoncePurpose::Commitment => 0,
+        NoncePurpose::Revocation => 1,
+        NoncePurpose::ChannelAnnouncement => 2,
+        NoncePurpose::Closing => 3,
+    };
+    preimage.extend_from_slice(&purpose.to_le_bytes());
+    preimage.extend_from_slice(&content.slot.commitment_number.to_le_bytes());
+    // `commitment_counter`: none under V2.
+    assert!(content.commitment_counter.is_none(), "a V2 request with a counter");
+    preimage.push(0x00);
+    // `key_agg_ctx` and `agg_nonce`: musig2 writes both through serdect's `serialize_bytes`, each behind its length.
+    for bytes in [content.key_agg_ctx.serialize(), content.agg_nonce.serialize().to_vec()] {
+        preimage.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        preimage.extend_from_slice(&bytes);
+    }
+    let hash = fiber_types::blake2b_hash_with_salt(&preimage, b"FIBER_SIGNER_CONTENT_HASH");
+    let fiber = ChannelSigningContent::Musig2(content.clone()).content_hash(&canonical).unwrap();
+    assert_eq!(hash, fiber, "the harness's preimage is not fiber's");
+    (hash, preimage)
 }
 
 /// The aggregated key must be the revoked lock's for a revocation, the announced one for an announcement.
@@ -480,6 +610,7 @@ fn assert_round_trip(name: &str, result: &Value, content: &Musig2SigningContent,
         panic!("{name}: not a SignatureRequired status");
     };
     let restored = musig2_from_rpc(written).unwrap_or_else(|error| panic!("{name}: fiber's codec refuses it: {error}"));
+    assert_eq!(restored.v2, content.v2, "{name}: v2");
     assert_eq!(restored.slot, content.slot, "{name}: slot");
     assert_eq!(restored.commitment_counter, content.commitment_counter, "{name}: counter");
     assert_eq!(restored.key_agg_ctx.serialize(), content.key_agg_ctx.serialize(), "{name}: key_agg_ctx");
@@ -528,7 +659,6 @@ fn tlc_vector(
 }
 
 fn signing_channel(signers: &Signers) -> SigningChannelVector {
-    let features = lock_layout_features("full_payment_hash");
     let close_script = |label: &str| ScriptVector {
         code_hash: hex::encode(blake2b_256(format!("{label} lock").as_bytes())),
         hash_type: "type".to_string(),
@@ -542,7 +672,6 @@ fn signing_channel(signers: &Signers) -> SigningChannelVector {
             pubkey_of(&signers.peer.tlc_base_key).serialize(),
         ]),
         funding_out_point: OutPointVector { tx_hash: hex::encode(blake2b_256(b"signing funding tx")), index: 0 },
-        lock_layout: "full_payment_hash".to_string(),
         commitment_lock: ScriptVector {
             code_hash: COMMITMENT_LOCK_TESTNET_CODE_HASH.to_string(),
             hash_type: "type".to_string(),
@@ -554,10 +683,9 @@ fn signing_channel(signers: &Signers) -> SigningChannelVector {
         udt_type_script: None,
         to_local: "62000000000".to_string(),
         to_remote: "18500000000".to_string(),
-        local_reserved: reserved_capacity(&local_close_script, features).to_string(),
-        // The node, the acceptor, sizes its reserve over its own close script under the channel's layout
-        // (`get_funding_and_reserved_amount`, crates/fiber-lib/src/fiber/network.rs:7770-7777, channel.rs:5929-5968).
-        remote_reserved: reserved_capacity(&remote_close_script, features).to_string(),
+        local_reserved: reserved_capacity(&local_close_script).to_string(),
+        // The node, the acceptor, sizes its reserve over its own close script (`get_funding_and_reserved_amount`).
+        remote_reserved: reserved_capacity(&remote_close_script).to_string(),
         local_close_script,
         remote_close_script,
         local_shutdown_fee_rate: "1000".to_string(),
@@ -573,7 +701,7 @@ fn signing_channel(signers: &Signers) -> SigningChannelVector {
     }
 }
 
-/// fiber's `build_settlement_data` with every TLC pending (crates/fiber-lib/src/fiber/channel.rs:11576-11697).
+/// fiber's `build_settlement_data` with every TLC pending (crates/fiber-lib/src/fiber/channel.rs:10236-10367).
 fn pending_amount(tlcs: &[TlcVector], direction: &str) -> u128 {
     tlcs.iter().filter(|tlc| tlc.direction == direction).map(|tlc| tlc.amount.parse::<u128>().unwrap()).sum()
 }
@@ -584,7 +712,6 @@ fn commitment_case(channel: &SigningChannelVector, name: &str, for_remote: bool,
     CommitmentCaseVector {
         name: name.to_string(),
         for_remote,
-        lock_layout: channel.lock_layout.clone(),
         funding_out_point: channel.funding_out_point.clone(),
         commitment_number: version,
         delay_epoch: channel.delay_epoch.clone(),
@@ -608,12 +735,12 @@ fn commitment_case(channel: &SigningChannelVector, name: &str, for_remote: bool,
     }
 }
 
+/// The slot's number is the transaction's version on both lines (crates/fiber-lsp-sdk/src/commitment.rs:355-358).
 fn commitment_request(
     signers: &Signers,
     channel: &SigningChannelVector,
     name: &'static str,
     transition: ChannelSigningTransition,
-    slot_number: u64,
     version: u64,
 ) -> Request {
     let for_remote = matches!(transition, ChannelSigningTransition::SendCommitmentSigned);
@@ -623,9 +750,9 @@ fn commitment_request(
     Request {
         name,
         transition,
-        slot: NonceSlot { purpose: NoncePurpose::Commitment, commitment_number: slot_number },
-        counter: Some(CommitmentCounter::Local),
+        slot: NonceSlot { purpose: NoncePurpose::Commitment, commitment_number: version },
         order: KeyOrder::Sorted,
+        owner: if for_remote { Side::Peer } else { Side::Device },
         digest: fiber_types::compute_tx_message(&built.tx),
         signable: Musig2SignableContent::CommitmentTransaction(built.tx),
         peer_signed,
@@ -636,6 +763,7 @@ fn commitment_request(
             for_remote,
         )),
         next_material: true,
+        commitment_points: !for_remote,
         keeps_signature: false,
     }
 }
@@ -652,7 +780,6 @@ fn revocation_request(
     let case = RevocationCaseVector {
         name: name.to_string(),
         for_remote: received,
-        lock_layout: channel.lock_layout.clone(),
         revoked_commitment_number: slot_number - 1,
         payout_script: if received { channel.local_close_script.clone() } else { channel.remote_close_script.clone() },
         delay_epoch: channel.delay_epoch.clone(),
@@ -675,8 +802,8 @@ fn revocation_request(
         name,
         transition,
         slot: NonceSlot { purpose: NoncePurpose::Revocation, commitment_number: slot_number },
-        counter: Some(if received { CommitmentCounter::Local } else { CommitmentCounter::Remote }),
         order: if received { KeyOrder::DeviceFirst } else { KeyOrder::PeerFirst },
+        owner: if received { Side::Peer } else { Side::Device },
         digest,
         signable: Musig2SignableContent::Revocation {
             output: built.output,
@@ -686,11 +813,12 @@ fn revocation_request(
         peer_signed: received,
         settlement: None,
         next_material: true,
+        commitment_points: !received,
         keeps_signature: received,
     }
 }
 
-fn closing_request(signers: &Signers, channel: &SigningChannelVector, name: &'static str, slot_number: u64) -> Request {
+fn closing_request(signers: &Signers, channel: &SigningChannelVector, name: &'static str) -> Request {
     let case = ShutdownCaseVector {
         name: name.to_string(),
         funding_out_point: channel.funding_out_point.clone(),
@@ -714,14 +842,16 @@ fn closing_request(signers: &Signers, channel: &SigningChannelVector, name: &'st
     Request {
         name,
         transition: ChannelSigningTransition::SendClosingSigned,
-        slot: NonceSlot { purpose: NoncePurpose::Commitment, commitment_number: slot_number },
-        counter: Some(CommitmentCounter::Local),
+        // A close's own purpose, at number zero (crates/fiber-lib/src/fiber/channel.rs:11697-11701).
+        slot: NonceSlot { purpose: NoncePurpose::Closing, commitment_number: 0 },
         order: KeyOrder::Sorted,
+        owner: Side::Device,
         digest: fiber_types::compute_tx_message(&built.tx),
         signable: Musig2SignableContent::CooperativeCloseTransaction(built.tx),
         peer_signed: false,
         settlement: None,
         next_material: false,
+        commitment_points: false,
         keeps_signature: false,
     }
 }
@@ -748,15 +878,16 @@ fn announcement_request(signers: &Signers, channel: &SigningChannelVector, name:
     Request {
         name,
         transition: ChannelSigningTransition::SignChannelAnnouncement,
-        // fiber's one announcement slot, number zero and no counter (crates/fiber-lib/src/fiber/channel.rs:7955-7968).
+        // fiber's one announcement slot, number zero (crates/fiber-lsp-sdk/src/lifecycle.rs:161-170).
         slot: NonceSlot { purpose: NoncePurpose::ChannelAnnouncement, commitment_number: 0 },
-        counter: None,
         order: KeyOrder::Sorted,
+        owner: Side::Device,
         digest: announcement.message_to_sign(),
         signable: Musig2SignableContent::ChannelAnnouncement(announcement),
         peer_signed: false,
         settlement: None,
         next_material: false,
+        commitment_points: false,
         keeps_signature: false,
     }
 }
@@ -793,6 +924,7 @@ fn signing_variants(base: &SigningCase) -> Vec<SigningVariant> {
     };
     let ctx = written("key_agg_ctx");
     let agg_nonce = written("agg_nonce");
+    let public_nonce = written("v2/public_nonce");
     assert_eq!(ctx.len(), 71, "the base context is two keys untweaked");
     let (count, keys) = (&ctx[1..5], &ctx[5..]);
     let third_key = pubkey_of(&secp256k1::SecretKey::from_slice(&blake2b_256(b"third key")).unwrap()).serialize();
@@ -807,6 +939,7 @@ fn signing_variants(base: &SigningCase) -> Vec<SigningVariant> {
         ("key_agg_ctx with a count of 3 and two keys", "key_agg_ctx", [&[0x00][..], &three, keys].concat()),
         ("key_agg_ctx with an off-curve key", "key_agg_ctx", [&[0x00], count, &keys[..33], &off_curve_key()].concat()),
         ("agg_nonce of 65 bytes", "agg_nonce", agg_nonce[..65].to_vec()),
+        ("v2 public_nonce of 65 bytes", "v2/public_nonce", public_nonce[..65].to_vec()),
     ];
     mutations
         .into_iter()
@@ -819,10 +952,15 @@ fn signing_variants(base: &SigningCase) -> Vec<SigningVariant> {
         .collect()
 }
 
-/// fiber's `XUDT_COMPATIBLE_WITNESS` (crates/fiber-lib/src/fiber/channel.rs:12133), an empty `WitnessArgs`.
+/// fiber's `XUDT_COMPATIBLE_WITNESS` (crates/fiber-types/src/channel_v2_validation.rs:70), an empty `WitnessArgs`.
 const XUDT_COMPATIBLE_WITNESS: [u8; 16] = [16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0];
-/// The watchtower's fee rate, a literal there (crates/fiber-lib/src/watchtower/actor.rs:1826).
+/// The fee rate of the peer's watchtower, a literal there (crates/fiber-lib/src/watchtower/actor.rs:3276), and of the device's
+/// funding: CKB's minimum relay rate.
 const WATCHTOWER_FEE_RATE: u64 = 1000;
+/// How long fiber holds an external request open (crates/fiber-lib/src/ckb/held_cells.rs:23).
+const WATCHTOWER_HOLD_MS: u64 = 30 * 60 * 1000;
+const PEER_SPONSOR_SHANNONS: u64 = 100 * SHANNONS_PER_CKB;
+const WALLET_CELL_SHANNONS: u64 = 100 * SHANNONS_PER_CKB;
 const SECP256K1_BLAKE160_CODE_HASH: &str = "9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8";
 const SINCE_VALUE_MASK: u64 = 0x00ff_ffff_ffff_ffff;
 const SINCE_RELATIVE_EPOCH_FLAG: u64 = 0xa0;
@@ -867,7 +1005,7 @@ fn relative_epoch_since(epoch: EpochNumberWithFraction) -> u64 {
     SINCE_RELATIVE_EPOCH_FLAGS | epoch.full_value()
 }
 
-/// fiber's `mul` (crates/fiber-lib/src/watchtower/actor.rs:2581-2610), its overflow checks dropped: a fraction of a delay,
+/// fiber's `mul` (crates/fiber-lib/src/watchtower/actor.rs:4422-4451), its overflow checks dropped: a fraction of a delay,
 /// the epoch length normalized to at most 1800.
 fn mul(delay: EpochNumberWithFraction, numerator: u64, denominator: u64) -> EpochNumberWithFraction {
     let full_numerator = numerator * (delay.number() * delay.length() + delay.index());
@@ -894,7 +1032,7 @@ fn funding_cell_deps() -> Vec<CellDep> {
     vec![devnet_dep("devnet genesis tx", 6, Code), devnet_dep("devnet genesis tx", 5, Code)]
 }
 
-fn settlement_cell_deps() -> Vec<CellDep> {
+fn local_cell_deps() -> Vec<CellDep> {
     use ckb_types::core::DepType::{Code, DepGroup};
     vec![
         devnet_dep("devnet genesis tx", 7, Code),
@@ -903,7 +1041,7 @@ fn settlement_cell_deps() -> Vec<CellDep> {
     ]
 }
 
-/// The watchtower's secp256k1 lock, which it pays every spend to (crates/fiber-lib/src/watchtower/actor.rs:1383-1386).
+/// A secp256k1 lock: the device's destination, which the peer's watchtower pays its own spends to as well.
 fn watchtower_lock(label: &str) -> PackedScript {
     let key = secp256k1::SecretKey::from_slice(&blake2b_256(label.as_bytes())).unwrap();
     packed_script(&ScriptVector {
@@ -914,25 +1052,25 @@ fn watchtower_lock(label: &str) -> PackedScript {
 }
 
 /// One TLC each way: the outbound past its expiry, claimable by timeout; the inbound short of it, with a preimage the device
-/// holds.
+/// holds. Both above a secp256k1 cell's occupied capacity, so the payout of a template funds itself.
 fn watchtower_tlcs(signers: &Signers, preimage: [u8; 32]) -> Vec<TlcVector> {
     let inbound_hash = fiber_types::HashAlgorithm::Sha256.hash(preimage);
     [
-        (2, "offered", "ckb-hash", "1500000000", blake2b_256(b"watchtower payment one"), "1760590800000", (5, 5)),
-        (1, "received", "sha256", "2250000000", inbound_hash, "1760608800000", (6, 6)),
+        (2, "offered", "ckb-hash", "7000000000", blake2b_256(b"watchtower payment one"), "1760590800000", (5, 5)),
+        (1, "received", "sha256", "9000000000", inbound_hash, "1760608800000", (6, 6)),
     ]
     .into_iter()
     .map(|fixture| tlc_vector(signers, fixture))
     .collect()
 }
 
-/// fiber's `create_witness_for_funding_cell` (crates/fiber-lib/src/fiber/channel.rs:12151-12162).
+/// fiber's `create_witness_for_funding_cell` (crates/fiber-lib/src/fiber/channel.rs:10830-10835).
 fn funding_witness(session: &MusigSession) -> Vec<u8> {
     let xonly = session.aggregated.x_only_public_key().0.serialize();
     [XUDT_COMPATIBLE_WITNESS.as_slice(), &xonly, &session.signature.serialize()].concat()
 }
 
-/// fiber-lsp-sdk's `invalid` (crates/fiber-lsp-sdk/src/commitment.rs:186-188).
+/// fiber-lsp-sdk's `invalid` (crates/fiber-lsp-sdk/src/commitment.rs:194-196).
 fn invalid(message: &str) -> SignerError {
     SignerError::InvalidContent(format!("commitment validation: {message}"))
 }
@@ -1043,7 +1181,7 @@ impl HarnessChain {
     }
 }
 
-/// fiber-lsp-sdk's `validate` (crates/fiber-lsp-sdk/src/onchain.rs:61-372), ported verbatim but for the `.await`s: the crate
+/// fiber-lsp-sdk's `validate` (crates/fiber-lsp-sdk/src/onchain.rs:67-409), ported verbatim but for the `.await`s: the crate
 /// keeps it private, and its public callers, `ChannelSigner::prepare_onchain` and `sign_onchain`, need a signer whose keys
 /// fiber-lsp-sdk derives itself, never the SDK's.
 fn validate_onchain(
@@ -1074,8 +1212,8 @@ fn validate_onchain(
     let source_lock = source.output.lock();
     let args = source_lock.args().raw_data();
     let original_args = original.lock().args().raw_data();
-    let features = CommitmentContractFeatures::from_lock_args(&original_args).map_err(|e| invalid(&e))?;
-    let tlc_len = 65 + features.payment_hash_len();
+    ChannelFeatures::from_lock_args(&original_args).map_err(|e| invalid(&e))?;
+    let tlc_len = 65 + ChannelFeatures::PAYMENT_HASH_LEN;
     if args.len() != original_args.len()
         || args[57..] != original_args[57..]
         || args[..36] != original_args[..36]
@@ -1100,7 +1238,6 @@ fn validate_onchain(
     let initial = settlement_data_to_witness(
         &record.settlement.data,
         record.reference.for_remote,
-        features,
         record.settlement.local_settlement_key,
         record.settlement.remote_settlement_key,
     );
@@ -1146,7 +1283,7 @@ fn validate_onchain(
         }
         let amount = u128::from_le_bytes(balances[local_offset + 20..local_offset + 36].try_into().unwrap());
         next[1 + count * tlc_len + local_offset..1 + count * tlc_len + local_offset + 36].fill(0);
-        (amount, 3u128)
+        (amount, 3u64)
     } else {
         let index = usize::from(unlock[0]);
         let entry = remaining.get(index).ok_or_else(|| invalid("invalid TLC unlock index"))?;
@@ -1163,15 +1300,17 @@ fn validate_onchain(
             }
         } else if unlock[1] != 0 || now / 1000 <= tlc.expiry / 1000 {
             return Err(invalid("TLC timeout has not matured"));
-        } else if !inputs.iter().any(|input| {
-            let since: u64 = input.since().unpack();
-            since >> 56 == 0x40 && (since & 0x00ff_ffff_ffff_ffff) >= tlc.expiry / 1000
-        }) {
+        } else if inputs
+            .iter()
+            .map(|input| Unpack::<u64>::unpack(&input.since()))
+            .find(|since| since >> 56 == 0x40)
+            .is_none_or(|since| (since & 0x00ff_ffff_ffff_ffff) < tlc.expiry / 1000)
+        {
             return Err(invalid("TLC timeout requires an absolute timestamp input"));
         }
         next.drain(1 + index * tlc_len..1 + (index + 1) * tlc_len);
         next[0] -= 1;
-        (tlc.payment_amount, if inbound { 1u128 } else { 2u128 })
+        (tlc.payment_amount, if inbound { 1u64 } else { 2u64 })
     };
     if args[56] == 0 {
         let required = u64::from_le_bytes(args[20..28].try_into().unwrap());
@@ -1182,7 +1321,10 @@ fn validate_onchain(
     } else if first.since() != 0u64.pack() {
         return Err(invalid("unexpected descendant since"));
     }
+    let sponsor_lock = authorization.fee_sponsor_lock.as_ref().unwrap_or(&authorization.destination);
+    let separate_sponsor = sponsor_lock != &authorization.destination;
     let mut total_capacity: u64 = source.output.capacity().unpack();
+    let mut sponsor_input_capacity: u64 = 0;
     for (input, approved) in inputs.iter().skip(1).zip(&authorization.additional_inputs) {
         if input.previous_output() != *approved
             || *approved == first.previous_output()
@@ -1191,11 +1333,13 @@ fn validate_onchain(
             return Err(invalid("unexpected or duplicate fee input"));
         }
         let cell = chain.live_cell(approved)?;
-        if cell.output.type_().to_opt().is_some() || !cell.data.is_empty() || cell.output.lock() != authorization.destination {
+        if cell.output.type_().to_opt().is_some() || !cell.data.is_empty() || cell.output.lock() != *sponsor_lock {
             return Err(invalid("fee input is not approved plain CKB"));
         }
         let capacity: u64 = cell.output.capacity().unpack();
         total_capacity = total_capacity.checked_add(capacity).ok_or_else(|| invalid("capacity overflow"))?;
+        sponsor_input_capacity =
+            sponsor_input_capacity.checked_add(capacity).ok_or_else(|| invalid("capacity overflow"))?;
     }
     let udt = source.output.type_().to_opt().is_some();
     let source_capacity: u64 = source.output.capacity().unpack();
@@ -1243,30 +1387,49 @@ fn validate_onchain(
     let mut destination_tokens = 0u128;
     let mut output_capacity = 0u64;
     let mut destinations = 0;
+    let mut sponsor_outputs = 0;
+    let mut sponsor_change_capacity = 0u64;
     for (i, output) in raw.outputs().into_iter().enumerate() {
         let data = raw.outputs_data().get(i).ok_or_else(|| invalid("missing output data"))?.raw_data();
         let capacity: u64 = output.capacity().unpack();
+        let data_cap = Capacity::bytes(data.len()).map_err(|_| invalid("output data capacity overflow"))?;
+        let occupied =
+            output.occupied_capacity(data_cap).map_err(|_| invalid("output occupied capacity overflow"))?.as_u64();
+        if capacity < occupied {
+            return Err(invalid("output capacity is below occupied capacity"));
+        }
         output_capacity = output_capacity.checked_add(capacity).ok_or_else(|| invalid("output overflow"))?;
         if !remainder_seen && output == expected_remaining && data.as_ref() == remainder_data {
             remainder_seen = true;
             continue;
         }
-        if output.lock() != authorization.destination {
+        if output.lock() == authorization.destination {
+            destinations += 1;
+            if udt && output.type_() == source.output.type_() {
+                destination_tokens = destination_tokens
+                    .checked_add(u128::from_le_bytes(data.as_ref().try_into().map_err(|_| invalid("invalid payout data"))?))
+                    .ok_or_else(|| invalid("token overflow"))?;
+            } else if output.type_().to_opt().is_some() || !data.is_empty() {
+                return Err(invalid("unexpected output asset"));
+            }
+        } else if separate_sponsor && output.lock() == *sponsor_lock {
+            if output.type_().to_opt().is_some() || !data.is_empty() {
+                return Err(invalid("unexpected sponsor change asset"));
+            }
+            sponsor_outputs += 1;
+            sponsor_change_capacity = sponsor_change_capacity
+                .checked_add(capacity)
+                .ok_or_else(|| invalid("sponsor change capacity overflow"))?;
+        } else {
             return Err(invalid("unapproved on-chain destination"));
-        }
-        destinations += 1;
-        if udt && output.type_() == source.output.type_() {
-            destination_tokens = destination_tokens
-                .checked_add(u128::from_le_bytes(data.as_ref().try_into().map_err(|_| invalid("invalid payout data"))?))
-                .ok_or_else(|| invalid("token overflow"))?;
-        } else if output.type_().to_opt().is_some() || !data.is_empty() {
-            return Err(invalid("unexpected output asset"));
         }
     }
     if !remainder_seen
         || destinations == 0
         || destinations > 2
+        || sponsor_outputs > 1
         || total_capacity.checked_sub(output_capacity) != Some(authorization.fee)
+        || sponsor_change_capacity > sponsor_input_capacity.saturating_sub(authorization.fee)
         || (udt && destination_tokens != payout)
     {
         return Err(invalid("on-chain outputs do not conserve authorized funds and fee"));
@@ -1274,26 +1437,81 @@ fn validate_onchain(
     Ok(())
 }
 
-/// fiber-lsp-sdk's `epoch_at_least` (crates/fiber-lsp-sdk/src/onchain.rs:374-395), verbatim.
-fn epoch_at_least(actual: u64, required: u64, numerator: u128, denominator: u128) -> bool {
-    if actual >> 56 != 0xa0 || required >> 56 != 0xa0 {
+/// fiber-lsp-sdk's `parse_relative_epoch` (crates/fiber-lsp-sdk/src/onchain.rs:411-422), verbatim.
+fn parse_relative_epoch(value: u64) -> Option<EpochNumberWithFraction> {
+    if value >> 56 != 0xa0 {
+        return None;
+    }
+    let epoch = EpochNumberWithFraction::from_full_value_unchecked(value & 0x00ff_ffff_ffff_ffff);
+    if epoch.length() == 0 || epoch.index() >= epoch.length() {
+        return None;
+    }
+    Some(epoch)
+}
+
+/// fiber-lsp-sdk's `mul_watchtower_delay` (crates/fiber-lsp-sdk/src/onchain.rs:424-463), verbatim.
+fn mul_watchtower_delay(delay: EpochNumberWithFraction, numerator: u64, denominator: u64) -> Option<EpochNumberWithFraction> {
+    let delay_units = delay.number().checked_mul(delay.length())?.checked_add(delay.index())?;
+    let full_numerator = numerator.checked_mul(delay_units)?;
+    let new_denominator = denominator.checked_mul(delay.length())?;
+    if new_denominator == 0 {
+        return None;
+    }
+    let new_integer = full_numerator / new_denominator;
+    let new_numerator = full_numerator % new_denominator;
+    let scale_factor = if new_denominator > 1800 { (new_denominator / 1800).checked_add(1)? } else { 1 };
+    let scaled_index = new_numerator / scale_factor;
+    let scaled_length = new_denominator / scale_factor;
+    if new_integer >= EpochNumberWithFraction::NUMBER_MAXIMUM_VALUE
+        || scaled_index >= EpochNumberWithFraction::INDEX_MAXIMUM_VALUE
+        || scaled_length == 0
+        || scaled_length >= EpochNumberWithFraction::LENGTH_MAXIMUM_VALUE
+    {
+        return None;
+    }
+    Some(EpochNumberWithFraction::new(new_integer, scaled_index, scaled_length))
+}
+
+/// fiber-lsp-sdk's `epoch_at_least` (crates/fiber-lsp-sdk/src/onchain.rs:465-506), verbatim.
+fn epoch_at_least(actual: u64, required: u64, numerator: u64, denominator: u64) -> bool {
+    if denominator == 0 {
         return false;
     }
-    let parts = |value| {
-        let e = EpochNumberWithFraction::from_full_value(value & 0x00ff_ffff_ffff_ffff);
-        if e.length() == 0 || e.index() >= e.length() {
-            None
-        } else {
-            Some((u128::from(e.number()) * u128::from(e.length()) + u128::from(e.index()), u128::from(e.length())))
-        }
+    let (Some(actual_epoch), Some(required_epoch)) = (parse_relative_epoch(actual), parse_relative_epoch(required)) else {
+        return false;
     };
-    match (parts(actual), parts(required)) {
-        (Some((a, b)), Some((c, d))) => a * d * denominator >= c * b * numerator,
+    let expected_epoch = if numerator == denominator {
+        required_epoch
+    } else {
+        let Some(scaled) = mul_watchtower_delay(required_epoch, numerator, denominator) else {
+            return false;
+        };
+        scaled
+    };
+    let actual_len = u128::from(actual_epoch.length());
+    let expected_len = u128::from(expected_epoch.length());
+    if actual_len == 0 || expected_len == 0 {
+        return false;
+    }
+    let Some(actual_units) = u128::from(actual_epoch.number())
+        .checked_mul(actual_len)
+        .and_then(|v| v.checked_add(u128::from(actual_epoch.index())))
+    else {
+        return false;
+    };
+    let Some(expected_units) = u128::from(expected_epoch.number())
+        .checked_mul(expected_len)
+        .and_then(|v| v.checked_add(u128::from(expected_epoch.index())))
+    else {
+        return false;
+    };
+    match (actual_units.checked_mul(expected_len), expected_units.checked_mul(actual_len)) {
+        (Some(lhs), Some(rhs)) => lhs >= rhs,
         _ => false,
     }
 }
 
-/// fiber's `Unlock` (crates/fiber-lib/src/watchtower/actor.rs:2441-2491), with the signature it is handed over without.
+/// fiber's `Unlock` (crates/fiber-lib/src/watchtower/actor.rs:4288-4340), with the signature it is handed over without.
 struct Unlock {
     unlock_type: u8,
     preimage: Option<[u8; 32]>,
@@ -1308,14 +1526,16 @@ impl Unlock {
     }
 }
 
-/// What the watchtower settles on a cell, the first input's since and the sponsors' (actor.rs:1717-1732) with it.
+/// What the watchtower settles on a cell, with the first input's since and the timestamp a timeout's funding carries
+/// (crates/fiber-lib/src/watchtower/actor.rs:2997-3009, 3011-3041, 3197-3212).
 struct Pick {
     kind: &'static str,
     unlock: Unlock,
     amount: u128,
     purpose: OnchainKeyPurpose,
     since: u64,
-    sponsor_since: u64,
+    /// The template's `required_expiry_since`, and the since of the peer's own sponsors.
+    expiry_since: u64,
     two_parties_all_settled: bool,
 }
 
@@ -1333,7 +1553,7 @@ fn body_parts(body: &[u8], tlc_len: usize) -> (Vec<&[u8]>, &[u8]) {
     (body[1..1 + count * tlc_len].chunks_exact(tlc_len).collect(), &body[1 + count * tlc_len..])
 }
 
-/// fiber's `SettlementWitness::update` of one unlock (crates/fiber-lib/src/watchtower/actor.rs:2535-2564): a TLC leaves the
+/// fiber's `SettlementWitness::update` of one unlock (crates/fiber-lib/src/watchtower/actor.rs:4377-4420): a TLC leaves the
 /// body, `0xFF` zeroes the second balance and `0xFE` the first.
 fn next_settlement_body(body: &[u8], unlock_type: u8, tlc_len: usize) -> Vec<u8> {
     let balances = 1 + usize::from(body[0]) * tlc_len;
@@ -1362,18 +1582,16 @@ struct WatchedCommitment {
 
 struct WatchtowerFixture {
     channel: SigningChannelVector,
-    features: CommitmentContractFeatures,
     destination: PackedScript,
     funding_cell_deps: Vec<CellDep>,
-    settlement_cell_deps: Vec<CellDep>,
+    template_cell_deps: Vec<CellDep>,
+    /// The deps of the peer's own spends, which its watchtower signs and funds itself.
+    local_cell_deps: Vec<CellDep>,
     preimages: Vec<[u8; 32]>,
 }
 
-impl WatchtowerFixture {
-    fn tlc_len(&self) -> usize {
-        65 + self.features.payment_hash_len()
-    }
-}
+/// A settlement TLC record's length: the flag, the amount, the payment hash, the two key hashes and the expiry.
+const TLC_LEN: usize = 65 + ChannelFeatures::PAYMENT_HASH_LEN;
 
 /// One side of a force close as its watchtower acts: its view of the commitment, its settlement key, its preimages.
 struct Party<'a> {
@@ -1389,6 +1607,13 @@ enum Side {
 }
 
 impl Side {
+    fn funding_pubkey(self, signers: &Signers) -> fiber_types::Pubkey {
+        match self {
+            Side::Device => fiber_pubkey(&pubkey_of(&signers.device.funding_key)),
+            Side::Peer => fiber_pubkey(&pubkey_of(&signers.peer.funding_key)),
+        }
+    }
+
     fn party<'a>(self, fixture: &'a WatchtowerFixture, watched: &WatchedCommitment) -> Party<'a> {
         match self {
             Side::Device => Party {
@@ -1404,16 +1629,16 @@ impl Side {
     }
 }
 
-/// fiber's `verified_watch_preimage` (crates/fiber-lib/src/watchtower/actor.rs:1291-1310).
+/// fiber's `verified_watch_preimage` (crates/fiber-lib/src/watchtower/actor.rs:2491-2511).
 fn preimage_in(preimages: &[[u8; 32]], tlc: &fiber_types::SettlementTlc) -> Option<[u8; 32]> {
     preimages.iter().copied().find(|preimage| tlc.hash_algorithm.hash(preimage) == *tlc.payment_hash.as_ref())
 }
 
-/// The TLC a witness record stands for, by fiber's identity mapping (crates/fiber-lib/src/watchtower/actor.rs:847-891).
-fn tlc_of<'a>(fixture: &WatchtowerFixture, watched: &'a WatchedCommitment, entry: &[u8]) -> &'a fiber_types::SettlementTlc {
+/// The TLC a witness record stands for, by fiber's identity mapping.
+fn tlc_of<'a>(watched: &'a WatchedCommitment, entry: &[u8]) -> &'a fiber_types::SettlementTlc {
     let tlcs = &watched.built.settlement.tlcs;
     tlcs.iter()
-        .find(|tlc| settlement_tlc_to_witness(tlc, watched.for_remote, fixture.features) == entry)
+        .find(|tlc| settlement_tlc_to_witness(tlc, watched.for_remote) == entry)
         .expect("a witness record of the snapshot's")
 }
 
@@ -1424,7 +1649,7 @@ fn tlc_pick(index: usize, tlc: &fiber_types::SettlementTlc, preimage: Option<[u8
         amount: tlc.payment_amount,
         purpose: OnchainKeyPurpose::Tlc { commitment_number: tlc.local_key_commitment_number.unwrap() },
         since,
-        sponsor_since: if preimage.is_some() { 0 } else { fiber_types::watchtower::settlement_timestamp_since(tlc.expiry) },
+        expiry_since: if preimage.is_some() { 0 } else { fiber_types::watchtower::settlement_timestamp_since(tlc.expiry) },
         two_parties_all_settled: false,
     }
 }
@@ -1436,16 +1661,15 @@ fn settlement_pick(for_remote: bool, amount: u128, since: u64, two_parties_all_s
         amount,
         purpose: OnchainKeyPurpose::Settlement,
         since,
-        sponsor_since: 0,
+        expiry_since: 0,
         two_parties_all_settled,
     }
 }
 
-/// The unlock fiber's `build_settlement_tx` picks on a cell for one side (crates/fiber-lib/src/watchtower/actor.rs:1390-1701):
+/// The unlock fiber's `build_settlement_tx` picks on a cell for one side (crates/fiber-lib/src/watchtower/actor.rs:2513-3010):
 /// its descendant arm on a remainder, its first arm on the commitment, at a tip past every delay, so only the clock and the
 /// preimages choose. The witness flag of a TLC is the device's id, so the side's view decides which TLCs time out.
 fn pick_unlock(
-    fixture: &WatchtowerFixture,
     watched: &WatchedCommitment,
     party: &Party,
     source: &SpendSource,
@@ -1472,11 +1696,11 @@ fn pick_unlock(
             }
         }
         // The side's own amount of the snapshot, which its balance record in the body states.
-        let balances = body_parts(&source.body, fixture.tlc_len()).1;
+        let balances = body_parts(&source.body, TLC_LEN).1;
         let own_amount = u128::from_le_bytes(balances[own + 20..own + 36].try_into().unwrap());
         return (pending == 0).then(|| settlement_pick(for_remote, own_amount, relative_epoch_since(delay), false));
     }
-    let (entries, balances) = body_parts(&source.body, fixture.tlc_len());
+    let (entries, balances) = body_parts(&source.body, TLC_LEN);
     if balances[own..own + 20] != blake160(&party.settlement_key.0) {
         return None;
     }
@@ -1491,8 +1715,8 @@ fn pick_unlock(
             continue;
         }
         let expiry = (since & SINCE_VALUE_MASK) * 1000;
-        let tlc = tlc_of(fixture, watched, entry);
-        // fiber's witness flag: bit 0 clear for an offered TLC (crates/fiber-lib/src/watchtower/actor.rs:2421-2423).
+        let tlc = tlc_of(watched, entry);
+        // fiber's witness flag: bit 0 clear for an offered TLC (crates/fiber-lib/src/watchtower/actor.rs:4268-4270).
         if (entry[0] & 1 == 0) == for_remote {
             if now_ms > expiry {
                 return Some(tlc_pick(index, tlc, None, 0));
@@ -1506,18 +1730,12 @@ fn pick_unlock(
     (pending == 0).then(|| settlement_pick(for_remote, own_amount, 0, false))
 }
 
-/// The CKB arm of fiber's `build_settlement_tx` (crates/fiber-lib/src/watchtower/actor.rs:1733-1921): the remainder first and
-/// the destination's output second, the sponsors added one at a time until they pay for that output and the fee. Returns the
-/// spend and the body its remainder commits, if it has one.
-fn build_spend(
-    fixture: &WatchtowerFixture,
-    source: &SpendSource,
-    pick: &Pick,
-    sponsors: &[(PackedOutPoint, u64)],
-) -> (Transaction, Option<Vec<u8>>) {
+/// What one unlock leaves on a cell: the remainder its next body commits, unless the last party settles, and the amount the
+/// payout releases.
+fn remainder_of(source: &SpendSource, pick: &Pick) -> (CellOutput, Vec<u8>, u64) {
     let args = source.output.lock().args().raw_data();
-    let next = next_settlement_body(&source.body, pick.unlock.unlock_type, fixture.tlc_len());
-    let next_args = [&args[0..36], &blake160(&next), &[0x01], &args[57..]].concat();
+    let next = next_settlement_body(&source.body, pick.unlock.unlock_type, TLC_LEN);
+    let next_args = [&args[0..36], &blake160(&next), &[0x01], &[ChannelFeatures::V2.bits()]].concat();
     let capacity = shannons(&source.output);
     let released = if pick.two_parties_all_settled { u128::from(capacity) } else { pick.amount };
     let new_capacity = u64::try_from(u128::from(capacity).saturating_sub(released)).unwrap();
@@ -1528,27 +1746,63 @@ fn build_spend(
         .lock(source.output.lock().as_builder().args(next_args.pack()).build())
         .capacity(new_capacity)
         .build();
-    let settlement_output =
-        CellOutput::new_builder().lock(fixture.destination.clone()).capacity(u64::try_from(released).unwrap()).build();
-    let witness = [XUDT_COMPATIBLE_WITNESS.as_slice(), &[0x01], &source.body, &pick.unlock.to_witness()].concat();
+    (remainder, next, capacity - new_capacity)
+}
+
+fn commitment_cell_witness(source: &SpendSource, pick: &Pick) -> Vec<u8> {
+    [XUDT_COMPATIBLE_WITNESS.as_slice(), &[0x01], &source.body, &pick.unlock.to_witness()].concat()
+}
+
+/// The CKB arm of fiber's `build_settlement_tx` for an external signer (crates/fiber-lib/src/watchtower/actor.rs:3160-3242):
+/// the commitment lock's deps, the cell, the remainder unless the last party settles, and the payout under the placeholder
+/// lock, with no fee input and no change. Returns the template and the body its remainder commits, if it has one.
+fn template_spend(fixture: &WatchtowerFixture, source: &SpendSource, pick: &Pick) -> (Transaction, Option<Vec<u8>>) {
+    let (remainder, next, payout) = remainder_of(source, pick);
+    let input = CellInput::new_builder().previous_output(source.out_point.clone()).since(pick.since).build();
+    let mut builder = TransactionBuilder::default().cell_deps(fixture.template_cell_deps.clone()).input(input);
+    if !pick.two_parties_all_settled {
+        builder = builder.output(remainder).output_data(Vec::<u8>::new().pack());
+    }
+    let template = builder
+        .output(CellOutput::new_builder().lock(PackedScript::default()).capacity(payout).build())
+        .output_data(Vec::<u8>::new().pack())
+        .witness(commitment_cell_witness(source, pick).pack())
+        .build()
+        .data();
+    (template, (!pick.two_parties_all_settled).then_some(next))
+}
+
+/// The same arm for a node that signs its own spends (crates/fiber-lib/src/watchtower/actor.rs:3243-3345), as the peer's
+/// watchtower builds them: the payout to its lock, its sponsors added one at a time until they pay for that output and the
+/// fee. Returns the spend and the body its remainder commits, if it has one.
+fn local_spend(
+    fixture: &WatchtowerFixture,
+    source: &SpendSource,
+    pick: &Pick,
+    sponsors: &[(PackedOutPoint, u64)],
+) -> (Transaction, Option<Vec<u8>>) {
+    let (remainder, next, payout) = remainder_of(source, pick);
+    let capacity = shannons(&source.output);
+    let new_capacity = shannons(&remainder);
+    let settlement_output = CellOutput::new_builder().lock(fixture.destination.clone()).capacity(payout).build();
     let placeholder = WitnessArgs::new_builder()
         .lock(BytesOpt::new_builder().set(Some(SIGNATURE_PLACEHOLDER.to_vec().pack())).build())
         .build();
     let input = CellInput::new_builder().previous_output(source.out_point.clone()).since(pick.since).build();
-    let mut builder = TransactionBuilder::default().cell_deps(fixture.settlement_cell_deps.clone()).input(input);
+    let mut builder = TransactionBuilder::default().cell_deps(fixture.local_cell_deps.clone()).input(input);
     if !pick.two_parties_all_settled {
         builder = builder.output(remainder.clone()).output_data(Vec::<u8>::new().pack());
     }
     builder = builder
         .output(settlement_output.clone())
         .output_data(Vec::<u8>::new().pack())
-        .witness(witness.pack())
+        .witness(commitment_cell_witness(source, pick).pack())
         .witness(placeholder.as_bytes().pack());
     let occupied = settlement_output.occupied_capacity(Capacity::shannons(0)).unwrap().as_u64();
     let mut inputs_capacity = capacity;
     for (out_point, sponsor_capacity) in sponsors {
         inputs_capacity += sponsor_capacity;
-        builder = builder.input(CellInput::new_builder().previous_output(out_point.clone()).since(pick.sponsor_since).build());
+        builder = builder.input(CellInput::new_builder().previous_output(out_point.clone()).since(pick.expiry_since).build());
         let size = builder.clone().build().data().serialized_size_in_block() as u64;
         let fee = FeeRate::from_u64(WATCHTOWER_FEE_RATE).fee(size).as_u64();
         if inputs_capacity >= new_capacity + occupied + fee {
@@ -1561,7 +1815,53 @@ fn build_spend(
     panic!("the sponsors do not cover the spend");
 }
 
-/// fiber-lsp-sdk's on-chain arm of `sign_content` (crates/fiber-lsp-sdk/src/signer.rs:1238-1253): recoverable ECDSA over
+/// The device's funding of a template, as fiber's agent funds one but for its 1000-shannon fee floor
+/// (tests/fiber-lsp-sdk-agent/src/agent.rs:843-897, 865): the fee at the device's rate out of the payout. A timeout's
+/// timestamp since cannot ride the commitment input, so its funding also spends a wallet cell and returns it as change.
+fn fund_template(fixture: &WatchtowerFixture, template: &Transaction, wallet_cell: Option<&WalletCell>) -> (Transaction, u64) {
+    let mut outputs = outputs_of(template);
+    let payout = outputs.len() - 1;
+    outputs[payout] = outputs[payout].clone().as_builder().lock(fixture.destination.clone()).build();
+    let mut builder = template.clone().as_advanced_builder();
+    if let Some(cell) = wallet_cell {
+        builder = builder
+            .input(CellInput::new_builder().previous_output(cell.out_point.clone()).since(cell.since).build())
+            .witness(
+                WitnessArgs::new_builder()
+                    .lock(BytesOpt::new_builder().set(Some(SIGNATURE_PLACEHOLDER.to_vec().pack())).build())
+                    .build()
+                    .as_bytes()
+                    .pack(),
+            );
+        outputs.push(cell.output.clone());
+    }
+    let data = vec![Vec::<u8>::new().pack(); outputs.len()];
+    let with_destination = builder.set_outputs(outputs.clone()).set_outputs_data(data).build();
+    let size = with_destination.data().serialized_size_in_block() as u64;
+    let fee = FeeRate::from_u64(WATCHTOWER_FEE_RATE).fee(size).as_u64();
+    assert!(fee <= MAX_FEE_SHANNONS, "a fee past the device's bound");
+    let paid = shannons(&outputs[payout]).checked_sub(fee).expect("a payout that covers its fee");
+    outputs[payout] = outputs[payout].clone().as_builder().capacity(paid).build();
+    let occupied = outputs[payout].occupied_capacity(Capacity::shannons(0)).unwrap().as_u64();
+    assert!(paid >= occupied, "a payout under its occupied capacity once the fee is out");
+    (with_destination.as_advanced_builder().set_outputs(outputs).build().data(), fee)
+}
+
+/// A wallet cell of the device's at the destination's lock, and the since its funding spends it with.
+#[derive(Clone)]
+struct WalletCell {
+    out_point: PackedOutPoint,
+    output: CellOutput,
+    since: u64,
+}
+
+impl WalletCell {
+    fn vector(&self) -> WalletCellVector {
+        WalletCellVector { out_point: self.out_point.clone().into(), output: self.output.clone().into() }
+    }
+}
+
+/// fiber-lsp-sdk's on-chain arm of `sign_content` (crates/fiber-lsp-sdk/src/signer.rs:1346-1385): recoverable ECDSA over
 /// the transaction message with the purpose's key, the recovery id last.
 fn sign_onchain(signer: &InMemorySigner, purpose: OnchainKeyPurpose, message: [u8; 32]) -> ([u8; 65], fiber_types::Pubkey) {
     let key = match purpose {
@@ -1575,8 +1875,8 @@ fn sign_onchain(signer: &InMemorySigner, purpose: OnchainKeyPurpose, message: [u
     (signature, key.pubkey())
 }
 
-/// fiber's `verify_onchain_signature` (crates/fiber-lib/src/watchtower/signer.rs:138-154), after the length check of
-/// `submit_watchtower_signature` (crates/fiber-lib/src/rpc/watchtower.rs:421-425).
+/// fiber's `verify_onchain_signature` (crates/fiber-lib/src/watchtower/signer.rs:138-156), after the length check of
+/// `submit_watchtower_signature` (crates/fiber-lib/src/rpc/watchtower.rs:546-550).
 fn verify_onchain_signature(expected: &[u8; 33], message: [u8; 32], signature: &[u8]) -> Result<(), String> {
     if signature.len() != 65 {
         return Err("watchtower signature must be 65 bytes".to_string());
@@ -1601,7 +1901,7 @@ fn json_purpose(purpose: OnchainKeyPurpose) -> JsonOnchainKeyPurpose {
 }
 
 /// The commitment of one view as fiber broadcasts it: signed, with the funding lock's deps
-/// (crates/fiber-lib/src/fiber/channel.rs:11730-11744).
+/// (crates/fiber-lib/src/fiber/channel.rs:10392-10405).
 fn watched_commitment(signers: &Signers, fixture: &WatchtowerFixture, for_remote: bool) -> WatchedCommitment {
     let (label, version) =
         if for_remote { ("peer's commitment", REMOTE_BROADCAST_VERSION) } else { ("own commitment", LOCAL_BROADCAST_VERSION) };
@@ -1614,7 +1914,13 @@ fn watched_commitment(signers: &Signers, fixture: &WatchtowerFixture, for_remote
     );
     let message = compute_tx_message(&built.tx);
     let slot = NonceSlot { purpose: NoncePurpose::Commitment, commitment_number: version };
-    let session = musig_session(signers, KeyOrder::Sorted.device_first(signers), slot, message);
+    let allocation = Allocation {
+        label: format!("{label} broadcast"),
+        channel_id: channel_hash(channel),
+        owner: if for_remote { Side::Peer } else { Side::Device }.funding_pubkey(signers),
+        slot,
+    };
+    let session = musig_session(signers, KeyOrder::Sorted.device_first(signers), &allocation, message);
     let broadcast = built
         .tx
         .clone()
@@ -1633,14 +1939,18 @@ fn watched_commitment(signers: &Signers, fixture: &WatchtowerFixture, for_remote
             for_remote: Some(for_remote),
         },
         content: ChannelSigningContent::Musig2(Musig2SigningContent {
+            v2: Some(V2NonceBinding {
+                channel_id: allocation.channel_id,
+                owner: allocation.owner,
+                public_nonce: session.device_nonce.clone(),
+            }),
             slot,
-            commitment_counter: Some(CommitmentCounter::Local),
+            commitment_counter: None,
             key_agg_ctx: session.key_agg_ctx.clone(),
             agg_nonce: session.agg_nonce.clone(),
             content: Musig2SignableContent::CommitmentTransaction(built.tx.clone()),
         }),
-        // Sent, the device never sees the peer's half; received, it completes the signature
-        // (crates/fiber-lsp-sdk/src/lifecycle.rs:260-292).
+        // Sent, the device never sees the peer's half; received, it completes the signature.
         session: fiber_lsp_sdk::SigningSessionEvidence {
             peer_public_nonce: session.peer_nonce.clone(),
             peer_partial_signature: (!for_remote).then_some(session.peer_partial),
@@ -1651,7 +1961,7 @@ fn watched_commitment(signers: &Signers, fixture: &WatchtowerFixture, for_remote
 }
 
 /// The external-signer watch channel fiber registers for the two views: `hosted_watch_channel_snapshot`
-/// (crates/fiber-lib/src/fiber/channel.rs:11701-11715), its keys by `watch_channel_keys` (8803-8819).
+/// (crates/fiber-lib/src/fiber/channel.rs:10371-10390), its keys by `watch_channel_keys` (8526-8537).
 fn watch_channel(
     signers: &Signers,
     fixture: &WatchtowerFixture,
@@ -1659,7 +1969,7 @@ fn watch_channel(
     local: &WatchedCommitment,
 ) -> ChannelData {
     ChannelData {
-        channel_id: Hash256::from(bytes_of::<32>(fixture.channel.channel_id.trim_start_matches("0x"))),
+        channel_id: channel_hash(&fixture.channel),
         funding_udt_type_script: None,
         local_settlement_key: None,
         local_settlement_key_pubkey: Some(remote.built.local_settlement_key),
@@ -1670,25 +1980,27 @@ fn watch_channel(
         pending_remote_settlement_data: remote.built.settlement.clone(),
         local_settlement_data: local.built.settlement.clone(),
         revocation_data: None,
-        commitment_contract_features: fixture.features,
+        channel_features: ChannelFeatures::V2,
     }
 }
 
-/// The watchtower's own cells a spend's fee comes from, at the destination: the first spend of the peer's commitment takes
-/// two, the first too small to cover the destination's output.
-fn sponsor_capacities(for_remote: bool, index: usize) -> Vec<u64> {
-    if for_remote && index == 0 {
-        vec![30 * SHANNONS_PER_CKB, 100 * SHANNONS_PER_CKB]
-    } else {
-        vec![100 * SHANNONS_PER_CKB]
-    }
+/// The request's id and the end of its window: fiber draws the id at random (crates/fiber-lib/src/watchtower/actor.rs:3999)
+/// and holds a request `WATCHTOWER_HOLD_MS` from its issue, here the chain's clock.
+fn watchtower_status(name: &str, key_purpose: OnchainKeyPurpose, template: &Transaction, pick: &Pick, now_ms: u64) -> Value {
+    let status = WatchtowerSigningStatus::ExternalFundingRequired {
+        request_id: JsonHash256(blake2b_256(format!("watchtower request {name}").as_bytes())),
+        content: JsonOnchainSigningContent { key_purpose: json_purpose(key_purpose), transaction: template.clone().into() },
+        expires_at_ms: now_ms + WATCHTOWER_HOLD_MS,
+        required_expiry_since: (pick.expiry_since != 0).then_some(pick.expiry_since),
+    };
+    serde_json::to_value(status).unwrap()
 }
 
 struct WatchedSpend {
     vector: WatchtowerSpendVector,
     purpose: OnchainKeyPurpose,
-    tx: Transaction,
-    authorization: OnchainSpendAuthorization,
+    template: Transaction,
+    wallet_cell: Option<WalletCell>,
     /// The chain the spend is validated against, before it confirms.
     chain: HarnessChain,
 }
@@ -1700,8 +2012,8 @@ struct WatchedHistory {
 }
 
 /// The spends of one commitment, each by the side `schedule` names in turn and built as that side's watchtower builds it,
-/// the next spending the remainder of the one before; each of the device's validated by fiber-lsp-sdk's `validate` and
-/// signed as fiber-lsp-sdk signs it.
+/// the next spending the remainder of the one before; each of the device's funded from its template, checked by fiber's
+/// external funding validator and fiber-lsp-sdk's `validate`, and signed as fiber-lsp-sdk signs it.
 fn watched_history(
     signers: &Signers,
     fixture: &WatchtowerFixture,
@@ -1723,50 +2035,37 @@ fn watched_history(
         first: true,
     });
     let mut history = WatchedHistory { spends: Vec::new(), peer_spends: Vec::new() };
-    for (step, side) in schedule.iter().enumerate() {
+    for side in schedule {
         let cell = source.take().unwrap_or_else(|| panic!("{label}: no cell left for the {side:?}"));
-        let pick = pick_unlock(fixture, watched, &side.party(fixture, watched), &cell, chain.median_time_ms)
+        let pick = pick_unlock(watched, &side.party(fixture, watched), &cell, chain.median_time_ms)
             .unwrap_or_else(|| panic!("{label}: the {side:?} has nothing to spend"));
-        let name = match side {
-            Side::Device => format!("{label}: {}", pick.kind),
-            Side::Peer => format!("{label}: peer's {}", pick.kind),
-        };
-        let sponsors: Vec<(PackedOutPoint, u64)> = sponsor_capacities(watched.for_remote, step)
-            .into_iter()
-            .enumerate()
-            .map(|(index, capacity)| {
+        let (tx, next) = match side {
+            Side::Device => {
+                let name = format!("{label}: {}", pick.kind);
+                let spend = device_spend(signers, fixture, channel_data, watched, &mut chain, &cell, &pick, name);
+                let next = template_spend(fixture, &cell, &pick).1;
+                let tx = spend.vector.transaction.clone().into();
+                history.spends.push(spend);
+                (tx, next)
+            }
+            Side::Peer => {
+                let name = format!("{label}: peer's {}", pick.kind);
                 let label = format!("watchtower sponsor of {name}");
-                (PackedOutPoint::new(blake2b_256(label.as_bytes()).pack(), index as u32), capacity)
-            })
-            .collect();
-        for (out_point, capacity) in &sponsors {
-            let output = CellOutput::new_builder().lock(fixture.destination.clone()).capacity(*capacity).build();
-            chain.add_cell(out_point.clone(), output, Vec::new(), sponsor_epoch());
-        }
-        let (tx, next) = build_spend(fixture, &cell, &pick, &sponsors);
-        let tx_hash = tx.calc_tx_hash();
-        match side {
-            Side::Device => history.spends.push(device_spend(
-                signers,
-                fixture,
-                channel_data,
-                watched,
-                &chain,
-                &cell,
-                &pick,
-                &sponsors,
-                name,
-                &tx,
-            )),
-            Side::Peer => history.peer_spends.push(PeerSpendVector {
-                name,
-                transaction: tx.clone().into(),
-                tx_hash: hex_0x(tx_hash.as_slice()),
-            }),
-        }
+                let sponsor = (PackedOutPoint::new(blake2b_256(label.as_bytes()).pack(), 0), PEER_SPONSOR_SHANNONS);
+                let output = CellOutput::new_builder().lock(fixture.destination.clone()).capacity(sponsor.1).build();
+                chain.add_cell(sponsor.0.clone(), output, Vec::new(), sponsor_epoch());
+                let (tx, next) = local_spend(fixture, &cell, &pick, &[sponsor]);
+                history.peer_spends.push(PeerSpendVector {
+                    name,
+                    transaction: tx.clone().into(),
+                    tx_hash: hex_0x(tx.calc_tx_hash().as_slice()),
+                });
+                (tx, next)
+            }
+        };
         chain.confirm(&tx);
         source = next.map(|body| SpendSource {
-            out_point: PackedOutPoint::new(tx_hash, 0),
+            out_point: PackedOutPoint::new(tx.calc_tx_hash(), 0),
             output: tx.raw().outputs().get(0).unwrap(),
             body,
             first: false,
@@ -1774,15 +2073,31 @@ fn watched_history(
     }
     if let Some(cell) = &source {
         let device = Side::Device.party(fixture, watched);
-        assert!(
-            pick_unlock(fixture, watched, &device, cell, chain.median_time_ms).is_none(),
-            "{label}: the device has more to spend"
-        );
+        assert!(pick_unlock(watched, &device, cell, chain.median_time_ms).is_none(), "{label}: the device has more to spend");
     }
     history
 }
 
-/// One spend of the device's: validated by fiber-lsp-sdk's `validate` on the chain it meets, then signed with the key
+/// The authorization the device grants a funded spend: the destination, the fee it took out, the wallet cell it added and
+/// the template's deps, which its funding keeps.
+fn authorization_of(
+    fixture: &WatchtowerFixture,
+    watched: &WatchedCommitment,
+    wallet_cell: Option<&WalletCell>,
+    fee: u64,
+) -> OnchainSpendAuthorization {
+    OnchainSpendAuthorization {
+        source: watched.record.reference.clone(),
+        destination: fixture.destination.clone(),
+        fee_sponsor_lock: None,
+        fee,
+        additional_inputs: wallet_cell.iter().map(|cell| cell.out_point.clone()).collect(),
+        cell_deps: fixture.template_cell_deps.clone(),
+    }
+}
+
+/// One spend of the device's: its template as the watchtower issues it, funded by the device, accepted by fiber's external
+/// funding validator against the template and by fiber-lsp-sdk's `validate` on the chain it meets, then signed with the key
 /// fiber expects for its purpose.
 #[allow(clippy::too_many_arguments)]
 fn device_spend(
@@ -1790,58 +2105,54 @@ fn device_spend(
     fixture: &WatchtowerFixture,
     channel_data: &ChannelData,
     watched: &WatchedCommitment,
-    chain: &HarnessChain,
+    chain: &mut HarnessChain,
     cell: &SpendSource,
     pick: &Pick,
-    sponsors: &[(PackedOutPoint, u64)],
     name: String,
-    tx: &Transaction,
 ) -> WatchedSpend {
-    let inputs_capacity = shannons(&cell.output) + sponsors.iter().map(|(_, capacity)| capacity).sum::<u64>();
-    let outputs_capacity: u64 = tx.raw().outputs().into_iter().map(|output| shannons(&output)).sum();
-    let authorization = OnchainSpendAuthorization {
-        source: watched.record.reference.clone(),
-        destination: fixture.destination.clone(),
-        fee: inputs_capacity - outputs_capacity,
-        additional_inputs: sponsors.iter().map(|(out_point, _)| out_point.clone()).collect(),
-        cell_deps: fixture.settlement_cell_deps.clone(),
-    };
+    let (template, _) = template_spend(fixture, cell, pick);
+    let required_expiry_since = (pick.expiry_since != 0).then_some(pick.expiry_since);
+    let wallet_cell = required_expiry_since.map(|since| {
+        let out_point = PackedOutPoint::new(blake2b_256(format!("device wallet cell of {name}").as_bytes()).pack(), 0);
+        let output = CellOutput::new_builder().lock(fixture.destination.clone()).capacity(WALLET_CELL_SHANNONS).build();
+        chain.add_cell(out_point.clone(), output.clone(), Vec::new(), sponsor_epoch());
+        WalletCell { out_point, output, since }
+    });
+    let (tx, fee) = fund_template(fixture, &template, wallet_cell.as_ref());
+    let normalized =
+        fiber_types::validate_and_normalize_external_funding_watchtower_tx(&template, &tx, required_expiry_since, None)
+            .unwrap_or_else(|error| panic!("{name}: fiber's external funding validator refuses the funding: {error}"));
+    assert_eq!(normalized.as_slice(), tx.as_slice(), "{name}: fiber normalizes the funding into another transaction");
+    let authorization = authorization_of(fixture, watched, wallet_cell.as_ref(), fee);
     let content = OnchainSigningContent { key_purpose: pick.purpose, transaction: tx.clone() };
     validate_onchain(&content, &authorization, &watched.record, chain)
-        .unwrap_or_else(|error| panic!("{name}: fiber-lsp-sdk's validate refuses the watchtower's spend: {error}"));
-    let destination_paid: u64 = tx
-        .raw()
-        .outputs()
-        .into_iter()
-        .filter(|output| output.lock() == fixture.destination)
-        .map(|output| shannons(&output))
-        .sum();
+        .unwrap_or_else(|error| panic!("{name}: fiber-lsp-sdk's validate refuses the device's funding: {error}"));
     let released = if pick.two_parties_all_settled { u128::from(shannons(&cell.output)) } else { pick.amount };
-    assert!(
-        u128::from(destination_paid) + u128::from(MAX_FEE_SHANNONS) >= released,
-        "{name}: the destination is paid less than the device's bound"
-    );
+    let payout = outputs_of(&tx)[template.raw().outputs().len() - 1].clone();
+    assert_eq!(u128::from(shannons(&payout) + fee), released, "{name}: the payout is the release less the fee");
 
-    let message = compute_tx_message(tx);
+    let message = compute_tx_message(&tx);
     let (signature, signer_pubkey) = sign_onchain(&signers.device_native, pick.purpose, message);
     let expected = channel_data.expected_onchain_pubkey(&pick.purpose).unwrap();
     assert_eq!(expected, signer_pubkey, "{name}: not the key fiber expects for the purpose");
     verify_onchain_signature(&expected.0, message, &signature).unwrap();
     WatchedSpend {
         vector: WatchtowerSpendVector {
-            name,
             key_purpose: json_purpose(pick.purpose),
+            status: watchtower_status(&name, pick.purpose, &template, pick, chain.median_time_ms),
+            wallet_cell: wallet_cell.as_ref().map(WalletCell::vector),
             transaction: tx.clone().into(),
-            request_id: hex_0x(blake2b_256(tx.as_slice())),
+            fee: fee.to_string(),
             message: hex_0x(message),
             tx_hash: hex_0x(tx.calc_tx_hash().as_slice()),
             released_shannons: released.to_string(),
             signer_pubkey: hex_0x(signer_pubkey.0),
             signature: hex_0x(signature),
+            name,
         },
         purpose: pick.purpose,
-        tx: tx.clone(),
-        authorization,
+        template,
+        wallet_cell,
         chain: chain.clone(),
     }
 }
@@ -1864,14 +2175,14 @@ fn outputs_of(tx: &Transaction) -> Vec<CellOutput> {
 }
 
 /// Where a spend's balance records start in its witness: after the prefix, the unlock count, the TLC count and the TLCs.
-fn balances_offset(tx: &Transaction, tlc_len: usize) -> usize {
-    18 + usize::from(tx.witnesses().get(0).unwrap().raw_data()[17]) * tlc_len
+fn balances_offset(tx: &Transaction) -> usize {
+    18 + usize::from(tx.witnesses().get(0).unwrap().raw_data()[17]) * TLC_LEN
 }
 
-/// Spends with one part changed, each with the verdict of fiber-lsp-sdk's `validate`, on the chain its spend met.
+/// Templates with one part changed, as a watchtower could issue them: each funded as the device funds any template, with
+/// the verdict of fiber-lsp-sdk's `validate` on the funding, on the chain its spend met.
 fn watchtower_variants(fixture: &WatchtowerFixture, watched: &[WatchedView]) -> Vec<WatchtowerVariant> {
     let ckb = |capacity: u64, delta: i64| capacity.checked_add_signed(delta * SHANNONS_PER_CKB as i64).unwrap();
-    let tlc_len = fixture.tlc_len();
     let (remote, remote_spends) = (&watched[0].commitment, &watched[0].spends);
     let (local, local_spends) = (&watched[1].commitment, &watched[1].spends);
     let other_number = |purpose: OnchainKeyPurpose| {
@@ -1883,24 +2194,24 @@ fn watchtower_variants(fixture: &WatchtowerFixture, watched: &[WatchedView]) -> 
     let first = &remote_spends[0];
     let mut variants: Vec<(&str, &WatchedCommitment, &WatchedSpend, Transaction, OnchainKeyPurpose)> = Vec::new();
 
-    let mut outputs = outputs_of(&first.tx);
-    outputs[1] = outputs[1].clone().as_builder().lock(watchtower_lock("foreign destination key")).build();
-    variants.push(("foreign destination", remote, first, with_outputs(&first.tx, outputs), first.purpose));
+    let mut outputs = outputs_of(&first.template);
+    outputs[0] = outputs[0].clone().as_builder().lock(watchtower_lock("foreign remainder key")).build();
+    variants.push(("remainder to a foreign lock", remote, first, with_outputs(&first.template, outputs), first.purpose));
 
-    let mut outputs = outputs_of(&first.tx);
+    let mut outputs = outputs_of(&first.template);
     outputs[0] = outputs[0].clone().as_builder().capacity(ckb(shannons(&outputs[0]), -1)).build();
     outputs[1] = outputs[1].clone().as_builder().capacity(ckb(shannons(&outputs[1]), 1)).build();
-    variants.push(("altered remainder", remote, first, with_outputs(&first.tx, outputs), first.purpose));
+    variants.push(("altered remainder", remote, first, with_outputs(&first.template, outputs), first.purpose));
 
     let timeout = &local_spends[0];
-    let foreign = with_witness(&timeout.tx, |witness| witness[35..67].copy_from_slice(&blake2b_256(b"foreign payment")));
+    let foreign = with_witness(&timeout.template, |witness| witness[35..67].copy_from_slice(&blake2b_256(b"foreign payment")));
     variants.push(("foreign TLC", local, timeout, foreign, timeout.purpose));
 
-    variants.push(("key of another number", remote, first, first.tx.clone(), other_number(first.purpose)));
+    variants.push(("key of another number", remote, first, first.template.clone(), other_number(first.purpose)));
 
     let settlement = &remote_spends[2];
-    let offset = balances_offset(&settlement.tx, tlc_len);
-    let moved = with_witness(&settlement.tx, |witness| {
+    let offset = balances_offset(&settlement.template);
+    let moved = with_witness(&settlement.template, |witness| {
         for (start, delta) in [(offset + 20, -1), (offset + 56, 1)] {
             let amount = u128::from_le_bytes(witness[start..start + 16].try_into().unwrap());
             let moved = amount.checked_add_signed(i128::from(delta) * i128::from(SHANNONS_PER_CKB)).unwrap();
@@ -1911,36 +2222,53 @@ fn watchtower_variants(fixture: &WatchtowerFixture, watched: &[WatchedView]) -> 
 
     let descendant = &remote_spends[1];
     let original = &remote.built.witness;
-    let entry = body_parts(&descendant.tx.witnesses().get(0).unwrap().raw_data()[17..], tlc_len).0[0].to_vec();
-    let index = body_parts(original, tlc_len).0.iter().position(|record| *record == entry.as_slice()).unwrap();
-    let uncommitted = with_witness(&descendant.tx, |witness| {
+    let entry = body_parts(&descendant.template.witnesses().get(0).unwrap().raw_data()[17..], TLC_LEN).0[0].to_vec();
+    let index = body_parts(original, TLC_LEN).0.iter().position(|record| *record == entry.as_slice()).unwrap();
+    let uncommitted = with_witness(&descendant.template, |witness| {
         let unlock = Unlock { unlock_type: u8::try_from(index).unwrap(), preimage: None };
         *witness = [XUDT_COMPATIBLE_WITNESS.as_slice(), &[0x01], original, &unlock.to_witness()].concat();
     });
     variants.push(("uncommitted witness", remote, descendant, uncommitted, descendant.purpose));
 
-    let outputs = outputs_of(&settlement.tx);
+    let outputs = outputs_of(&settlement.template);
     let paid_out = outputs[1].clone().as_builder().capacity(shannons(&outputs[0]) + shannons(&outputs[1])).build();
-    variants.push(("remainder paid out", remote, settlement, with_outputs(&settlement.tx, vec![paid_out]), settlement.purpose));
+    variants.push((
+        "remainder paid out",
+        remote,
+        settlement,
+        with_outputs(&settlement.template, vec![paid_out]),
+        settlement.purpose,
+    ));
 
     variants
         .into_iter()
-        .map(|(name, commitment, spend, tx, purpose)| {
+        .map(|(name, commitment, spend, template, purpose)| {
+            let (tx, fee) = fund_template(fixture, &template, spend.wallet_cell.as_ref());
+            let authorization = authorization_of(fixture, commitment, spend.wallet_cell.as_ref(), fee);
             let content = OnchainSigningContent { key_purpose: purpose, transaction: tx.clone() };
-            let error = validate_onchain(&content, &spend.authorization, &commitment.record, &spend.chain)
+            let error = validate_onchain(&content, &authorization, &commitment.record, &spend.chain)
                 .expect_err(&format!("{name}: fiber-lsp-sdk's validate accepts it"))
                 .to_string();
             assert!(
                 error.starts_with("invalid signing content: commitment validation: "),
                 "{name}: refused by the harness's chain, not by validate: {error}"
             );
+            let status: WatchtowerSigningStatus = serde_json::from_value(spend.vector.status.clone()).unwrap();
+            let WatchtowerSigningStatus::ExternalFundingRequired { expires_at_ms, required_expiry_since, .. } = status else {
+                panic!("{name}: a spend without a template");
+            };
+            let status = WatchtowerSigningStatus::ExternalFundingRequired {
+                request_id: JsonHash256(blake2b_256(format!("watchtower request {name}").as_bytes())),
+                content: JsonOnchainSigningContent { key_purpose: json_purpose(purpose), transaction: template.into() },
+                expires_at_ms,
+                required_expiry_since,
+            };
             WatchtowerVariant {
                 name: name.to_string(),
                 view_for_remote: commitment.for_remote,
                 spend: spend.vector.name.clone(),
-                request_id: hex_0x(blake2b_256(tx.as_slice())),
+                status: serde_json::to_value(status).unwrap(),
                 transaction: tx.into(),
-                key_purpose: json_purpose(purpose),
                 fiber_error: error,
             }
         })
@@ -1949,12 +2277,14 @@ fn watchtower_variants(fixture: &WatchtowerFixture, watched: &[WatchedView]) -> 
 
 fn watchtower_fixture(signers: &Signers, channel: &SigningChannelVector) -> WatchtowerFixture {
     let preimage = blake2b_256(b"watchtower preimage");
+    let local_cell_deps = local_cell_deps();
     WatchtowerFixture {
         channel: SigningChannelVector { tlcs: watchtower_tlcs(signers, preimage), ..channel.clone() },
-        features: lock_layout_features(&channel.lock_layout),
         destination: watchtower_lock("watchtower ckb key"),
         funding_cell_deps: funding_cell_deps(),
-        settlement_cell_deps: settlement_cell_deps(),
+        // `get_cell_deps_sync([CommitmentLock])`: the lock and ckb-auth, without the secp256k1 group the peer's sponsors need.
+        template_cell_deps: local_cell_deps[..2].to_vec(),
+        local_cell_deps,
         preimages: vec![preimage],
     }
 }
@@ -1996,9 +2326,10 @@ fn watchtower_vectors(signers: &Signers, channel: &SigningChannelVector) -> Watc
     let variants = watchtower_variants(&fixture, &watched);
     WatchtowerVectors {
         funding_cell_deps: fixture.funding_cell_deps.iter().cloned().map(JsonCellDep::from).collect(),
-        settlement_cell_deps: fixture.settlement_cell_deps.iter().cloned().map(JsonCellDep::from).collect(),
+        settlement_cell_deps: fixture.template_cell_deps.iter().cloned().map(JsonCellDep::from).collect(),
         destination: fixture.destination.clone().into(),
         max_fee: MAX_FEE_SHANNONS.to_string(),
+        fee_rate: WATCHTOWER_FEE_RATE.to_string(),
         tlcs: fixture.channel.tlcs.clone(),
         views: watched
             .into_iter()
@@ -2022,13 +2353,13 @@ fn signing_vectors() -> SigningVectors {
     let signers = Signers::new(&REMOTE_SIGNER_SEED);
     let channel = signing_channel(&signers);
     use ChannelSigningTransition::*;
-    // Six slots, pairwise distinct: no two cases share a device nonce, whatever order a signer serves them in.
+    // Six slots, pairwise distinct, each with a pool nonce of its own.
     let requests = vec![
-        commitment_request(&signers, &channel, "send commitment signed", SendCommitmentSigned, 4, 4),
-        commitment_request(&signers, &channel, "complete received commitment", CompleteReceivedCommitment, 3, 2),
+        commitment_request(&signers, &channel, "send commitment signed", SendCommitmentSigned, 4),
+        commitment_request(&signers, &channel, "complete received commitment", CompleteReceivedCommitment, 3),
         revocation_request(&signers, &channel, "send revoke and ack", SendRevokeAndAck, 3),
         revocation_request(&signers, &channel, "complete received revoke and ack", CompleteReceivedRevokeAndAck, 4),
-        closing_request(&signers, &channel, "send closing signed", 5),
+        closing_request(&signers, &channel, "send closing signed"),
         announcement_request(&signers, &channel, "sign channel announcement"),
     ];
     let cases: Vec<SigningCase> = requests.into_iter().map(|request| signing_case(&signers, &channel, request)).collect();
@@ -2201,7 +2532,14 @@ fn check_case(vectors: &SigningVectors, signers: &Signers, vector: &SigningCase,
     let peer_partial: PartialSignature = match session_evidence.peer_partial_signature {
         Some(bytes) => PartialSignature::from_slice(&bytes).map_err(|error| error.to_string())?,
         None => {
-            let peer_secnonce = signers.peer_secnonce(content.slot);
+            let binding = content.v2.as_ref().ok_or_else(|| "a request without a V2 binding".to_string())?;
+            let allocation = Allocation {
+                label: vector.name.clone(),
+                channel_id: binding.channel_id,
+                owner: binding.owner,
+                slot: content.slot,
+            };
+            let peer_secnonce = signers.peer_secnonce(&allocation);
             sign_partial(&content.key_agg_ctx, signers.peer_seckey(), peer_secnonce, &content.agg_nonce, message)
                 .map_err(|error| error.to_string())?
         }
@@ -2409,12 +2747,20 @@ mod tests {
                 let view = watched.iter().find(|view| view.commitment.for_remote == variant.view_for_remote).unwrap();
                 let (commitment, spends) = (&view.commitment, &view.spends);
                 let spend = spends.iter().find(|spend| spend.vector.name == variant.spend).unwrap();
-                let purpose = match variant.key_purpose {
+                let status: WatchtowerSigningStatus = serde_json::from_value(variant.status.clone()).unwrap();
+                let WatchtowerSigningStatus::ExternalFundingRequired { content, .. } = status else {
+                    panic!("{}: a variant without a template", variant.name);
+                };
+                let purpose = match content.key_purpose {
                     JsonOnchainKeyPurpose::Settlement => OnchainKeyPurpose::Settlement,
                     JsonOnchainKeyPurpose::Tlc { commitment_number } => OnchainKeyPurpose::Tlc { commitment_number },
                 };
-                let content = OnchainSigningContent { key_purpose: purpose, transaction: variant.transaction.clone().into() };
-                let error = validate_onchain(&content, &spend.authorization, &commitment.record, &spend.chain).unwrap_err();
+                let (funded, fee) = fund_template(&fixture, &content.transaction.into(), spend.wallet_cell.as_ref());
+                let funded_json: JsonTransaction = funded.clone().into();
+                assert_eq!(funded_json, variant.transaction, "{}: not the device's funding of the template", variant.name);
+                let authorization = authorization_of(&fixture, commitment, spend.wallet_cell.as_ref(), fee);
+                let content = OnchainSigningContent { key_purpose: purpose, transaction: funded };
+                let error = validate_onchain(&content, &authorization, &commitment.record, &spend.chain).unwrap_err();
                 assert_eq!(error.to_string(), variant.fiber_error, "{}", variant.name);
                 (
                     variant.name.as_str(),
@@ -2425,7 +2771,7 @@ mod tests {
         assert_eq!(
             verdicts,
             [
-                ("foreign destination", "unapproved on-chain destination"),
+                ("remainder to a foreign lock", "unapproved on-chain destination"),
                 ("altered remainder", "unapproved on-chain destination"),
                 ("foreign TLC", "settlement witness is not committed by live input"),
                 ("key of another number", "wrong TLC signing key"),

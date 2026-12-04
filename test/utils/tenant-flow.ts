@@ -4,8 +4,9 @@ import type { ChannelPolicyRecord, PolicyChannelTerms, PolicyEngineOptions } fro
 import { PolicyEngine, SignerStore } from "../../src/policy";
 import type { FetchInit } from "../../src/rpc";
 import { FiberRpcClient } from "../../src/rpc";
-import type { PollStep, SdkEvent } from "../../src/sdk";
+import type { PollStep, SdkEvent, SdkSignFundingInputs } from "../../src/sdk";
 import {
+    SDK_INITIAL_COMMITMENTS_RECHECK_MS,
     ActivityPoller,
     ActivityTracker,
     DeviceChannelList,
@@ -17,6 +18,7 @@ import {
 import { SignerDispatch } from "../../src/signer";
 import { TimerMock } from "../mocks/common";
 import type { InMemorySignerStorage } from "../mocks/policy";
+import { RandomBytesMock } from "../mocks/signer";
 import { flush } from "./flush";
 import { SIGNING_MILLISECONDS_PER_EPOCH, signingPeerKeys } from "./signing-channel";
 import { loadSigningVectors } from "./signing-vectors";
@@ -53,6 +55,12 @@ export const TERMS: PolicyChannelTerms = {
     commitmentDelayEpoch: CHANNEL.commitmentDelayEpoch,
 };
 
+// A `WitnessArgs` whose 65-byte lock stands for the user's signature: fiber takes the funding tx only once its witness 0 is signed.
+export const SIGNED_FUNDING_WITNESS = hexToBytes(`5500000010000000550000005500000041000000${"5a".repeat(65)}`);
+
+// The host's signature of the funding tx's inputs, as the facade's opening asks for it.
+export const signFundingInputs: SdkSignFundingInputs = (unsigned) => Promise.resolve(unsigned.witnesses.map(() => SIGNED_FUNDING_WITNESS));
+
 export type TenantDevice = {
     storage: InMemorySignerStorage;
     store: SignerStore;
@@ -63,6 +71,7 @@ export type TenantDevice = {
     poller: ActivityPoller;
     timer: TimerMock;
     events: SdkEvent[];
+    random: RandomBytesMock;
 };
 
 export type TenantFlow = { node: InMemoryTenantNode; device: TenantDevice };
@@ -74,6 +83,9 @@ export type TenantDeviceOptions = {
     // The channel step first, as the facade runs it: it forgets a channel it sees closed, which the two others then read.
     channelStep?: boolean;
     storage: InMemorySignerStorage;
+    // A restarted device keeps the one it drew from: a fresh one would draw the same seeds again, which fiber refuses as a
+    // nonce already published.
+    random?: RandomBytesMock;
 };
 
 // `now`: the flow's clock, shared with the device.
@@ -91,6 +103,7 @@ export function tenantNode(channelIndexes: readonly number[] = [CHANNEL_INDEX], 
 // As the facade wires it.
 export function tenantDevice(node: InMemoryTenantNode, options: TenantDeviceOptions): TenantDevice {
     const { storage } = options;
+    const random = options.random ?? new RandomBytesMock();
     const store = new SignerStore(storage);
     const policy = new PolicyEngine(store, options.policy);
     const dispatch = new SignerDispatch({
@@ -99,6 +112,7 @@ export function tenantDevice(node: InMemoryTenantNode, options: TenantDeviceOpti
         fundingLockCellDepsCount: CHANNEL.fundingLockCellDepsCount,
         millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
         policy,
+        randomBytes: random.randomBytes,
     });
     const events: SdkEvent[] = [];
     const emit = (event: SdkEvent): void => {
@@ -119,15 +133,18 @@ export function tenantDevice(node: InMemoryTenantNode, options: TenantDeviceOpti
             pollNow: () => undefined,
         }),
     ];
-    if (options.channelStep === true) steps.unshift(buildChannelStep({ rpc, activity, openings: new PendingOpeningStore(store), emit }));
-    if (options.watchtower) steps.push(buildWatchtowerSigningStep({ rpc, store, policy, dispatch, activity, channels, emit }));
+    if (options.channelStep === true)
+        steps.unshift(buildChannelStep({ rpc, activity, openings: new PendingOpeningStore(store), listedStates: new Map(), emit }));
+    if (options.watchtower)
+        steps.push(buildWatchtowerSigningStep({ rpc, store, policy, dispatch, activity, channels, now: node.now, emit }));
     const poller = new ActivityPoller({ timer, intervalMs: INTERVAL_MS, stepTimeoutMs: STEP_TIMEOUT_MS, steps, emit });
-    return { storage, store, policy, dispatch, activity, channels, poller, timer, events };
+    return { storage, store, policy, dispatch, activity, channels, poller, timer, events, random };
 }
 
-export async function openChannel(h: TenantFlow, first: "CompleteReceivedCommitment" | "SendCommitmentSigned"): Promise<void> {
-    const pending = h.device.dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, CHANNEL.localCloseScript);
-    const channelId = h.node.openTenantChannel(pending.material, first);
+// The node's open: the LSP's commitment_signed, then the device's, both still to sign.
+export async function openChannel(h: TenantFlow): Promise<void> {
+    const pending = await h.device.dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, CHANNEL.localCloseScript);
+    const channelId = h.node.openTenantChannel(pending.material);
     await h.device.policy.registerChannel(channelId, pending.channelIndex, pending.fundedShannons, pending.localCloseScript);
     await h.device.policy.pinChannelTerms(channelId, TERMS);
     await watchOpened(h.device, channelId);
@@ -135,7 +152,7 @@ export async function openChannel(h: TenantFlow, first: "CompleteReceivedCommitm
 
 // The device registers while the node still collaborates on the funding tx, before fiber watches the channel.
 export async function negotiateChannel(h: TenantFlow): Promise<void> {
-    const pending = h.device.dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, CHANNEL.localCloseScript);
+    const pending = await h.device.dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, CHANNEL.localCloseScript);
     const channelId = h.node.negotiateTenantChannel(pending.material);
     await h.device.policy.registerChannel(channelId, pending.channelIndex, pending.fundedShannons, pending.localCloseScript);
     await h.device.policy.pinChannelTerms(channelId, TERMS);
@@ -158,6 +175,30 @@ export async function tick(device: Pick<TenantDevice, "timer">, count = 1): Prom
         device.timer.advance(INTERVAL_MS);
         await flush();
     }
+}
+
+// The facade's opening holds its answer until the device signed the opening's two commitments: the poll it asks for signs them,
+// and its rechecks run on the timer, advanced a recheck at a time until the opening settles.
+export async function settleOpening<Result>(timer: TimerMock, opening: Promise<Result>): Promise<Result> {
+    let settled = false;
+    const outcome = opening.then(
+        (value) => {
+            settled = true;
+            return value;
+        },
+        (error: unknown) => {
+            settled = true;
+            throw error;
+        },
+    );
+    // Caught here and rethrown by the await below: the loop runs before anything awaits the outcome.
+    outcome.catch(() => undefined);
+    await flush();
+    while (!settled) {
+        timer.advance(SDK_INITIAL_COMMITMENTS_RECHECK_MS);
+        await flush();
+    }
+    return outcome;
 }
 
 export function methods(h: TenantFlow, from = 0): string[] {

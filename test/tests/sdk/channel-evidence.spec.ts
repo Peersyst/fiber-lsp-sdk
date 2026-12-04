@@ -4,6 +4,7 @@ import { CHANNEL_ALIAS_KEY_PREFIX, CHANNEL_RECORD_KEY_PREFIX, PolicyEngine, Sign
 import { SdkError, readSdkChannelEvidence, resolveSdkChannelRecord } from "../../../src/sdk";
 import { AsyncInMemorySignerStorage, InMemorySignerStorage } from "../../mocks/policy";
 import { rejection } from "../../utils/rejection";
+import { loadSigningVectors, watchtowerSignedCommitmentOf } from "../../utils/signing-vectors";
 
 const CHANNEL_ID = `0x${"1f".repeat(32)}`;
 // The name the open handshake moves the channel to.
@@ -15,6 +16,16 @@ const CLOSE_SCRIPT = {
     hashType: "type",
     args: hexToBytes("4f2b8e6d1c3a5b7d9f0e2c4a6b8d0f1e3c5a7b9d"),
 } as const;
+
+// Each view's commitment cell and settlement body come from the signing vectors; the evidence reads only the number and the hash.
+const SIGNING_VECTORS = loadSigningVectors();
+const LOCAL_COMMITMENT = watchtowerSignedCommitmentOf(SIGNING_VECTORS, false);
+const REMOTE_COMMITMENT = watchtowerSignedCommitmentOf(SIGNING_VECTORS, true);
+// A cell of the close script with no type and no data, which no evidence reads.
+const PAYOUT = {
+    output: "61000000100000001800000061000000009d966b01000000490000001000000030000000310000009bb5d1e0c9f7c6b2a4d3e8f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b101140000004f2b8e6d1c3a5b7d9f0e2c4a6b8d0f1e3c5a7b9d",
+    outputData: "",
+};
 
 type Harness = { storage: InMemorySignerStorage; store: SignerStore };
 
@@ -41,8 +52,8 @@ async function withEvidence(h: Harness): Promise<void> {
                 { version: 2, forRemote: true, signature: "a2".repeat(64) },
             ],
             commitmentHashes: {
-                local: { commitmentNumber: 3, txHash: "c3".repeat(32) },
-                remote: { commitmentNumber: 2, txHash: "d2".repeat(32) },
+                local: { ...LOCAL_COMMITMENT, commitmentNumber: 3, txHash: "c3".repeat(32) },
+                remote: { ...REMOTE_COMMITMENT, commitmentNumber: 2, txHash: "d2".repeat(32) },
             },
             watchtowerSpends: [
                 {
@@ -50,9 +61,10 @@ async function withEvidence(h: Harness): Promise<void> {
                     purpose: { kind: "tlc", commitmentNumber: 3 },
                     view: "local",
                     commitmentNumber: 3,
-                    tlcEntry: "ab".repeat(85),
-                    txHash: "f1".repeat(32),
+                    tlcEntry: "ab".repeat(97),
+                    templateHash: "f1".repeat(32),
                     remainder: null,
+                    payout: PAYOUT,
                     signature: "51".repeat(65),
                     applied: true,
                 },
@@ -62,8 +74,9 @@ async function withEvidence(h: Harness): Promise<void> {
                     view: "remote",
                     commitmentNumber: 2,
                     tlcEntry: null,
-                    txHash: "f2".repeat(32),
+                    templateHash: "f2".repeat(32),
                     remainder: null,
+                    payout: PAYOUT,
                     signature: null,
                     applied: false,
                 },
@@ -73,8 +86,9 @@ async function withEvidence(h: Harness): Promise<void> {
                     view: "local",
                     commitmentNumber: 3,
                     tlcEntry: null,
-                    txHash: "f3".repeat(32),
+                    templateHash: "f3".repeat(32),
                     remainder: null,
+                    payout: PAYOUT,
                     signature: "53".repeat(65),
                     applied: false,
                 },
@@ -141,7 +155,7 @@ describe("readSdkChannelEvidence", () => {
         const h = await registered();
         await h.store.updateChannelRecord(CHANNEL_INDEX, (current) => {
             if (current === null) throw new Error("the channel holds no record");
-            return { ...current, commitmentHashes: { remote: { commitmentNumber: 1, txHash: "d1".repeat(32) } } };
+            return { ...current, commitmentHashes: { remote: { ...REMOTE_COMMITMENT, commitmentNumber: 1, txHash: "d1".repeat(32) } } };
         });
         expect((await readSdkChannelEvidence(h.store, CHANNEL_ID)).commitments).toStrictEqual({
             local: null,

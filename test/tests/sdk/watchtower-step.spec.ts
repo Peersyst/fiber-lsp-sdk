@@ -35,9 +35,16 @@ const APPLIED = { type: "Applied" };
 const ALREADY_APPLIED = { type: "AlreadyApplied" };
 const APPROVAL = watchtowerApprovalOf(vectors);
 const DEVICE_SPENDS = vectors.watchtower.views.flatMap((view) => view.spends);
+const FUNDED_SPENDS = DEVICE_SPENDS.filter((spend) => spend.required_expiry_since === null);
+const TIMEOUT_SPENDS = DEVICE_SPENDS.filter((spend) => spend.required_expiry_since !== null);
+// Fiber's own pause after expired requests: resumes at 1761639880640 ms since the epoch, after 3 of them.
+const BACKOFF = { type: "Backoff", retry_after_ms: "0x19a29eb57c0", consecutive_expired_requests: "0x3" };
+const BACKOFF_EVENT = { type: "WATCHTOWER_BACKOFF", retryAfterMs: 1761639880640n, consecutiveExpiredRequests: 3 };
 const SETTLEMENT = watchtowerSpendOf(vectors, "own commitment: settlement");
 const INBOUND_TLC = watchtowerSpendOf(vectors, "peer's commitment: inbound TLC by preimage");
 const OUTBOUND_TLC = watchtowerSpendOf(vectors, "own commitment: outbound TLC by timeout");
+// The settlement's `expires_at_ms`, the earliest of the vectors' watchtower requests.
+const SETTLEMENT_EXPIRES_AT_MS = 1_760_601_800_000;
 
 type Harness = {
     channel: SigningChannel;
@@ -45,6 +52,8 @@ type Harness = {
     channels: DeviceChannelList;
     node: ScriptedNode;
     events: SdkEvent[];
+    // The step's clock, a millisecond before every request of the vectors expires.
+    clock: { ms: number };
     step: (run: { abandoned: boolean }) => Promise<void>;
 };
 
@@ -60,6 +69,7 @@ async function harness(
     await channels.add(channel.channelId);
     const node = new ScriptedNode();
     const events: SdkEvent[] = [];
+    const clock = { ms: SETTLEMENT_EXPIRES_AT_MS - 1 };
     const step = buildWatchtowerSigningStep({
         rpc: new FiberRpcClient({ url: URL, fetch: node.fetch }),
         store: channel.store,
@@ -67,12 +77,13 @@ async function harness(
         dispatch: channel.dispatch,
         activity,
         channels,
+        now: () => clock.ms,
         emit: (event) => {
             events.push(event);
             onEmit(event);
         },
     });
-    return { channel, activity, channels, node, events, step };
+    return { channel, activity, channels, node, events, clock, step };
 }
 
 // The channels the device opened, in that order, each open (watched by the activity) or seen closed.
@@ -98,10 +109,11 @@ function spendResult(channelId: string, spend: SigningWatchtowerSpendVector): un
     return statusResult(channelId, watchtowerStatusField(spend).value);
 }
 
-function submissionCall(channelId: string, spend: SigningWatchtowerSpendVector): SentCall {
+// The spend as fiber's agent funded and submitted it, byte for byte.
+function submissionCall(channelId: string, spend: SigningWatchtowerSpendVector, requestId = spend.request_id): SentCall {
     return {
         method: "submit_watchtower_signature",
-        params: { channel_id: channelId, request_id: spend.request_id, signature: spend.signature },
+        params: { channel_id: channelId, request_id: requestId, signature: spend.signature, signed_transaction: spend.transaction },
     };
 }
 
@@ -126,8 +138,8 @@ function signedEvent(channelId: string, spend: SigningWatchtowerSpendVector): Sd
 
 describe("buildWatchtowerSigningStep", () => {
     describe("a spend the device signs", () => {
-        it.each(DEVICE_SPENDS.map((spend) => [spend.name, spend] as const))(
-            "submits %s with the vectors' signature, marks it applied, then emits it signed",
+        it.each(FUNDED_SPENDS.map((spend) => [spend.name, spend] as const))(
+            "submits %s funded and signed as the vectors, marks it applied, then emits it signed",
             async (_, spend) => {
                 const h = await harness();
                 const id = channelIdOf(h);
@@ -167,13 +179,7 @@ describe("buildWatchtowerSigningStep", () => {
             h.channel.storage.ops.length = 0;
             h.node.result(statusResult(id, withField(watchtowerStatusField(SETTLEMENT).value, "request_id", supersededId))).result(APPLIED);
             await h.step(live());
-            expect(h.node.calls().slice(2)).toEqual([
-                watchtowerStatusCall(id),
-                {
-                    method: "submit_watchtower_signature",
-                    params: { channel_id: id, request_id: supersededId, signature: SETTLEMENT.signature },
-                },
-            ]);
+            expect(h.node.calls().slice(2)).toEqual([watchtowerStatusCall(id), submissionCall(id, SETTLEMENT, supersededId)]);
             expect(mark).not.toHaveBeenCalled();
             expect(writes(h.channel.storage)).toEqual([]);
             expect(await appliedOf(h)).toEqual([[SETTLEMENT.request_id, true]]);
@@ -213,6 +219,49 @@ describe("buildWatchtowerSigningStep", () => {
         });
     });
 
+    describe("a request past its expiry", () => {
+        it("signs a request on its last millisecond, read once the status arrived", async () => {
+            const h = await harness();
+            const id = channelIdOf(h);
+            h.clock.ms = 0;
+            h.node.onCall("get_watchtower_signing_status", () => (h.clock.ms = SETTLEMENT_EXPIRES_AT_MS - 1));
+            h.node.result(spendResult(id, SETTLEMENT)).result(APPLIED);
+            await h.step(live());
+            expect(h.node.calls()).toEqual([watchtowerStatusCall(id), submissionCall(id, SETTLEMENT)]);
+            expect(h.events).toStrictEqual([signedEvent(id, SETTLEMENT)]);
+        });
+
+        it("skips a request whose expiry the clock reached once the status arrived, submitting, writing and telling nothing", async () => {
+            const h = await harness();
+            const id = channelIdOf(h);
+            h.node.onCall("get_watchtower_signing_status", () => (h.clock.ms = SETTLEMENT_EXPIRES_AT_MS));
+            h.channel.storage.ops.length = 0;
+            h.node.result(spendResult(id, SETTLEMENT));
+            await h.step(live());
+            expect(h.node.calls()).toEqual([watchtowerStatusCall(id)]);
+            expect(writes(h.channel.storage)).toEqual([]);
+            expect(await appliedOf(h)).toEqual([]);
+            expect(h.events).toStrictEqual([]);
+        });
+
+        it("reports a clock that reads no count of milliseconds as the channel's failure, signing nothing", async () => {
+            const h = await harness();
+            const id = channelIdOf(h);
+            h.clock.ms = -1;
+            const handle = jest.spyOn(h.channel.dispatch, "handleWatchtower");
+            h.node.result(spendResult(id, SETTLEMENT));
+            await h.step(live());
+            expect(handle).not.toHaveBeenCalled();
+            expect(h.node.calls()).toEqual([watchtowerStatusCall(id)]);
+            expect(summarized(h.events)).toEqual([
+                pollFailedEvent(
+                    `the watchtower signing poll of ${id} failed: now() must be an integer between 0 and 9007199254740991, got -1`,
+                    new RangeError("now() must be an integer between 0 and 9007199254740991, got -1"),
+                ),
+            ]);
+        });
+    });
+
     describe("a spend the device refuses", () => {
         it("emits the refusal of a device whose host approved no destination, with its request id and purpose, submitting nothing", async () => {
             const h = await harness({});
@@ -238,7 +287,7 @@ describe("buildWatchtowerSigningStep", () => {
         });
 
         it("emits the refusal of a spend a rule refuses, submitting nothing", async () => {
-            const variant = watchtowerVariantOf(vectors, "foreign destination");
+            const variant = watchtowerVariantOf(vectors, "remainder to a foreign lock");
             const h = await harness();
             const id = channelIdOf(h);
             h.node.result(statusResult(id, watchtowerStatusField(variant).value));
@@ -253,11 +302,40 @@ describe("buildWatchtowerSigningStep", () => {
                     outcome: "refused",
                     error: {
                         code: "policy_refusal",
-                        message: "watchtower destination: output 1 must pay the approved destination, with no type and no data",
+                        message: "watchtower remainder: output 0 is not the remainder fiber's watchtower leaves",
                     },
                 },
             ]);
         });
+
+        // Fiber asks a TLC's timeout for a since only a wallet cell carries, and the device funds from the payout alone.
+        it.each(TIMEOUT_SPENDS.map((spend) => [spend.name, spend] as const))(
+            "emits the refusal of %s, submitting nothing and writing nothing",
+            async (_, spend) => {
+                const h = await harness();
+                const id = channelIdOf(h);
+                h.channel.storage.ops.length = 0;
+                h.node.result(spendResult(id, spend));
+                await h.step(live());
+                expect(h.node.calls()).toEqual([watchtowerStatusCall(id)]);
+                expect(writes(h.channel.storage)).toEqual([]);
+                expect(h.events).toStrictEqual([
+                    {
+                        type: "WATCHTOWER_SIGNING",
+                        channelId: id,
+                        requestId: spend.request_id,
+                        purpose: toWatchtowerKeyPurpose(spend.key_purpose),
+                        outcome: "refused",
+                        error: {
+                            code: "policy_refusal",
+                            message:
+                                "watchtower timeout: the spend needs an input whose since is the absolute timestamp 0x4000000068f07bd0 or " +
+                                "later, which only a wallet cell carries, and the device funds a spend from its payout alone",
+                        },
+                    },
+                ]);
+            },
+        );
 
         it("emits a status it cannot read as refused, with neither request id nor purpose", async () => {
             const h = await harness();
@@ -440,6 +518,156 @@ describe("buildWatchtowerSigningStep", () => {
             await expect(h.step(live())).rejects.toEqual(new TypeError(`stored value at ${key} is not valid JSON`));
             expect(h.node.calls()).toEqual([]);
             expect(h.events).toEqual([]);
+        });
+    });
+
+    describe("fiber's backoff", () => {
+        it("emits it with when it ends and how many requests expired, submitting nothing and writing nothing", async () => {
+            const h = await harness();
+            const id = channelIdOf(h);
+            h.channel.storage.ops.length = 0;
+            h.node.result(statusResult(id, BACKOFF));
+            await h.step(live());
+            expect(h.node.calls()).toEqual([watchtowerStatusCall(id)]);
+            expect(writes(h.channel.storage)).toEqual([]);
+            expect(h.events).toStrictEqual([
+                { type: "WATCHTOWER_BACKOFF", channelId: id, retryAfterMs: 1761639880640n, consecutiveExpiredRequests: 3 },
+            ]);
+        });
+
+        it("emits it whether or not the host approved a destination: it asks nothing to sign", async () => {
+            const h = await harness({});
+            const id = channelIdOf(h);
+            h.node.result(statusResult(id, BACKOFF));
+            await h.step(live());
+            expect(h.events.map((event) => event.type)).toEqual(["WATCHTOWER_BACKOFF"]);
+        });
+
+        // Fiber serves it on every read until it ends.
+        it("emits it once however many ticks it lasts, still answering the next channel", async () => {
+            const h = await harness();
+            const id = channelIdOf(h);
+            await polling(h, [
+                [id, true],
+                [OTHER_ID, true],
+            ]);
+            for (let tick = 0; tick < 3; tick++) {
+                h.node.result(statusResult(id, BACKOFF)).result(statusResult(OTHER_ID, IDLE));
+                await h.step(live());
+            }
+            expect(h.node.calls()).toEqual([
+                watchtowerStatusCall(id),
+                watchtowerStatusCall(OTHER_ID),
+                watchtowerStatusCall(id),
+                watchtowerStatusCall(OTHER_ID),
+                watchtowerStatusCall(id),
+                watchtowerStatusCall(OTHER_ID),
+            ]);
+            expect(h.events).toStrictEqual([{ ...BACKOFF_EVENT, channelId: id }]);
+        });
+
+        it.each<[string, unknown, Record<string, unknown>]>([
+            [
+                "its end moves a millisecond",
+                { ...BACKOFF, retry_after_ms: "0x19a29eb57c1" },
+                { retryAfterMs: 1761639880641n, consecutiveExpiredRequests: 3 },
+            ],
+            [
+                "its count grows",
+                { ...BACKOFF, consecutive_expired_requests: "0x4" },
+                { retryAfterMs: 1761639880640n, consecutiveExpiredRequests: 4 },
+            ],
+        ])("emits it again once %s, then once more for the first again", async (_, changed, fields) => {
+            const h = await harness();
+            const id = channelIdOf(h);
+            for (const status of [BACKOFF, changed, changed, BACKOFF]) {
+                h.node.result(statusResult(id, status));
+                await h.step(live());
+            }
+            expect(h.events).toStrictEqual([
+                { ...BACKOFF_EVENT, channelId: id },
+                { type: "WATCHTOWER_BACKOFF", channelId: id, ...fields },
+                { ...BACKOFF_EVENT, channelId: id },
+            ]);
+        });
+
+        it("emits the same backoff again after fiber served another status in between", async () => {
+            const h = await harness();
+            const id = channelIdOf(h);
+            for (const status of [BACKOFF, IDLE, BACKOFF]) {
+                h.node.result(statusResult(id, status));
+                await h.step(live());
+            }
+            expect(h.events).toStrictEqual([
+                { ...BACKOFF_EVENT, channelId: id },
+                { ...BACKOFF_EVENT, channelId: id },
+            ]);
+        });
+
+        // No status at all: fiber said nothing of the backoff ending.
+        it("emits it once across a read that fails in between", async () => {
+            const h = await harness();
+            const id = channelIdOf(h);
+            h.node.result(statusResult(id, BACKOFF));
+            await h.step(live());
+            h.node.error(-32000, "node is busy");
+            await h.step(live());
+            h.node.result(statusResult(id, BACKOFF));
+            await h.step(live());
+            expect(summarized(h.events)).toStrictEqual([
+                { ...BACKOFF_EVENT, channelId: id },
+                pollFailedEvent(`the watchtower signing poll of ${id} failed: node is busy`, expect.any(RpcError)),
+            ]);
+        });
+
+        it("forgets a dropped channel's: listed again, the same backoff is told again", async () => {
+            const h = await harness();
+            const id = channelIdOf(h);
+            await polling(h, [[id, false]]);
+            h.node.result(statusResult(id, BACKOFF));
+            await h.step(live());
+            h.node.error(-32000, UNWATCHED);
+            await h.step(live());
+            expect(await h.channels.read()).toEqual([]);
+            await h.channels.add(id);
+            h.node.result(statusResult(id, BACKOFF));
+            await h.step(live());
+            expect(h.node.calls()).toEqual([watchtowerStatusCall(id), watchtowerStatusCall(id), watchtowerStatusCall(id)]);
+            expect(h.events).toStrictEqual([
+                { ...BACKOFF_EVENT, channelId: id },
+                { ...BACKOFF_EVENT, channelId: id },
+            ]);
+        });
+
+        it("keeps a channel's when its drop fails, telling the same backoff once", async () => {
+            const h = await harness();
+            const id = channelIdOf(h);
+            await polling(h, [[id, false]]);
+            jest.spyOn(h.channels, "remove").mockRejectedValueOnce(new Error("storage offline"));
+            h.node.result(statusResult(id, BACKOFF)).error(-32000, UNWATCHED).result(statusResult(id, BACKOFF));
+            for (let tick = 0; tick < 3; tick++) await h.step(live());
+            expect(await h.channels.read()).toEqual([id]);
+            expect(summarized(h.events)).toStrictEqual([
+                { ...BACKOFF_EVENT, channelId: id },
+                pollFailedEvent(`the watchtower signing poll of ${id} failed: storage offline`, expect.any(Error)),
+            ]);
+        });
+
+        it("emits each channel's own, once each", async () => {
+            const h = await harness();
+            const id = channelIdOf(h);
+            await polling(h, [
+                [id, true],
+                [OTHER_ID, true],
+            ]);
+            for (let tick = 0; tick < 2; tick++) {
+                h.node.result(statusResult(id, BACKOFF)).result(statusResult(OTHER_ID, BACKOFF));
+                await h.step(live());
+            }
+            expect(h.events).toStrictEqual([
+                { ...BACKOFF_EVENT, channelId: id },
+                { ...BACKOFF_EVENT, channelId: OTHER_ID },
+            ]);
         });
     });
 
@@ -720,6 +948,20 @@ describe("buildWatchtowerSigningStep", () => {
             h.node.result(spendResult(id, SETTLEMENT));
             await h.step(run);
             expect(h.events).toEqual([]);
+        });
+
+        it("emits no backoff once abandoned during the dispatch, and leaves it to the next tick", async () => {
+            const h = await harness();
+            const id = channelIdOf(h);
+            const run = live();
+            abandonAfterHandleWatchtower(h.channel.dispatch, run);
+            h.node.result(statusResult(id, BACKOFF));
+            await h.step(run);
+            expect(h.events).toEqual([]);
+
+            h.node.result(statusResult(id, BACKOFF));
+            await h.step(live());
+            expect(h.events).toStrictEqual([{ ...BACKOFF_EVENT, channelId: id }]);
         });
 
         it("emits no refusal of another channel's status once abandoned during its read", async () => {

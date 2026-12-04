@@ -13,8 +13,8 @@ const FEATURE_BIT_NAMES = [
     "BASIC_MPP_OPTIONAL",
     "TRAMPOLINE_ROUTING_REQUIRED",
     "TRAMPOLINE_ROUTING_OPTIONAL",
-    "ONCHAIN_FULL_PAYMENT_HASH_REQUIRED",
-    "ONCHAIN_FULL_PAYMENT_HASH_OPTIONAL",
+    "CHANNEL_V2_REQUIRED",
+    "CHANNEL_V2_OPTIONAL",
 ];
 
 export type InvoiceJsonAttribute = Record<string, string | string[]>;
@@ -27,7 +27,7 @@ export type InvoiceJson = {
     data: { timestamp: string; payment_hash: string; attrs: InvoiceJsonAttribute[] };
 };
 
-// As fiber converts its invoice for the RPC (`fiber-json-types/src/convert.rs:488-545`): the signature its five-bit groups, one
+// As fiber converts its invoice for the RPC (`fiber-json-types/src/convert.rs:492-549`): the signature its five-bit groups, one
 // byte each, in bare hex.
 export function invoiceJson(invoice: Invoice): InvoiceJson {
     return {

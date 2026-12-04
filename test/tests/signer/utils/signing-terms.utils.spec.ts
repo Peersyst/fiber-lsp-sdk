@@ -21,20 +21,19 @@ const NETWORK: SigningNetwork = {
     millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
 };
 
-// The vectors' channel as registered, its terms pinned by the host and its layout by a commitment.
+// The vectors' channel as registered, its terms pinned by the host.
 const PINS: ChannelPins = {
     fundedShannons: "72000000000",
     localCloseScript:
         "490000001000000030000000310000005373" +
         "20e708e05f80a3d3a873b32eda052298e274ad93e7b9d5c2fc0ca201d76901140000008d66477ba3b60a96feb27a3f57fe11f6697be87d",
-    // 20-byte args under the lock's 57 or 58: 98 or 99 CKB occupied, plus the 1 CKB close fee.
-    localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: "10000000000" },
+    // 20-byte args under the lock's 58: 99 CKB occupied, plus the 1 CKB close fee.
+    localReservedCkbShannons: "10000000000",
     udtTypeScript: null,
     liquidCapacityShannons: "80500000000",
     commitmentFeeRate: "1000",
-    // The node sizes its own the same way, over its close script of 20-byte args, under the channel's layout.
+    // The node sizes its own the same way, over its close script of 20-byte args.
     remoteReservedCkbShannons: "10000000000",
-    lockLayout: "fullPaymentHash",
 };
 
 const PEER_CLOSE_SCRIPT: Script = {
@@ -109,7 +108,7 @@ describe("computeSigningMessage", () => {
 describe("buildSignOperation", () => {
     it.each([
         ["SendCommitmentSigned", "commitment_tx", 4, "remote"],
-        ["CompleteReceivedCommitment", "commitment_tx", 2, "local"],
+        ["CompleteReceivedCommitment", "commitment_tx", 3, "local"],
         ["SendRevokeAndAck", "revocation", 2, "local"],
         ["CompleteReceivedRevokeAndAck", "revocation", 3, "remote"],
         ["SendClosingSigned", "closing_tx", null, null],
@@ -142,18 +141,10 @@ describe("buildSignOperation", () => {
         expect(input.localReservedCkbShannons).toBe(10000000000n);
         expect(input.remoteReservedCkbShannons).toBe(10000000000n);
         expect(input.commitmentLock).toBe(NETWORK.commitmentLock);
-        expect(input.lockLayout).toBe("fullPaymentHash");
         expect(input.forRemote).toBe(true);
     });
 
-    it("reads a commitment's layout from its lock args, leaving a pinned layout of the other kind to the gate", () => {
-        const { operation } = build(requestOf("SendCommitmentSigned"), { ...PINS, lockLayout: "legacy" });
-        expect(operation.kind === "commitment_tx" && operation.input.lockLayout).toBe("fullPaymentHash");
-        const { operation: unpinned } = build(requestOf("SendCommitmentSigned"), withoutPin("lockLayout"));
-        expect(unpinned.kind === "commitment_tx" && unpinned.input.lockLayout).toBe("fullPaymentHash");
-    });
-
-    it("builds a revocation under the pinned layout, paying the script its output locks", () => {
+    it("builds a revocation under the pinned terms, paying the script its output locks", () => {
         for (const [transition, forRemote] of [
             ["SendRevokeAndAck", false],
             ["CompleteReceivedRevokeAndAck", true],
@@ -162,7 +153,6 @@ describe("buildSignOperation", () => {
             const { operation } = build(request);
             if (operation.kind !== "revocation") throw new Error("not a revocation");
             expect(operation.input.forRemote).toBe(forRemote);
-            expect(operation.input.lockLayout).toBe("fullPaymentHash");
             expect(operation.input.localReservedCkbShannons).toBe(10000000000n);
             expect(operation.input.payoutScript).toEqual(contentOf(request, "revocation").output.lock);
             expect(operation.input.revokedCommitmentNumber).toBe(request.slot.commitmentNumber - 1);
@@ -211,30 +201,29 @@ describe("buildSignOperation", () => {
             );
         });
 
-        it("refuses lock args of neither layout", () => {
+        // A revocation's 36 bytes, which read the same version and delay: the 58 of a commitment's, one byte short and one over.
+        it.each([36, 57, 59])("refuses a commitment cell whose lock args are %i bytes", (length) => {
             const request = requestOf("SendCommitmentSigned");
             const [output] = contentOf(request, "commitmentTx").transaction.outputs;
             if (output === undefined) throw new Error("no output");
-            output.lock = { ...output.lock, args: output.lock.args.slice(0, 36) };
-            expect(() => build(request)).toThrow(TypeError);
+            const args = new Uint8Array(length);
+            args.set(output.lock.args.slice(0, length));
+            output.lock = { ...output.lock, args };
+            expect(() => build(request)).toThrow(new TypeError(`the commitment cell's lock args must be 58 bytes, got ${length}`));
         });
 
-        it("signs the commitment it sends only at the version its slot names, refusing one above and one below", () => {
-            const request = requestOf("SendCommitmentSigned");
-            expect(build(withSlot(request, 4)).commitmentNumber).toBe(4);
-            expect(() => build(withSlot(request, 5))).toThrow(
-                new TypeError("the commitment sent at slot 5 must carry that version, not 4"),
-            );
-            expect(() => build(withSlot(request, 3))).toThrow(
-                new TypeError("the commitment sent at slot 3 must carry that version, not 4"),
-            );
-        });
-
-        // The commitment the peer signed is versioned by the remote number, which the view keeps increasing.
-        it("takes the commitment it receives at the remote number its args carry, whatever the slot", () => {
-            const request = requestOf("CompleteReceivedCommitment");
-            expect(build(request).commitmentNumber).toBe(2);
-            expect(build(withSlot(request, 9)).commitmentNumber).toBe(2);
+        // Fiber's v2 commitment carries the slot's number on both lines, the one the device sends and the one it receives.
+        it.each([
+            ["SendCommitmentSigned", 4],
+            ["CompleteReceivedCommitment", 3],
+        ] as const)("signs %s only at the version its slot names, %i, refusing one above and one below", (transition, version) => {
+            const request = requestOf(transition);
+            expect(build(withSlot(request, version)).commitmentNumber).toBe(version);
+            for (const slot of [version + 1, version - 1]) {
+                expect(() => build(withSlot(request, slot))).toThrow(
+                    new TypeError(`the ${transition} commitment at slot ${slot} must carry that version, not ${version}`),
+                );
+            }
         });
 
         it("refuses a snapshot whose settlement key is not the device's", () => {
@@ -312,17 +301,6 @@ describe("buildSignOperation", () => {
             const { operation } = build(request);
             expect(operation.kind === "revocation" && bytesToHex(operation.input.payoutScript.args)).toBe("55".repeat(20));
         });
-
-        it.each(["SendRevokeAndAck", "CompleteReceivedRevokeAndAck"] as const)(
-            "refuses %s while no commitment has pinned the layout",
-            (transition) => {
-                const refusal = policyRefusal(() => build(requestOf(transition), withoutPin("lockLayout")));
-                expect(refusal.code).toBe("policy_refusal");
-                expect(refusal.message).toBe(
-                    "a revocation is sized under the lock layout, which no commitment of the channel has pinned yet",
-                );
-            },
-        );
 
         it.each(["liquidCapacityShannons", "commitmentFeeRate", "remoteReservedCkbShannons"] as const)(
             "refuses a revocation while the host has not pinned %s",

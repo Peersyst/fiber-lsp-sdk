@@ -10,5 +10,4 @@ if [[ ! -f "$main" ]]; then
     exit 1
 fi
 
-# The suites run past fiber's third session on a slot only with the bypass (docs/e2e-agent.md).
-exec node "$main" --nonce-cap-bypass "$@"
+exec node "$main" "$@"

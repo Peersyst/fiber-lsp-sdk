@@ -1,4 +1,9 @@
 import {
+    DEFAULT_INITIAL_COMMITMENTS_TIMEOUT_MS,
+    SDK_FUNDING_EARLY_ERROR,
+    SDK_FUNDING_SUBMITTABLE_STATE,
+    SDK_FUNDING_SUBMITTED_STATE_NAMES,
+    SDK_INITIAL_COMMITMENTS_RECHECK_MS,
     SDK_NETWORK_INVOICE_CURRENCIES,
     SDK_NETWORK_PRESETS,
     DEFAULT_SDK_PAYMENT_PAGE_LIMIT,
@@ -59,5 +64,27 @@ describe("the registration's refusals", () => {
             { code: -32000, message: "invalid RootSigner registration proof: tenant registration signed_at is too far in the future" },
             { code: -32000, message: "invalid RootSigner registration proof: tenant registration signed_at is too old" },
         ]);
+    });
+});
+
+describe("the wait for an opening's first two commitments", () => {
+    it("pins its default deadline and how often the listed state is read", () => {
+        expect(DEFAULT_INITIAL_COMMITMENTS_TIMEOUT_MS).toBe(30_000);
+        expect(SDK_INITIAL_COMMITMENTS_RECHECK_MS).toBe(250);
+    });
+
+    it("pins the states where fiber takes the funding tx, or holds it already", () => {
+        expect(SDK_FUNDING_SUBMITTABLE_STATE).toEqual({
+            stateName: "SigningCommitment",
+            stateFlags: ["OUR_COMMITMENT_SIGNED_SENT", "THEIR_COMMITMENT_SIGNED_SENT"],
+        });
+        expect(SDK_FUNDING_SUBMITTED_STATE_NAMES).toEqual(["AwaitingTxSignatures", "AwaitingChannelReady", "ChannelReady"]);
+    });
+
+    it("pins fiber's answer for a funding tx submitted before them", () => {
+        expect(SDK_FUNDING_EARLY_ERROR).toEqual({
+            code: -32000,
+            messagePrefix: "Invalid state: Cannot submit signed external funding tx until peer CommitmentSigned is verified; state ",
+        });
     });
 });

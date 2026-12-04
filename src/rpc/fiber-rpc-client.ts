@@ -24,15 +24,21 @@ import {
 } from "./invoices";
 import { decodeRpcResponse, encodeRpcRequest } from "./json-rpc";
 import { decodeRpcPayment, encodeSendPaymentParams } from "./payments";
-import { RPC_BEARER_PREFIX, RPC_CONTENT_TYPE } from "./rpc.constants";
-import { RpcError, RpcResponseError, RpcTransportError } from "./rpc.error";
+import { RPC_BEARER_PREFIX, RPC_CONTENT_TYPE, RPC_UNAUTHORIZED_CODE } from "./rpc.constants";
+import { RpcError, RpcResponseError, RpcTransportError, RpcUnauthorizedError } from "./rpc.error";
 import {
     decodeRpcSigningStatusResult,
     decodeRpcSubmissionResult,
     encodeSubmitChannelSignatureParams,
     encodeSubmitWatchtowerSignatureParams,
 } from "./signing";
-import { decodeLspNodeStatus, decodeRegisterTenantResult, encodeRegisterTenantParams } from "./tenants";
+import {
+    decodeLspNodeStatus,
+    decodeRegisterTenantResult,
+    decodeRevokeTenantTokensResult,
+    encodeRegisterTenantParams,
+    encodeRevokeTenantTokensParams,
+} from "./tenants";
 import type {
     AbandonChannelParams,
     RpcChannel,
@@ -49,6 +55,8 @@ import type {
     OpenTenantChannelResult,
     RegisterTenantParams,
     RegisterTenantResult,
+    RevokeTenantTokensParams,
+    RevokeTenantTokensResult,
     RpcInvoice,
     RpcMethod,
     RpcParamsWireByMethod,
@@ -90,6 +98,17 @@ export function assertRpcToken(name: string, token: unknown): asserts token is s
 function bearerOf(token: unknown): string {
     assertRpcToken("token", token);
     return RPC_BEARER_PREFIX + token;
+}
+
+/**
+ * Builds the error of a node's refusal, its own class for a refused token.
+ * @param method Method that was called.
+ * @param code The node's JSON-RPC error code.
+ * @param message The node's message.
+ * @returns The error.
+ */
+function rpcErrorOf(method: RpcMethod, code: number, message: string): RpcError {
+    return code === RPC_UNAUTHORIZED_CODE ? new RpcUnauthorizedError(method, message) : new RpcError(method, code, message);
 }
 
 export class FiberRpcClient {
@@ -138,7 +157,7 @@ export class FiberRpcClient {
         const id = this.nextId++;
         const text = await this.post(method, encodeRpcRequest(id, method, params));
         const response = this.readAnswer(method, () => decodeRpcResponse(text, id));
-        if ("error" in response) throw new RpcError(method, response.error.code, response.error.message);
+        if ("error" in response) throw rpcErrorOf(method, response.error.code, response.error.message);
         return this.readAnswer(method, () => decode(response.result));
     }
 
@@ -288,8 +307,8 @@ export class FiberRpcClient {
     }
 
     /**
-     * Hands the node the device's recoverable signature for a watchtower spend.
-     * @param params The request and its 65-byte signature.
+     * Hands the node the device's recoverable signature for a watchtower spend and the funded transaction it signs.
+     * @param params The request, its 65-byte signature and the signed transaction.
      * @returns Whether the node applied the signature or had already applied it.
      */
     async submitWatchtowerSignature(params: SubmitWatchtowerSignatureParams): Promise<RpcSubmissionResult> {
@@ -303,6 +322,15 @@ export class FiberRpcClient {
      */
     async registerTenant(params: RegisterTenantParams): Promise<RegisterTenantResult> {
         return this.call("lsp_register_tenant", encodeRegisterTenantParams(params), decodeRegisterTenantResult);
+    }
+
+    /**
+     * Revokes every token issued to a tenant so far; needs the operator's token.
+     * @param params The tenant.
+     * @returns The tenant and its new minimum token epoch.
+     */
+    async revokeTenantTokens(params: RevokeTenantTokensParams): Promise<RevokeTenantTokensResult> {
+        return this.call("lsp_revoke_tenant_tokens", encodeRevokeTenantTokensParams(params), decodeRevokeTenantTokensResult);
     }
 
     /**

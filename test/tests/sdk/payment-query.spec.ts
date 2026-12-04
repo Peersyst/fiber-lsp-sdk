@@ -11,8 +11,8 @@ const URL = "http://127.0.0.1:8227";
 const HASH = "5a".repeat(32);
 const OTHER_HASH = "7e".repeat(32);
 const THIRD_HASH = "9c".repeat(32);
-const NOT_FOUND = `InvalidParameter: Payment session not found: Hash256(0x${HASH})`;
-const FIBER_REASON = "Send payment error: Failed to build route, PathFind error: no path found";
+const NOT_FOUND = `InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: Hash256(0x${HASH}), upstream_tlc_key: None }`;
+const FIBER_REASON = "Build payment route error: Failed to build route, PathFind error: no path found";
 const CREATED_AT_MS = 1_791_367_200_000;
 
 const SEND: StoredPaymentRecord = {
@@ -244,7 +244,16 @@ describe("readSdkPayment", () => {
     });
 
     it.each<[string, number, string]>([
-        ["another hash's not found", -32000, `InvalidParameter: Payment session not found: Hash256(0x${OTHER_HASH})`],
+        [
+            "another hash's not found",
+            -32000,
+            `InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: Hash256(0x${OTHER_HASH}), upstream_tlc_key: None }`,
+        ],
+        [
+            "the not found without its session key's tail",
+            -32000,
+            `InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: Hash256(0x${HASH})`,
+        ],
         ["the not found under another code", -32602, NOT_FOUND],
         ["the not found with a trailing word", -32000, `${NOT_FOUND} yet`],
         ["any other refusal", -32000, FIBER_REASON],

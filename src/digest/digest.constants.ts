@@ -1,6 +1,6 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { DepType, ScriptTemplate } from "../common";
-import { BLAKE160_LENGTH, PAYMENT_HASH_LENGTH, TRUNCATED_PAYMENT_HASH_LENGTH, UINT64_MAX } from "../common";
+import { BLAKE160_LENGTH, PAYMENT_HASH_LENGTH, UINT128_LENGTH, UINT64_LENGTH, UINT64_MAX } from "../common";
 
 /**
  * CKB cell capacities and fees are u64 shannons, unlike the u128 channel amounts.
@@ -18,14 +18,9 @@ export const FEE_RATE_WEIGHT_SCALE = 1000n;
 export const FUNDING_CELL_WITNESS_LENGTH = 112;
 
 /**
- * Fiber's `CommitmentContractFeatures`: `fullPaymentHash` appends a feature byte to the lock args and binds each TLC's whole hash.
+ * Fiber's `ChannelFeatures::LOCK_ARGS_LEN`: key hash, delay, version, settlement hash, settlement flag and the feature byte.
  */
-export const COMMITMENT_LOCK_LAYOUTS = ["legacy", "fullPaymentHash"] as const;
-
-export const COMMITMENT_LOCK_ARGS_LENGTHS = { legacy: 57, fullPaymentHash: 58 } as const satisfies Record<
-    (typeof COMMITMENT_LOCK_LAYOUTS)[number],
-    number
->;
+export const COMMITMENT_LOCK_ARGS_LENGTH = 58;
 
 /**
  * Key hash, delay and version: the revoked cell's args before the settlement hash.
@@ -38,20 +33,15 @@ export const COMMITMENT_LOCK_SETTLEMENT_FLAG_OFFSET = COMMITMENT_LOCK_SETTLEMENT
 
 export const COMMITMENT_LOCK_SETTLEMENT_FLAGS = { commitment: 0x00, remainder: 0x01 } as const;
 
-export const WITNESS_PAYMENT_HASH_LENGTHS = {
-    legacy: TRUNCATED_PAYMENT_HASH_LENGTH,
-    fullPaymentHash: PAYMENT_HASH_LENGTH,
-} as const satisfies Record<(typeof COMMITMENT_LOCK_LAYOUTS)[number], number>;
+/**
+ * Fiber's `MAX_WITNESS_TLC_COUNT`: an unlock type of 0xfe or 0xff settles a balance, so a TLC index stays below both.
+ */
+export const MAX_SETTLEMENT_TLCS = 254;
 
 /**
- * Fiber's `CommitmentContractFeatures::ONCHAIN_FULL_PAYMENT_HASH`, appended after the trailing zero.
+ * Flag, amount, the whole payment hash, two key hashes and since.
  */
-export const FULL_PAYMENT_HASH_FEATURE_BYTE = 0x01;
-
-/**
- * The settlement witness counts its TLCs in a single byte.
- */
-export const MAX_SETTLEMENT_TLCS = 255;
+export const SETTLEMENT_TLC_ENTRY_LENGTH = 1 + UINT128_LENGTH + PAYMENT_HASH_LENGTH + 2 * BLAKE160_LENGTH + UINT64_LENGTH;
 
 /**
  * Sanity bound: real fiber configs register a handful of cell deps.

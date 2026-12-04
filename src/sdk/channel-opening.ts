@@ -16,33 +16,29 @@ import { ChannelPinError, ChannelRegistrationError, assertChannelOpening, reserv
 import type { ChannelOpenSignerMaterial, FiberRpcClient, OpenTenantChannelResult, RpcListedChannelState } from "../rpc";
 import { WIRE_HEX_PREFIX, assertWireHexBytes } from "../wire";
 import { readSdkChannelRecord } from "./channel-evidence";
+import type { SdkInitialCommitmentsOptions } from "./initial-commitments";
+import { waitForSdkInitialCommitments } from "./initial-commitments";
 import { assertSdkOpeningKey, assertUserLockCellDeps, isPendingOpeningAskedWith, pendingOpeningSignedTx } from "./pending-opening";
 import {
     DEFAULT_COMMITMENT_DELAY_EPOCH,
     DEFAULT_COMMITMENT_FEE_RATE,
     FUNDING_OUTPUT_INDEX,
     SDK_FUNDING_BUILD_FAILED_ERRORS,
+    SDK_FUNDING_EARLY_ERROR,
     SDK_FUNDING_RESUBMITTED_ERROR,
     SDK_OPENING_ACCEPT_RECHECK_MS,
     SDK_OPENING_INTERRUPTED_ERROR,
     SDK_UNACCEPTED_OPENING_STATE,
 } from "./sdk.constants";
 import { SdkError } from "./sdk.error";
-import type {
-    PendingOpening,
-    SdkChannelOpening,
-    SdkChannelReserves,
-    SdkContext,
-    SdkOpenedChannel,
-    SdkOpeningPins,
-    SdkSignFundingInputs,
-} from "./sdk.types";
+import type { PendingOpening, SdkChannelOpening, SdkContext, SdkOpenedChannel, SdkOpeningPins, SdkSignFundingInputs } from "./sdk.types";
 import { checkTenantOpening, describeSdkFailure, isAnyFiberRefusal } from "./utils";
 
 export type SdkChannelOpeningOptions = Pick<
     SdkContext,
     "network" | "lspPubkey" | "timer" | "store" | "rpc" | "policy" | "dispatch" | "allocator" | "activity" | "channels" | "openings"
->;
+> &
+    SdkInitialCommitmentsOptions;
 
 export type SdkFundingSubmissionOptions = Pick<SdkContext, "store" | "rpc" | "policy">;
 
@@ -97,7 +93,12 @@ export async function submitSdkFundingTx(options: SdkFundingSubmissionOptions, c
         await options.rpc.submitSignedFundingTx({ channelId, signedFundingTx: tx });
     } catch (error) {
         // The pin above holds the node to this very tx, so the one it already took is this one.
-        if (!isAnyFiberRefusal(error, [SDK_FUNDING_RESUBMITTED_ERROR])) throw error;
+        if (isAnyFiberRefusal(error, [SDK_FUNDING_RESUBMITTED_ERROR])) return;
+        if (isAnyFiberRefusal(error, [SDK_FUNDING_EARLY_ERROR])) {
+            const what = `the node takes channel ${channelId}'s funding tx only once the first two commitments are signed`;
+            throw new SdkError("initial_commitments_pending", describeSdkFailure(what, error), { cause: error });
+        }
+        throw error;
     }
 }
 
@@ -183,16 +184,13 @@ async function deliverHeldOpening(options: SdkChannelOpeningOptions, held: Pendi
 }
 
 /**
- * Computes the device's reserve on a channel the lock would fund, under each lock layout the node's first commitment may pick.
+ * Computes the device's reserve on a channel the lock would fund, as the opening's check holds the node's answer to it.
  * @param userLock The lock that would fund the channel.
- * @returns The reserve under each layout, in decimal shannons.
+ * @returns The reserve, in decimal shannons.
  */
-export function computeSdkChannelReserves(userLock: Script): SdkChannelReserves {
+export function computeSdkChannelReserve(userLock: Script): string {
     assertScript("userLock", userLock);
-    return {
-        legacy: reservedCkbShannons(userLock, "legacy").toString(),
-        fullPaymentHash: reservedCkbShannons(userLock, "fullPaymentHash").toString(),
-    };
+    return reservedCkbShannons(userLock).toString();
 }
 
 /**
@@ -222,17 +220,17 @@ function copyOpeningArguments(amountShannons: string, userLock: Script, userLock
 }
 
 /**
- * Runs the opening with the node over the pending one it resumes or a fresh one, then names and pins the answer.
+ * Runs the opening with the node, resumed or fresh, names and pins the answer, then waits for its first two commitments.
  * @param options What the opening reads and writes.
  * @param args The opening's arguments, checked and copied.
  * @param key The host's key, `null` for none.
  * @returns The opening, every part the node's freshly read answer.
  */
 async function openWithNode(options: SdkChannelOpeningOptions, args: OpeningArguments, key: string | null): Promise<SdkChannelOpening> {
-    const { network, dispatch, openings } = options;
+    const { network, openings } = options;
     const { amountShannons, userLock } = args;
     const opening = (await resumableOpening(options, args, key)) ?? (await startOpening(options, args, key));
-    const { material } = dispatch.prepareChannelOpen(opening.channelIndex, amountShannons, userLock);
+    const material = await prepareOpeningMaterial(options, opening, args);
     const answer = await askOpening(options, opening, args, material);
     let pins: SdkOpeningPins;
     try {
@@ -257,12 +255,37 @@ async function openWithNode(options: SdkChannelOpeningOptions, args: OpeningArgu
     // Named before the pins, so an opening that fails past here, unwatched, is one the next same call's abort check can drop.
     await openings.setChannelId(opening.channelIndex, answer.channelId, fundingTxHashHex);
     await pinOpening(options, opening, userLock, answer, pins, fundingTxHash);
+    // Fiber refuses the funding tx until then, so the host never signs inputs of an opening the node would not take.
+    await waitForSdkInitialCommitments(options, answer.channelId);
     return {
         channelId: answer.channelId,
         fundingTxHash: fundingTxHashHex,
         unsignedFundingTx: answer.unsignedFundingTx,
         openingContext: answer.openingContext,
     };
+}
+
+/**
+ * Stores the opening's nonces and builds its material, dropping an opening whose index the device's record holds otherwise.
+ * @param options What the opening reads and writes.
+ * @param opening The pending opening.
+ * @param args The opening's arguments.
+ * @returns The material, the first call's on a retry.
+ */
+async function prepareOpeningMaterial(
+    options: SdkChannelOpeningOptions,
+    opening: PendingOpening,
+    args: OpeningArguments,
+): Promise<ChannelOpenSignerMaterial> {
+    try {
+        // Awaited before the request: the material's nonces leave the device only once stored.
+        return (await options.dispatch.prepareChannelOpen(opening.channelIndex, args.amountShannons, args.userLock)).material;
+    } catch (error) {
+        // Only a broken store leaves another opening's record at the index; a fresh index is the way out.
+        if (!(error instanceof ChannelRegistrationError)) throw error;
+        const what = `channel index ${opening.channelIndex} conflicts with the device's record`;
+        throw await refuseOpening(options, opening, new SdkError("opening_conflict", describeSdkFailure(what, error), { cause: error }));
+    }
 }
 
 /**

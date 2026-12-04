@@ -8,7 +8,6 @@ import {
     buildCommitmentTx,
     computeCommitmentTxDigest,
     readCommitmentLockDelay,
-    readCommitmentLockLayout,
     readCommitmentLockSettled,
     readCommitmentLockSettlementHash,
     readCommitmentLockVersion,
@@ -29,15 +28,14 @@ import {
     readSettlementUnlock,
 } from "../../../src/digest/settlement-unlock";
 import { computeTxHash } from "../../../src/digest/tx-hash";
-import { computeRevocationContentMessage, computeTxMessage } from "../../../src/digest/tx-message";
-import { moleculeCellOutput } from "../../../src/digest/utils/molecule.utils";
+import { computeRevocationContentMessage, computeTxMessage, serializeRawTransaction } from "../../../src/digest/tx-message";
+import { moleculeCellOutput, moleculeTransaction } from "../../../src/digest/utils/molecule.utils";
 import { aggregateXOnlyPubkey } from "../../../src/digest/utils/digest.utils";
 import {
     toChannelAnnouncementInput,
     toClosingTxInput,
     toCommitmentSettlementTerms,
     toCommitmentTxInput,
-    toLockLayout,
     toOutPoint,
     toRevocationInput,
     toRevocationOutput,
@@ -47,7 +45,7 @@ import {
     toTlc,
     toTransaction,
 } from "../../utils/digest-inputs";
-import { caseOf, loadInteropVectors, toVectorSettlement } from "../../utils/interop-vectors";
+import { loadInteropVectors, toVectorSettlement } from "../../utils/interop-vectors";
 import type { CkbTransactionJson, SigningWatchtowerViewVector } from "../../utils/signing-vectors";
 import { loadSigningVectors, toCkbCellDep } from "../../utils/signing-vectors";
 
@@ -68,36 +66,22 @@ describe("digest cross-implementation vectors", () => {
         expect(COMMITMENT_LOCK_TESTNET.hashType).toBe(digest.commitment_lock.hash_type);
     });
 
-    // Both layouts are pinned by case name, so a regeneration that drops either side cannot stay green.
-    describe("lock layouts", () => {
-        it.each([
-            ["ckb, no tlcs, for remote", "legacy"],
-            ["ckb, three tlcs channel, opening, for remote", "legacy"],
-            ["ckb, three tlcs, for remote", "legacy"],
-            ["ckb, three tlcs, for local", "legacy"],
-            ["udt, two tlcs, for remote", "legacy"],
-            ["ckb, no tlcs, for remote, full payment hash", "full_payment_hash"],
-            ["ckb, three tlcs, for remote, full payment hash", "full_payment_hash"],
-            ["ckb, three tlcs, for local, full payment hash", "full_payment_hash"],
-            ["udt, two tlcs, for remote, full payment hash", "full_payment_hash"],
-        ])("carry the commitment case %p under %s", (name, layout) => {
-            expect(caseOf(digest.commitment_cases, name).lock_layout).toBe(layout);
-        });
-
-        it.each([
-            ["ckb, send side", "legacy"],
-            ["udt, receive side", "legacy"],
-            ["ckb, send side, full payment hash", "full_payment_hash"],
-        ])("carry the revocation case %p under %s", (name, layout) => {
-            expect(caseOf(digest.revocation_cases, name).lock_layout).toBe(layout);
-        });
+    // Pinned by name, so a regeneration that drops a case cannot stay green.
+    it("carry every commitment and revocation case", () => {
+        expect(digest.commitment_cases.map((kase) => kase.name)).toEqual([
+            "ckb, no tlcs, for remote",
+            "ckb, three tlcs channel, opening, for remote",
+            "ckb, three tlcs, for remote",
+            "ckb, three tlcs, for local",
+            "udt, two tlcs, for remote",
+        ]);
+        expect(digest.revocation_cases.map((kase) => kase.name)).toEqual(["ckb, send side", "udt, receive side"]);
     });
 
     describe("commitment tx", () => {
         for (const kase of digest.commitment_cases) {
             describe(kase.name, () => {
                 const isUdt = kase.udt_type_script !== null;
-                const lockLayout = toLockLayout(kase.lock_layout);
                 const input = toCommitmentTxInput(kase, digest.remote);
 
                 it("rebuilds the settlement witness", () => {
@@ -107,7 +91,6 @@ describe("digest cross-implementation vectors", () => {
                         localAmountShannons: BigInt(kase.settlement_local) + (isUdt ? 0n : BigInt(kase.local_reserved)),
                         remoteAmountShannons: BigInt(kase.settlement_remote) + (isUdt ? 0n : BigInt(kase.remote_reserved)),
                         tlcs: kase.tlcs.map(toTlc),
-                        lockLayout,
                     });
                     expect(bytesToHex(witness)).toBe(kase.settlement_witness);
                 });
@@ -121,25 +104,18 @@ describe("digest cross-implementation vectors", () => {
                         BigInt(kase.delay_epoch),
                         kase.commitment_number,
                         hexToBytes(kase.settlement_witness),
-                        lockLayout,
                     );
                     expect(bytesToHex(lockArgs)).toBe(kase.lock_args);
                 });
 
-                it("reads the layout, the delay and the version back from the lock args", () => {
+                it("reads the delay and the version back from the lock args", () => {
                     const lockArgs = hexToBytes(kase.lock_args);
-                    expect(readCommitmentLockLayout(lockArgs)).toBe(lockLayout);
                     expect(readCommitmentLockDelay(lockArgs)).toBe(BigInt(kase.delay_epoch));
                     expect(readCommitmentLockVersion(lockArgs)).toBe(kase.commitment_number);
                 });
 
                 it("sizes the mock tx and its fee", () => {
-                    const txSize = commitmentTxSize(
-                        kase.cell_deps_count,
-                        toScriptOrNull(kase.udt_type_script),
-                        COMMITMENT_LOCK_TESTNET,
-                        lockLayout,
-                    );
+                    const txSize = commitmentTxSize(kase.cell_deps_count, toScriptOrNull(kase.udt_type_script), COMMITMENT_LOCK_TESTNET);
                     expect(txSize).toBe(kase.tx_size);
                     expect(calculateTxFee(BigInt(kase.fee_rate), txSize)).toBe(BigInt(kase.fee));
                 });
@@ -386,6 +362,12 @@ describe("watchtower cross-implementation vectors", () => {
 
     const EMPTY_BODY = "00" + "00".repeat(72);
 
+    // A WitnessArgs with a zeroed 65-byte lock: the wallet input's signature placeholder.
+    const PLACEHOLDER_WITNESS = `0x5500000010000000550000005500000041000000${"00".repeat(65)}`;
+
+    // CKB sizes a transaction with its offset in the block's list.
+    const BLOCK_OFFSET_BYTES = 4;
+
     // The peer settles from the other side of the same body.
     type ChainSpend = { name: string; transaction: CkbTransactionJson; tx_hash: string; byPeer: boolean };
 
@@ -403,12 +385,12 @@ describe("watchtower cross-implementation vectors", () => {
     function commitmentOf(view: SigningWatchtowerViewVector) {
         const tx = toTransaction(view.commitment.transaction);
         const lock = tx.outputs[0]!.lock;
-        return { tx, lock, layout: readCommitmentLockLayout(lock.args) };
+        return { tx, lock };
     }
 
     function spendOf(view: SigningWatchtowerViewVector, spend: ChainSpend) {
         const tx = toTransaction(spend.transaction);
-        const unlock = readSettlementUnlock(tx.witnesses[0]!, commitmentOf(view).layout);
+        const unlock = readSettlementUnlock(tx.witnesses[0]!);
         return { tx, unlock, next: nextSettlementWitness(unlock, spend.byPeer ? !view.for_remote : view.for_remote) };
     }
 
@@ -454,12 +436,12 @@ describe("watchtower cross-implementation vectors", () => {
             expect(view.commitment.onchain_tx_hash).not.toBe(view.commitment.message);
         });
 
-        it("commits the settlement witness in the commitment's lock args, a body its layout reads", () => {
-            const { lock, layout } = commitmentOf(view);
+        it("commits the settlement witness in the commitment's lock args, a body the V2 layout reads", () => {
+            const { lock } = commitmentOf(view);
             const witness = hexToBytes(view.commitment.settlement_witness.slice(2));
             expect(readCommitmentLockSettlementHash(lock.args)).toEqual(blake160(witness));
             expect(readCommitmentLockSettled(lock.args)).toBe(false);
-            expect(() => readSettlementBody(witness, layout)).not.toThrow();
+            expect(() => readSettlementBody(witness)).not.toThrow();
         });
 
         it("chains each spend whose source the vectors carry onto the body that source commits", () => {
@@ -505,11 +487,7 @@ describe("watchtower cross-implementation vectors", () => {
                     expect(unlock.balances[index].pubkeyHash).toEqual(signerKeyHash);
                 } else {
                     if (unlock.target.kind !== "tlc") throw new Error(`${spend.name} unlocks no TLC`);
-                    const entry = readSettlementTlcEntry(
-                        unlock.tlcEntries[unlock.target.index]!,
-                        commitmentOf(view).layout,
-                        view.for_remote,
-                    );
+                    const entry = readSettlementTlcEntry(unlock.tlcEntries[unlock.target.index]!, view.for_remote);
                     expect(entry.localKeyHash).toEqual(signerKeyHash);
                     expect(entry.amountShannons).toBe(BigInt(spend.released_shannons));
                 }
@@ -517,6 +495,34 @@ describe("watchtower cross-implementation vectors", () => {
 
             it("leaves the remainder whose lock args commit the next body, or none once nothing is left", () => {
                 expectRemainder(view, chainSpend);
+            });
+
+            it("funds its template: the payout to the destination less the fee, a wallet cell only where a since is required", () => {
+                const funded = structuredClone(spend.template);
+                const payout = funded.outputs.length - 1;
+                funded.outputs[payout] = {
+                    ...funded.outputs[payout]!,
+                    lock: watchtower.destination,
+                    capacity: `0x${(BigInt(funded.outputs[payout]!.capacity) - BigInt(spend.fee)).toString(16)}`,
+                };
+                expect(spend.wallet_cell === null).toBe(spend.required_expiry_since === null);
+                if (spend.wallet_cell !== null && spend.required_expiry_since !== null) {
+                    funded.inputs.push({ since: spend.required_expiry_since, previous_output: spend.wallet_cell.out_point });
+                    funded.outputs.push(spend.wallet_cell.output);
+                    funded.outputs_data.push("0x");
+                    funded.witnesses.push(PLACEHOLDER_WITNESS);
+                }
+                expect(spend.transaction).toEqual(funded);
+            });
+
+            it("pays the fee its size costs at the device's rate, within its bound, out of what the spend releases", () => {
+                const tx = toTransaction(spend.transaction);
+                const size = moleculeTransaction(serializeRawTransaction(tx, true), tx.witnesses).length + BLOCK_OFFSET_BYTES;
+                const fee = BigInt(spend.fee);
+                expect(calculateTxFee(BigInt(watchtower.fee_rate), size)).toBe(fee);
+                expect(fee).toBeLessThanOrEqual(BigInt(watchtower.max_fee));
+                const payout = tx.outputs[toTransaction(spend.template).outputs.length - 1]!;
+                expect(payout.capacityShannons + fee).toBe(BigInt(spend.released_shannons));
             });
         });
     });

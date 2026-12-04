@@ -60,7 +60,7 @@ export function buildChannelSigningStep(options: ChannelSigningStepOptions): Pol
             requestId: requestIdHex,
             transition,
             ...deadlineFieldOf(deadlineMs),
-            outcome: outcome.warnings.length === 0 ? "signed" : "warning",
+            outcome: "signed",
         });
         const hurriedKey = `${channelId}:${requestIdHex}`;
         if (run.abandoned || hurried.has(hurriedKey)) return;
@@ -125,7 +125,7 @@ export function buildChannelSigningStep(options: ChannelSigningStepOptions): Pol
     };
 
     return async (run) => {
-        // Never `list_channels`: fiber wakes an evicted tenant for it, and not for a signing status (`rpc/channel.rs:358-383`).
+        // Never `list_channels`: fiber wakes an evicted tenant for it, and not for a signing status (`rpc/channel.rs:521-549`).
         const channelIds = Object.keys((await activity.read()).channels);
         await answerEachPolled(
             run,

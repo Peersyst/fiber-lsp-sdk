@@ -63,9 +63,14 @@ export const PAYMENT_HASH_LENGTH = 32;
 export const PREIMAGE_LENGTH = 32;
 
 /**
- * The prefix of a payment hash a TLC's settlement witness binds under the `legacy` lock layout.
+ * The prefix of a payment hash that keys the payment records.
  */
 export const TRUNCATED_PAYMENT_HASH_LENGTH = 20;
+
+/**
+ * Fiber's `ChannelFeatures::V2`, the only features it accepts: the byte a commitment lock's args end in.
+ */
+export const CHANNEL_FEATURES_V2 = 0x01;
 
 export const MILLISECONDS_PER_SECOND = 1000n;
 

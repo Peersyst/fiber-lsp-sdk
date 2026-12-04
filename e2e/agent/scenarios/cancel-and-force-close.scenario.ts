@@ -10,8 +10,7 @@ import { INVOICE_AMOUNT_SHANNONS, isSdkEvent, OPEN_STEPS, ScenarioDevice, signin
 test("a cancelled invoice, even with its TLC held, ends as PAYMENT_CANCELLED and fails its payer, and a force close the device asked for ends as CHANNEL_CLOSED with the watchtower's spend signed once approved", async (t) => {
     const env = readScenarioEnv();
     await ensurePublicChannels(env);
-    // Several payments cross one channel here, past the second signing session a slot is served.
-    const device = await ScenarioDevice.create(env, { nonceCapBypass: true });
+    const device = await ScenarioDevice.create(env);
     try {
         const { node1, node2 } = device.nodes;
         const channelId = bareLowerHex(await device.openFundedChannel());

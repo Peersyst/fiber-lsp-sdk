@@ -1,10 +1,8 @@
 import type { DepType, ITimer, Script, ScriptTemplate, Transaction } from "../common";
-import type { CommitmentLockLayout } from "../digest";
 import type { InvoiceCurrency } from "../invoice";
 import type {
     IAsyncSignerStorage,
     ISignerStorage,
-    NonceReuseMode,
     PolicyChannelTerms,
     PolicyEngine,
     SignerStore,
@@ -20,10 +18,11 @@ import type {
     RpcChannel,
     RpcChannelStateName,
     RpcInvoiceStatus,
+    RpcListedChannelState,
     RpcPaymentStatus,
     TenantChannelOpeningContext,
 } from "../rpc";
-import type { HoldInvoicePreimages, SignerDispatch, SignerRefusal, TenantIdentity } from "../signer";
+import type { HoldInvoicePreimages, IRandomBytes, SignerDispatch, SignerRefusal, TenantIdentity } from "../signer";
 import type { ActivityTracker } from "./activity";
 import type { IndexAllocator } from "./allocator";
 import type { PaymentHistory } from "./payment-history";
@@ -96,11 +95,15 @@ export type FiberLspSdkOptions = {
      * Milliseconds since the epoch; defaults to `Date.now`.
      */
     now?: () => number;
+    /**
+     * Defaults to the runtime's `crypto.getRandomValues`, read once at construction.
+     */
+    randomBytes?: IRandomBytes;
     pollIntervalMs?: number;
     /**
-     * Defaults to `refuse`; `allow` serves a second signing session on a slot, as fiber's nonce lifecycle asks, never a third.
+     * How long an opening waits for the device to sign the first two commitments before the tx is handed out to sign.
      */
-    nonceReuse?: NonceReuseMode;
+    initialCommitmentsTimeoutMs?: number;
     /**
      * Without it, and until `setWatchtowerApproval` gives one, every watchtower spend is refused.
      */
@@ -109,10 +112,7 @@ export type FiberLspSdkOptions = {
 
 export type SdkEventType = (typeof SDK_EVENT_TYPES)[number];
 
-/**
- * `warning`: a signature served under `nonceReuse: "allow"` on a slot that already served another session.
- */
-export type SigningEventOutcome = "signed" | "warning" | "refused";
+export type SigningEventOutcome = "signed" | "refused";
 
 type SigningEventPayload = {
     channelId: string;
@@ -126,7 +126,7 @@ type SigningEventPayload = {
      * device cannot compute it (no TLC, no pinned delay, a failed pin read), not when fiber has none.
      */
     deadlineMs?: number;
-} & ({ outcome: Exclude<SigningEventOutcome, "refused"> } | { outcome: "refused"; error: SignerRefusal });
+} & ({ outcome: "signed" } | { outcome: "refused"; error: SignerRefusal });
 
 type WatchtowerSigningEventPayload = {
     channelId: string;
@@ -166,6 +166,10 @@ type SdkEventPayloads = {
     PAYMENT_CANCELLED: { paymentHashHex: string; payment: SdkPaymentRecord | null };
     SIGNING: SigningEventPayload;
     WATCHTOWER_SIGNING: WatchtowerSigningEventPayload;
+    /**
+     * `retryAfterMs` is when fiber's watchtower resumes the channel's requests, ms since the epoch.
+     */
+    WATCHTOWER_BACKOFF: { channelId: string; retryAfterMs: bigint; consecutiveExpiredRequests: number };
     ERROR: { error: SdkError };
 };
 
@@ -403,7 +407,7 @@ export type SdkChannelInfo = {
      */
     hasRecord: boolean;
     /**
-     * The device's reserve under the lock layout its first commitment pinned; `null` without a record or before that commitment.
+     * The device's reserve the registration pinned; `null` without a record.
      */
     localReservedCkbShannons: string | null;
     /**
@@ -436,11 +440,6 @@ export type SdkChannelOpening = {
     unsignedFundingTx: Transaction;
     openingContext: TenantChannelOpeningContext;
 };
-
-/**
- * The device's reserve under each commitment lock layout, which the node's first commitment picks and no earlier answer states.
- */
-export type SdkChannelReserves = Record<CommitmentLockLayout, string>;
 
 export type SdkChannelCloseEstimate = {
     /**
@@ -596,6 +595,10 @@ export type LspRegisteredTenant = {
      * The device's `biscuitToken`.
      */
     accessToken: string;
+    /**
+     * Unix milliseconds, exclusive: the node refuses the token from then on, and the device registers again for another.
+     */
+    expiresAtMs: bigint;
 };
 
 type CommitmentEvidence = { commitmentNumber: number; txHash: string };
@@ -634,6 +637,7 @@ export type SdkContext = {
     history: PaymentHistory;
     channels: DeviceChannelList;
     openings: PendingOpeningStore;
+    initialCommitmentsTimeoutMs: number;
     poller: ActivityPoller;
     /**
      * Payment hashes, lowercase hex, whose `transfer` runs in this instance, which the payment step skips. In memory only:
@@ -645,5 +649,9 @@ export type SdkContext = {
      * ends a payment on an answer older than a retry's send.
      */
     reading: Set<string>;
+    /**
+     * The channel step's last `list_channels` state per watched channel, by id; in memory only, a fresh tick fills it again.
+     */
+    listedStates: Map<string, RpcListedChannelState>;
     emit: (event: SdkEvent) => void;
 };

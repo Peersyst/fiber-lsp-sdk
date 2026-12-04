@@ -8,10 +8,12 @@ export const DEVICE_TENANT_ID = "671dd6462a060f9f121f33b41d13bc7799866b76068b0d4
 // The LSP's node id: the curve's generator.
 export const LSP_PUBKEY = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
-// The request ids a test's `randomBytes` draws, in order, and the signing time: the specs' clock, 2027-01-15T08:00:00Z.
+// The request ids a test's `randomBytes` draws, in order, and the signing time: the specs' clock, 2027-01-15T08:00:00Z. A token
+// it issues expires 30 days later, fiber's default.
 export const REGISTRATION_REQUEST_ID = new Uint8Array(32).fill(0x5a);
 export const RETRY_REQUEST_ID = new Uint8Array(32).fill(0x5b);
 export const REGISTRATION_SIGNED_AT = "0x1a3185c5000";
+export const TOKEN_EXPIRES_AT = "0x1a3b2db1800";
 
 // The device's RFC 6979 signatures of fiber's v2 registry payload to LSP_PUBKEY at that time, one per request id, so the fake
 // checks them without a curve.
@@ -25,7 +27,7 @@ const SIGNATURES_BY_REQUEST_ID: Readonly<Record<string, string>> = {
     [`0x${"5b".repeat(32)}`]: RETRY_SIGNATURE,
 };
 
-// As fiber's registry refuses a request id it has seen (d8dd6d28 `lsp/registry.rs:13`), under the code every refusal of
+// As fiber's registry refuses a request id it has seen (b6f722f5 `lsp/registry.rs:13`), under the code every refusal of
 // `lsp_register_tenant` carries (`rpc/utils.rs:21-30`).
 export const REGISTRATION_REQUEST_CONSUMED = "tenant registration request was already consumed";
 
@@ -60,6 +62,8 @@ export class FakeNode {
 
     beforeAnswer: (method: string) => Promise<void> = async () => undefined;
 
+    listedChannels: unknown[] = [];
+
     private registrations = 0;
 
     private readonly consumedRequestIds = new Set<string>();
@@ -87,7 +91,7 @@ export class FakeNode {
             case "list_channels":
                 return this.listChannelsFails
                     ? { error: { code: -32603, message: "list_channels is down" } }
-                    : { result: { channels: [] } };
+                    : { result: { channels: structuredClone(this.listedChannels) } };
             case "open_channel_with_external_funding":
                 return structuredClone(this.openAnswer);
             case "settle_invoice":
@@ -126,6 +130,6 @@ export class FakeNode {
             created_at: "0x1",
             runtime_status: "active",
         };
-        return { result: { tenant, access_token: `tenant-token-${this.registrations}` } };
+        return { result: { tenant, access_token: `tenant-token-${this.registrations}`, expires_at_ms: TOKEN_EXPIRES_AT } };
     }
 }

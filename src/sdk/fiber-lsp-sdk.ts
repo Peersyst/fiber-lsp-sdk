@@ -13,7 +13,7 @@ import {
 import type { CellDep, Script, Transaction } from "../common";
 import { MASTER_SEED_LENGTH } from "../derivation";
 import { PolicyEngine, SignerStore } from "../policy";
-import { FiberRpcClient } from "../rpc";
+import { FiberRpcClient, type RpcListedChannelState } from "../rpc";
 import { HoldInvoicePreimages, SignerDispatch, TenantIdentity } from "../signer";
 import { ActivityTracker } from "./activity";
 import { DeviceChannelList } from "./device-channels";
@@ -36,7 +36,7 @@ import { transferSdkPayment } from "./payment-sending";
 import { buildPaymentStep } from "./payment-step";
 import { PendingOpeningStore } from "./pending-opening";
 import { ActivityPoller } from "./poller";
-import { DEFAULT_POLL_INTERVAL_MS, POLL_STEP_TIMEOUT_MS } from "./sdk.constants";
+import { DEFAULT_INITIAL_COMMITMENTS_TIMEOUT_MS, DEFAULT_POLL_INTERVAL_MS, POLL_STEP_TIMEOUT_MS } from "./sdk.constants";
 import { buildChannelSigningStep } from "./signing-step";
 import type {
     FiberLspSdkOptions,
@@ -63,7 +63,7 @@ import type {
     SdkWatchtowerOptions,
     SdkOpenedChannel,
 } from "./sdk.types";
-import { resolveSdkNetwork, runtimeTimer } from "./utils";
+import { liftSdkUnauthorized, resolveSdkNetwork, runtimeRandomBytes, runtimeTimer } from "./utils";
 import { buildWatchtowerSigningStep } from "./watchtower-step";
 
 export class FiberLspSdk {
@@ -85,17 +85,24 @@ export class FiberLspSdk {
         // Not `??`: a `null` is refused below.
         const pollIntervalMs = options.pollIntervalMs === undefined ? DEFAULT_POLL_INTERVAL_MS : options.pollIntervalMs;
         assertTimerDelayMs("pollIntervalMs", pollIntervalMs, 1);
+        const initialCommitmentsTimeoutMs =
+            options.initialCommitmentsTimeoutMs === undefined
+                ? DEFAULT_INITIAL_COMMITMENTS_TIMEOUT_MS
+                : options.initialCommitmentsTimeoutMs;
+        assertTimerDelayMs("initialCommitmentsTimeoutMs", initialCommitmentsTimeoutMs, 1);
         const network = resolveSdkNetwork(options.network);
         const now = options.now ?? Date.now;
         const timer = options.timer ?? runtimeTimer();
+        const randomBytes = options.randomBytes ?? runtimeRandomBytes();
         const store = new SignerStore(options.storage);
-        const policy = new PolicyEngine(store, { nonceReuse: options.nonceReuse, watchtower: options.watchtower });
+        const policy = new PolicyEngine(store, { watchtower: options.watchtower });
         const dispatch = new SignerDispatch({
             masterSeed,
             commitmentLock: network.commitmentLock,
             fundingLockCellDepsCount: network.fundingLockCellDepsCount,
             millisecondsPerEpoch: network.millisecondsPerEpoch,
             policy,
+            randomBytes,
         });
         const emit = this.listeners.emit.bind(this.listeners);
         const rpc = new FiberRpcClient({ url: options.rpcUrl, token: options.biscuitToken, fetch: options.fetch });
@@ -106,15 +113,16 @@ export class FiberLspSdk {
         const preimages = new HoldInvoicePreimages(masterSeed);
         const sending = new Set<string>();
         const reading = new Set<string>();
+        const listedStates = new Map<string, RpcListedChannelState>();
         /**
          * Asks the poller for a tick at once.
          * @returns Nothing.
          */
         const pollNow = (): void => this.context.poller.pollNow();
         const steps = [
-            buildChannelStep({ rpc, activity, openings, emit }),
+            buildChannelStep({ rpc, activity, openings, listedStates, emit }),
             buildChannelSigningStep({ rpc, store, activity, dispatch, emit, pollNow }),
-            buildWatchtowerSigningStep({ rpc, store, policy, dispatch, activity, channels, emit }),
+            buildWatchtowerSigningStep({ rpc, store, policy, dispatch, activity, channels, now, emit }),
             buildInvoiceStep({
                 rpc,
                 policy,
@@ -144,9 +152,11 @@ export class FiberLspSdk {
             history,
             channels,
             openings,
+            initialCommitmentsTimeoutMs,
             poller: new ActivityPoller({ timer, intervalMs: pollIntervalMs, stepTimeoutMs: POLL_STEP_TIMEOUT_MS, steps, emit }),
             sending,
             reading,
+            listedStates,
             emit,
         };
     }
@@ -216,7 +226,7 @@ export class FiberLspSdk {
      * @returns The channel id, the unsigned funding tx and the terms the node froze, copies.
      */
     prepareChannelOpen(amountShannons: string, userLock: Script, userLockCellDeps?: CellDep[]): Promise<SdkChannelOpening> {
-        return prepareSdkChannelOpen(this.context, amountShannons, userLock, userLockCellDeps);
+        return throughNode(prepareSdkChannelOpen(this.context, amountShannons, userLock, userLockCellDeps));
     }
 
     /**
@@ -226,7 +236,7 @@ export class FiberLspSdk {
      * @returns Settles once the node took the tx; `CHANNEL_READY` tells when the channel is ready.
      */
     submitFundingTx(channelId: string, signedTx: Transaction): Promise<void> {
-        return submitSdkFundingTx(this.context, channelId, signedTx);
+        return throughNode(submitSdkFundingTx(this.context, channelId, signedTx));
     }
 
     /**
@@ -245,7 +255,7 @@ export class FiberLspSdk {
         signFundingInputs: SdkSignFundingInputs,
         userLockCellDeps?: CellDep[],
     ): Promise<SdkOpenedChannel> {
-        return openSdkChannel(this.context, openingKey, amountShannons, userLock, signFundingInputs, userLockCellDeps);
+        return throughNode(openSdkChannel(this.context, openingKey, amountShannons, userLock, signFundingInputs, userLockCellDeps));
     }
 
     /**
@@ -254,7 +264,7 @@ export class FiberLspSdk {
      * @returns The channel, its funding tx's hash and the signed tx, or `null` when the key holds no signed opening.
      */
     redeliverChannelOpening(openingKey: string): Promise<SdkOpenedChannel | null> {
-        return redeliverSdkChannelOpening(this.context, openingKey);
+        return throughNode(redeliverSdkChannelOpening(this.context, openingKey));
     }
 
     /**
@@ -263,7 +273,7 @@ export class FiberLspSdk {
      * @returns The opening, or `null` when the device holds none under the key.
      */
     getChannelOpening(openingKey: string): Promise<SdkChannelOpeningStatus | null> {
-        return readSdkChannelOpening(this.context, openingKey);
+        return throughNode(readSdkChannelOpening(this.context, openingKey));
     }
 
     /**
@@ -273,7 +283,7 @@ export class FiberLspSdk {
      * @returns Settles once the node took the request, or lists the channel closing or closed.
      */
     closeChannel(channelId: string, options?: SdkCloseOptions): Promise<void> {
-        return closeSdkChannel(this.context, channelId, options);
+        return throughNode(closeSdkChannel(this.context, channelId, options));
     }
 
     /**
@@ -282,7 +292,7 @@ export class FiberLspSdk {
      * @returns The close, or `null` when the node lists it neither closing nor closed and the device never asked it.
      */
     getChannelClosing(channelId: string): Promise<SdkChannelClosingStatus | null> {
-        return readSdkChannelClosing(this.context, channelId);
+        return throughNode(readSdkChannelClosing(this.context, channelId));
     }
 
     /**
@@ -291,7 +301,7 @@ export class FiberLspSdk {
      * @returns The device's fee on the close and what the close pays the user's lock at least, exactly once no TLC is in flight.
      */
     estimateChannelClose(channelId: string): Promise<SdkChannelCloseEstimate> {
-        return estimateSdkChannelClose(this.context, channelId);
+        return throughNode(estimateSdkChannelClose(this.context, channelId));
     }
 
     /**
@@ -300,7 +310,7 @@ export class FiberLspSdk {
      * @returns Settles once the node took the request; only a watched channel then tells `CHANNEL_CLOSED`.
      */
     forceCloseChannel(channelId: string): Promise<void> {
-        return forceCloseSdkChannel(this.context, channelId);
+        return throughNode(forceCloseSdkChannel(this.context, channelId));
     }
 
     /**
@@ -308,7 +318,7 @@ export class FiberLspSdk {
      * @returns The channels, each telling whether this device registered it.
      */
     listChannels(): Promise<SdkChannelInfo[]> {
-        return listSdkChannels(this.context.rpc, this.context.store);
+        return throughNode(listSdkChannels(this.context.rpc, this.context.store));
     }
 
     /**
@@ -316,7 +326,7 @@ export class FiberLspSdk {
      * @returns The balance, in decimal shannons.
      */
     getBalance(): Promise<string> {
-        return getSdkBalance(this.context.rpc, this.context.store);
+        return throughNode(getSdkBalance(this.context.rpc, this.context.store));
     }
 
     /**
@@ -326,7 +336,7 @@ export class FiberLspSdk {
      * @returns The invoice string and its payment hash, which the payment events name.
      */
     createInvoice(amountShannons: string, options?: SdkInvoiceOptions): Promise<SdkInvoice> {
-        return createSdkInvoice(this.context, amountShannons, options);
+        return throughNode(createSdkInvoice(this.context, amountShannons, options));
     }
 
     /**
@@ -335,7 +345,7 @@ export class FiberLspSdk {
      * @returns Settles once the node took the request.
      */
     cancelInvoice(paymentHashHex: string): Promise<void> {
-        return cancelSdkInvoice(this.context, paymentHashHex);
+        return throughNode(cancelSdkInvoice(this.context, paymentHashHex));
     }
 
     /**
@@ -345,7 +355,7 @@ export class FiberLspSdk {
      * @returns The payment hash the events name, the amount and the fee budget sent.
      */
     transfer(encodedInvoice: string, options?: SdkTransferOptions): Promise<SdkPayment> {
-        return transferSdkPayment(this.context, encodedInvoice, options);
+        return throughNode(transferSdkPayment(this.context, encodedInvoice, options));
     }
 
     /**
@@ -355,7 +365,7 @@ export class FiberLspSdk {
      * @returns The payment hash, amount and fee.
      */
     estimateTransferFee(encodedInvoice: string, options?: SdkTransferOptions): Promise<SdkFeeEstimate> {
-        return estimateSdkTransferFee(this.context, encodedInvoice, options);
+        return throughNode(estimateSdkTransferFee(this.context, encodedInvoice, options));
     }
 
     /**
@@ -364,7 +374,7 @@ export class FiberLspSdk {
      * @returns A copy of the record, or `null` when the history holds none.
      */
     getPayment(paymentHashHex: string): Promise<SdkPaymentRecord | null> {
-        return getSdkPayment(this.context, paymentHashHex);
+        return throughNode(getSdkPayment(this.context, paymentHashHex));
     }
 
     /**
@@ -402,6 +412,17 @@ export class FiberLspSdk {
 }
 
 /**
+ * Settles as an operation does, the node's refusal of the token turned into `unauthorized`.
+ * @param operation The operation.
+ * @returns What it resolves with.
+ */
+function throughNode<T>(operation: Promise<T>): Promise<T> {
+    return operation.catch((error: unknown) => {
+        throw liftSdkUnauthorized(error);
+    });
+}
+
+/**
  * Asserts that the host's effects are callable before any is called.
  * @param options The host's options.
  */
@@ -412,6 +433,7 @@ function assertSdkEffects(options: FiberLspSdkOptions): void {
     assertFunction("storage.set", storage.set);
     if (options.fetch !== undefined) assertFunction("fetch", options.fetch);
     if (options.now !== undefined) assertFunction("now", options.now);
+    if (options.randomBytes !== undefined) assertFunction("randomBytes", options.randomBytes);
     const timer: unknown = options.timer;
     if (timer !== undefined) {
         if (!isPlainObject(timer)) throw new TypeError("timer must be an object");

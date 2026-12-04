@@ -1,6 +1,16 @@
-import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import type { CellOutput, Transaction } from "../../../src/common";
-import { computeRevocationContentMessage, computeTxMessage, serializeRawTransaction } from "../../../src/digest/tx-message";
+import { ckbBlake2b } from "../../../src/common";
+import {
+    canonicalRevocationContent,
+    computeRevocationContentMessage,
+    computeTxMessage,
+    serializeRawTransaction,
+    serializeTransaction,
+} from "../../../src/digest/tx-message";
+import { moleculeCellOutput } from "../../../src/digest/utils";
+import { decodeChannelSigningStatus } from "../../../src/protocol";
+import { loadSigningVectors, signingCaseOf, signingStatusField } from "../../utils/signing-vectors";
 
 const PLAIN_OUTPUT: CellOutput = {
     capacityShannons: 6_100_000_000n,
@@ -197,9 +207,56 @@ describe("serializeRawTransaction", () => {
         expect(bytesToHex(serializeRawTransaction({ ...TX, cellDeps: undefined as never }, false))).toBe(RAW_WITHOUT_DEPS);
     });
 
+    // The table's header: its size and six offsets, 28 bytes.
+    it("writes the version as a little-endian u32", () => {
+        expect(bytesToHex(serializeRawTransaction({ ...TX, version: 0x01020304 }, true).subarray(28, 32))).toBe("04030201");
+    });
+
     it("reads the cell deps it writes", () => {
         expect(() => serializeRawTransaction({ ...TX, cellDeps: undefined as never }, true)).toThrow(
             new TypeError("transaction.cellDeps must be an array"),
+        );
+    });
+});
+
+describe("serializeTransaction", () => {
+    // The table's header (498 bytes, fields at 12 and 476), the 464-byte raw tx with its deps, then the witnesses' dynvec.
+    it("writes the raw transaction with its deps, then the witnesses", () => {
+        expect(bytesToHex(serializeTransaction(TX))).toBe(
+            "f2010000" + "0c000000" + "dc010000" + RAW_WITH_DEPS + "16000000" + "08000000" + "0a000000" + "aa".repeat(10),
+        );
+    });
+
+    // The witnesses' dynvec (31 bytes): its size, the offsets 12 and 26, then each witness as molecule Bytes, in order.
+    it("writes the witnesses in their order", () => {
+        const witnesses = [new Uint8Array(10).fill(0xaa), new Uint8Array(1).fill(0xbb)];
+        expect(bytesToHex(serializeTransaction({ ...TX, witnesses }))).toBe(
+            "fb010000" +
+                "0c000000" +
+                "dc010000" +
+                RAW_WITH_DEPS +
+                "1f000000" +
+                "0c000000" +
+                "1a000000" +
+                "0a000000" +
+                "aa".repeat(10) +
+                "01000000" +
+                "bb",
+        );
+    });
+
+    it("refuses witnesses that are not a list of byte strings", () => {
+        expect(() => serializeTransaction({ ...TX, witnesses: undefined as never })).toThrow(
+            new TypeError("transaction.witnesses must be an array"),
+        );
+        expect(() => serializeTransaction({ ...TX, witnesses: [TX.witnesses[0]!, "aa" as never] })).toThrow(
+            new TypeError("transaction.witnesses[1] must be a Uint8Array"),
+        );
+    });
+
+    it("refuses the raw transaction before the witnesses", () => {
+        expect(() => serializeTransaction({ ...TX, version: -1, witnesses: undefined as never })).toThrow(
+            new RangeError("transaction.version must be an integer between 0 and 4294967295, got -1"),
         );
     });
 });
@@ -241,7 +298,42 @@ describe("computeRevocationContentMessage", () => {
             new TypeError("outputData must be a Uint8Array"),
         );
         expect(() => computeRevocationContentMessage(PLAIN_OUTPUT, EMPTY_DATA, "ab" as never)).toThrow(
-            new TypeError("args must be a Uint8Array"),
+            new TypeError("commitmentLockArgs must be a Uint8Array"),
+        );
+    });
+});
+
+describe("canonicalRevocationContent", () => {
+    const kase = signingCaseOf(loadSigningVectors(), "SendRevokeAndAck");
+    const status = decodeChannelSigningStatus(signingStatusField(kase));
+    if (status.kind !== "required" || status.content.kind !== "revocation") throw new Error("SendRevokeAndAck asks for no revocation");
+    const { output, outputData, commitmentLockArgs } = status.content;
+
+    // Fiber's content preimage: the prefix, the canonical bytes, the musig2 tag, then the binding's option tag.
+    it("writes the bytes fiber's content hash commits to", () => {
+        const canonical = bytesToHex(canonicalRevocationContent(output, outputData, commitmentLockArgs, ""));
+        const prefix = bytesToHex(utf8ToBytes("FIBER_SIGNER_CANONICAL_SIGNING_CONTENT"));
+        expect(kase.expected.content_preimage.startsWith(`${prefix}${canonical}0001`)).toBe(true);
+        expect(bytesToHex(ckbBlake2b(hexToBytes(canonical)))).toBe(kase.expected.message);
+    });
+
+    it("writes the output, its data and the args, in that order", () => {
+        expect(bytesToHex(canonicalRevocationContent(PLAIN_OUTPUT, EMPTY_DATA, ARGS, ""))).toBe(
+            bytesToHex(moleculeCellOutput(PLAIN_OUTPUT.capacityShannons, PLAIN_OUTPUT.lock, PLAIN_OUTPUT.type)) +
+                "00000000" +
+                "ab".repeat(36),
+        );
+    });
+
+    it("names each refused field under the path it is given", () => {
+        expect(() => canonicalRevocationContent(undefined as never, EMPTY_DATA, ARGS, "content.")).toThrow(
+            new TypeError("content.output must be an object"),
+        );
+        expect(() => canonicalRevocationContent(PLAIN_OUTPUT, undefined as never, ARGS, "content.")).toThrow(
+            new TypeError("content.outputData must be a Uint8Array"),
+        );
+        expect(() => canonicalRevocationContent(PLAIN_OUTPUT, EMPTY_DATA, "ab" as never, "content.")).toThrow(
+            new TypeError("content.commitmentLockArgs must be a Uint8Array"),
         );
     });
 });

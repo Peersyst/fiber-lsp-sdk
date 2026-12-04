@@ -18,9 +18,10 @@ const ENV_FILE_LINE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
 
 const POSITIVE_INTEGER = /^[1-9][0-9]*$/;
 
-// fiber#1701 force-closes a channel whose revocation nonce ledger stays unbalanced past PEER_CHANNEL_RESPONSE_TIMEOUT, on the
-// next CHECK_CHANNELS_INTERVAL: 30 s and 3 s in the devnet's debug build (d8dd6d28 `fiber/channel.rs:155,6787-6793`,
-// `fiber/network.rs:249-251`). A release build keeps the timeout and ticks every 60 s (`fiber/network.rs:252-253`).
+// Fiber force-closes a channel whose peer leaves its commitment unanswered past PEER_CHANNEL_RESPONSE_TIMEOUT, at the latest
+// on the next CHECK_CHANNELS_INTERVAL, but never while the channel waits for the device's own signature: 30 s and 3 s in the
+// devnet's debug build (b6f722f5 `fiber/channel.rs:173-176,6539-6576`, `fiber/network.rs:279-281`). A release build keeps the
+// timeout and ticks every 60 s (`fiber/network.rs:282-283`).
 const DEBUG_PEER_CHANNEL_RESPONSE_TIMEOUT_MS = 30_000;
 const DEBUG_CHECK_CHANNELS_INTERVAL_MS = 3_000;
 
@@ -40,17 +41,8 @@ const TESTNET_OPENING_TIMEOUT_MS = 10 * 60_000;
 // Gossip maintenance runs every 60 s, fiber's default outside its tests.
 const TESTNET_GRAPH_TIMEOUT_MS = 10 * 60_000;
 
-// How far inside fiber#1701's timeout `backgrounded-round` comes back, for the rest of the round to land before it.
-export const INSIDE_WINDOW_SLACK_MS = 9_000;
-
-// How far past the watchdog's latest check `backgrounded-round` comes back to find the channel closed.
-export const PAST_WINDOW_SLACK_MS = 12_000;
-
-// How far past the watchdog's latest check `served-third-session` looks at the channel, still ready.
-export const STILL_READY_SLACK_MS = 3_000;
-
-// The widest a scenario waits past the watchdog's latest check: `outbound-payment`'s force close.
-export const FORCE_CLOSE_SLACK_MS = 27_000;
+// How far past the peer response timeout's latest check `backgrounded-round` stays away.
+export const BACKGROUNDED_SLACK_MS = 12_000;
 
 // The currency of the SDK's testnet preset, which it does not export.
 const TESTNET_INVOICE_CURRENCY = "Fibt";
@@ -139,19 +131,16 @@ function readPositiveInteger(read: ScenarioVarReader, name: string, path: string
     return value;
 }
 
-// The pair's every derived wait must fit a timer, and the inside margin must stay positive.
-function readWatchdogPair(
+// The pair's derived wait must fit a timer.
+function readPeerTimeoutPair(
     read: ScenarioVarReader,
     path: string,
 ): Pick<ScenarioChain, "peerChannelResponseTimeoutMs" | "checkChannelsIntervalMs"> {
     const timeout = Number(readPositiveInteger(read, "PEER_CHANNEL_RESPONSE_TIMEOUT_MS", path));
     const interval = Number(readPositiveInteger(read, "CHECK_CHANNELS_INTERVAL_MS", path));
-    if (timeout <= INSIDE_WINDOW_SLACK_MS) {
-        throw new Error(`${path}'s PEER_CHANNEL_RESPONSE_TIMEOUT_MS must be above ${INSIDE_WINDOW_SLACK_MS}`);
-    }
-    if (timeout + interval + FORCE_CLOSE_SLACK_MS > MAX_TIMER_DELAY_MS) {
+    if (timeout + interval + BACKGROUNDED_SLACK_MS > MAX_TIMER_DELAY_MS) {
         throw new Error(
-            `${path}'s PEER_CHANNEL_RESPONSE_TIMEOUT_MS and CHECK_CHANNELS_INTERVAL_MS add up past ${MAX_TIMER_DELAY_MS - FORCE_CLOSE_SLACK_MS}`,
+            `${path}'s PEER_CHANNEL_RESPONSE_TIMEOUT_MS and CHECK_CHANNELS_INTERVAL_MS add up past ${MAX_TIMER_DELAY_MS - BACKGROUNDED_SLACK_MS}`,
         );
     }
     return { peerChannelResponseTimeoutMs: timeout, checkChannelsIntervalMs: interval };
@@ -215,7 +204,7 @@ function readTestnetEnv(env: NodeJS.ProcessEnv): ScenarioEnv {
         sdkNetwork: "testnet",
         chain: {
             network: "testnet",
-            ...readWatchdogPair(read, path),
+            ...readPeerTimeoutPair(read, path),
             tenantChannelShannons: readPositiveInteger(read, "TENANT_CHANNEL_SHANNONS", path),
             publicChannelShannons: readPositiveInteger(read, "PUBLIC_CHANNEL_SHANNONS", path),
             openingTimeoutMs: TESTNET_OPENING_TIMEOUT_MS,
@@ -229,7 +218,7 @@ export function readScenarioEnv(env: NodeJS.ProcessEnv = process.env): ScenarioE
     return readScenarioNetwork(env.FIBER_E2E_NETWORK) === "devnet" ? readDevnetEnv(env) : readTestnetEnv(env);
 }
 
-// The latest fiber#1701 force-closes a channel after its ledger unbalances: past the timeout, on the next check.
-export function watchdogLatestMs(chain: ScenarioChain): number {
+// The latest fiber force-closes a channel whose peer stopped answering: past the timeout, on the next check.
+export function peerTimeoutLatestMs(chain: ScenarioChain): number {
     return chain.peerChannelResponseTimeoutMs + chain.checkChannelsIntervalMs;
 }

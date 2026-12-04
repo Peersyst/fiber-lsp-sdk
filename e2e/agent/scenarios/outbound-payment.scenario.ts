@@ -6,11 +6,15 @@ import type { SdkErrorCode } from "@peersyst/fiber-lsp-sdk";
 import { bareLowerHex, messageOf } from "../src/agent.utils";
 import { readScenarioEnv } from "./utils/scenario-env";
 import { ensurePublicChannels } from "./utils/public-channels";
+import { CHANNEL_READY_STATE } from "./utils/fiber-node";
 import {
+    INVOICE_AMOUNT_SHANNONS,
+    isPaymentSent,
     isSdkEvent,
     OPEN_STEPS,
     OUTBOUND_AMOUNT_SHANNONS,
     OUTBOUND_MINIMUM_FEE_SHANNONS,
+    RECEIVED_STEPS,
     ScenarioDevice,
     SENT_STEPS,
     signingSteps,
@@ -33,7 +37,7 @@ async function transferRefusal(transfer: Promise<unknown>, code: SdkErrorCode): 
     assert.fail(`the transfer was accepted where ${code} was expected`);
 }
 
-test("a payment the tenant sends asks a third signing session at C@3, and fiber#1701 force-closes the refused channel", async (t) => {
+test("a payment the tenant sends ends as PAYMENT_SENT with the estimated fee, and the channel then receives one", async (t) => {
     const env = readScenarioEnv();
     await ensurePublicChannels(env);
     const device = await ScenarioDevice.create(env);
@@ -73,21 +77,22 @@ test("a payment the tenant sends asks a third signing session at C@3, and fiber#
         );
         t.diagnostic(`a transfer one shannon under the floor: ${lowFee.code}, fiber said ${describeCause(lowFee)}`);
         const overdraftHashHex = `0x${bareLowerHex(unaffordable.paymentHash)}`;
+        const overdraftRecord = {
+            paymentHashHex: overdraftHashHex,
+            direction: "send",
+            status: "failed",
+            amountShannons: env.chain.tenantChannelShannons,
+            invoice: unaffordable.invoiceAddress,
+            description: "above the balance",
+            maxFeeShannons: ((BigInt(env.chain.tenantChannelShannons) * 5n + 999n) / 1000n).toString(),
+            feeShannons: null,
+            failedReason: overdraft.message,
+            createdAtMs: 0,
+            settledAtMs: 0,
+        };
         assert.deepEqual(
             untimedRecord(await device.sdk.getPayment(overdraftHashHex)),
-            {
-                paymentHashHex: overdraftHashHex,
-                direction: "send",
-                status: "failed",
-                amountShannons: env.chain.tenantChannelShannons,
-                invoice: unaffordable.invoiceAddress,
-                description: "above the balance",
-                maxFeeShannons: ((BigInt(env.chain.tenantChannelShannons) * 5n + 999n) / 1000n).toString(),
-                feeShannons: null,
-                failedReason: overdraft.message,
-                createdAtMs: 0,
-                settledAtMs: 0,
-            },
+            overdraftRecord,
             "the node's refusal for want of balance stays in the history",
         );
         assert.deepEqual(
@@ -108,67 +113,85 @@ test("a payment the tenant sends asks a third signing session at C@3, and fiber#
             "the node's refusal of the fee stays in the history",
         );
 
+        // The same invoice at the floor: the refused send's record is the one that completes.
         const payment = await device.sdk.transfer(invoice.invoiceAddress, { maxFeeShannons: estimate.feeShannons });
-        const paymentHash = bareLowerHex(payment.paymentHashHex);
-        assert.equal(paymentHash, bareLowerHex(invoice.paymentHash));
+        assert.equal(bareLowerHex(payment.paymentHashHex), bareLowerHex(invoice.paymentHash));
         assert.equal(payment.amountShannons, OUTBOUND_AMOUNT_SHANNONS.toString());
         assert.equal(payment.maxFeeShannons, estimate.feeShannons);
-
-        const refusal = await device.waitForEvent(
-            isSdkEvent("SIGNING", (event) => bareLowerHex(event.channelId) === channelId && event.outcome === "refused"),
-        );
-        if (refusal.outcome !== "refused") assert.fail("the awaited SIGNING event must be a refusal");
-        const refusedAt = Date.now();
-        assert.equal(refusal.transition, "SendCommitmentSigned");
-        assert.equal(refusal.error.code, "policy_refusal");
-        assert.match(refusal.error.message, /^slot COMMITMENT:3 has already served two signing sessions/);
-        const refusalIndex = device.events.findIndex(({ event }) => event === refusal);
-        assert.deepEqual(signingSteps(device.events.slice(sendFrom, refusalIndex + 1), channelId), SENT_STEPS);
-        // Node 1 was paid before the fulfil reached the device, so the LSP holds the preimage.
-        assert.equal((await node1.getInvoice(invoice.paymentHash)).status, "Paid", "node 1's invoice at the refusal");
-
-        // The unbalanced ledger closes the channel uncooperatively, with no close the device signs.
-        const leaving = await device.waitForForceClose(channelId);
-        t.diagnostic(
-            `the channel left ChannelReady ${leaving.at - refusedAt} ms after the refusal: ${JSON.stringify(leaving.channel.raw.state)}`,
-        );
-        await device.confirmForceClose(channelId);
-
-        // The sent TLC settles on chain only past the commitment delay, which this scenario never reaches.
-        const outcome = await node2.getPayment(payment.paymentHashHex, device.accessToken);
-        assert.deepEqual({ status: outcome.status, failedError: outcome.failedError }, { status: "Inflight", failedError: null });
-        const record = await device.sdk.getPayment(payment.paymentHashHex);
+        const sent = await device.waitForEvent(isPaymentSent(payment.paymentHashHex));
+        assert.equal(sent.feeShannons, estimate.feeShannons, "PAYMENT_SENT's fee, the estimate");
+        const sentRecord = {
+            paymentHashHex: payment.paymentHashHex,
+            direction: "send",
+            status: "completed",
+            amountShannons: OUTBOUND_AMOUNT_SHANNONS.toString(),
+            invoice: invoice.invoiceAddress,
+            description: "outbound payment",
+            maxFeeShannons: estimate.feeShannons,
+            feeShannons: estimate.feeShannons,
+            failedReason: null,
+            createdAtMs: 0,
+            settledAtMs: 0,
+        };
+        assert.deepEqual(untimedRecord(sent.payment), sentRecord, "PAYMENT_SENT's record");
+        assert.deepEqual(await device.sdk.getPayment(payment.paymentHashHex), sent.payment, "the history's record, the event's");
+        const sentSteps = await device.waitForSigningSteps(channelId, sendFrom, SENT_STEPS.length);
+        t.diagnostic(`the payment sent's steps, ms from the first: ${device.signingStepTimes(channelId, sendFrom)}`);
+        assert.deepEqual(sentSteps, SENT_STEPS);
+        assert.deepEqual(device.signingRecords(channelId, "refused"), [], "no request refused");
+        assert.equal((await node2.getPayment(payment.paymentHashHex, device.accessToken)).status, "Success");
+        assert.equal((await node1.getInvoice(invoice.paymentHash)).status, "Paid", "node 1's invoice");
+        const receiveFrom = device.events.length;
         assert.deepEqual(
-            untimedRecord(record),
+            device.events
+                .slice(sendFrom, receiveFrom)
+                .filter(({ event }) => event.type.startsWith("PAYMENT_"))
+                .map(({ event }) => event.type),
+            ["PAYMENT_SENT"],
+            "the refused sends announce nothing",
+        );
+
+        const received = await device.sdk.createInvoice(INVOICE_AMOUNT_SHANNONS, { description: "after the payment sent" });
+        await node1.sendPayment(received.invoice);
+        const receivedEvent = await device.waitForPaymentReceived(received.paymentHashHex);
+        assert.deepEqual(
+            untimedRecord(receivedEvent.payment),
             {
-                paymentHashHex: payment.paymentHashHex,
-                direction: "send",
-                status: "pending",
-                amountShannons: OUTBOUND_AMOUNT_SHANNONS.toString(),
-                invoice: invoice.invoiceAddress,
-                description: "outbound payment",
-                maxFeeShannons: estimate.feeShannons,
-                feeShannons: null,
+                paymentHashHex: received.paymentHashHex,
+                direction: "receive",
+                status: "completed",
+                amountShannons: INVOICE_AMOUNT_SHANNONS,
+                invoice: received.invoice,
+                description: "after the payment sent",
+                maxFeeShannons: null,
+                feeShannons: "0",
                 failedReason: null,
                 createdAtMs: 0,
-                settledAtMs: null,
+                settledAtMs: 0,
             },
-            "the retry put the refused send back to pending",
+            "PAYMENT_RECEIVED's record",
         );
-        const history = await device.sdk.listPayments();
+        const pendingEvent = device.events
+            .slice(receiveFrom)
+            .map(({ event }) => event)
+            .find(isSdkEvent("PAYMENT_PENDING", (event) => event.paymentHashHex === received.paymentHashHex));
         assert.deepEqual(
-            history.map(({ paymentHashHex, status }) => ({ paymentHashHex, status })),
-            [
-                { paymentHashHex: payment.paymentHashHex, status: "pending" },
-                { paymentHashHex: `0x${bareLowerHex(unaffordable.paymentHash)}`, status: "failed" },
-            ],
+            untimedRecord(pendingEvent?.payment ?? null),
+            { ...untimedRecord(receivedEvent.payment), status: "pending", feeShannons: null, settledAtMs: null },
+            "PAYMENT_PENDING's record",
+        );
+        assert.equal(pendingEvent?.payment.createdAtMs, receivedEvent.payment.createdAtMs, "the receive keeps its arrival time");
+        assert.deepEqual(
+            (await device.sdk.listPayments()).map(untimedRecord),
+            [untimedRecord(receivedEvent.payment), sentRecord, overdraftRecord],
             "the history, newest first",
         );
-        const paymentEvents = device.events
-            .slice(sendFrom)
-            .filter(({ event }) => event.type.startsWith("PAYMENT_"))
-            .map(({ event }) => event);
-        assert.deepEqual(paymentEvents, [], "no payment event while the payment is unresolved");
+        await node1.waitForPaymentStatus(received.paymentHashHex, "Success");
+        const receivedSteps = await device.waitForSigningSteps(channelId, receiveFrom, RECEIVED_STEPS.length);
+        t.diagnostic(`the payment received's steps, ms from the first: ${device.signingStepTimes(channelId, receiveFrom)}`);
+        assert.deepEqual(receivedSteps, RECEIVED_STEPS);
+        assert.deepEqual(device.signingRecords(channelId, "refused"), [], "no request refused");
+        assert.equal((await device.fiberChannel(channelId))?.stateName, CHANNEL_READY_STATE, "the channel after both payments");
     } finally {
         t.diagnostic(`events: ${device.describeEvents()}`);
         await device.close();

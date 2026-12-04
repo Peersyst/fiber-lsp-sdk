@@ -3,7 +3,7 @@ import type { Invoice } from "../../invoice";
 import { findInvoiceAttribute } from "../../invoice";
 
 /**
- * Computes when an invoice expires as fiber's `is_expired` counts it (`fiber-types/src/invoice.rs:865-878`): timestamp plus expiry.
+ * Computes when an invoice expires as fiber's `is_expired` counts it (`fiber-types/src/invoice.rs:880-893`): timestamp plus expiry.
  * @param invoice The decoded invoice.
  * @returns Milliseconds since the epoch, or `null` when the invoice never expires.
  */

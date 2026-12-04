@@ -18,10 +18,10 @@ use serde_json::{json, Value};
 
 use crate::{packed_script, ScriptVector, FIBER_REF};
 
-// Literals at crates/fiber-types/src/invoice.rs:144-154.
+// Literals at crates/fiber-types/src/invoice.rs:150,163.
 const SIGNATURE_U5_SIZE: usize = 104;
 const MAX_INVOICE_DATA_LENGTH: usize = 16 * 1024;
-// The coder's precision, crates/fiber-types/src/invoice.rs:161,177.
+// The coder's precision, crates/fiber-types/src/invoice.rs:173,189.
 const CODER_PRECISION: u64 = 48;
 
 const PAYEE_SECRET_KEY: [u8; 32] = [0x11; 32];
@@ -101,7 +101,7 @@ struct VariantCase {
     error: Option<String>,
 }
 
-// fiber's coder, ported verbatim from crates/fiber-types/src/invoice.rs:158-199.
+// fiber's coder, ported verbatim from crates/fiber-types/src/invoice.rs:170-211.
 
 fn ar_encompress(data: &[u8]) -> Vec<u8> {
     let mut model = Model::builder().num_bits(8).eof(EOFKind::EndAddOne).build();
@@ -150,12 +150,12 @@ fn u5s(values: &[u8]) -> Vec<bech32::u5> {
     values.iter().map(|value| bech32::u5::try_from_u8(*value).unwrap()).collect()
 }
 
-/// The digest fiber signs over a human-readable part and a compressed stream (`invoice.rs:687-692`).
+/// The digest fiber signs over a human-readable part and a compressed stream (`invoice.rs:713-718`).
 fn digest_of(hrp: &str, compressed: &[u8]) -> [u8; 32] {
     sha256(construct_invoice_preimage(hrp.as_bytes(), &groups(compressed)))
 }
 
-/// `r || s || recovery id`, the 65 bytes fiber writes as 104 groups (`invoice.rs:487-499`).
+/// `r || s || recovery id`, the 65 bytes fiber writes as 104 groups (`invoice.rs:499-511`).
 fn signature_bytes(signature: &RecoverableSignature) -> Vec<u8> {
     let (recovery_id, compact) = signature.serialize_compact();
     [compact.as_slice(), &[i32::from(recovery_id) as u8]].concat()
@@ -432,7 +432,7 @@ fn invoices() -> Vec<InvoiceCase> {
             vec![
                 Attribute::Description("coffee".to_string()),
                 Attribute::ExpiryTime(Duration::from_secs(3600)),
-                // The hint sets the trampoline feature, then pushes itself (invoice_impl.rs:103-106, rpc/invoice.rs:379-381).
+                // The hint sets the trampoline feature, then pushes itself (invoice_impl.rs:103-106, rpc/invoice.rs:446-448).
                 Attribute::Feature(trampoline_feature()),
                 Attribute::TrampolineRouteHint(hint),
                 Attribute::FinalHtlcMinimumExpiryDelta(9_600_000),
@@ -613,7 +613,7 @@ fn coder() -> CoderVectors {
     CoderVectors { compress, decompress }
 }
 
-// UTF-8 as fiber reads it (`String::from_utf8`, invoice.rs:1078,1097).
+// UTF-8 as fiber reads it (`String::from_utf8`, invoice.rs:1126,1145).
 
 fn utf8() -> Vec<Utf8Case> {
     let cases: Vec<(&str, Vec<u8>)> = vec![

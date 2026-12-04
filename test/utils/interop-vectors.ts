@@ -1,8 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { NONCE_CONTEXTS } from "../../src/derivation/derivation.constants";
-import type { NonceContext } from "../../src/derivation/derivation.types";
 import type { SigningSettlement } from "../../src/digest/digest.types";
 import { asArray, asBoolean, asNullable, asNumber, asRecord, asString, asStringFields } from "./json-shape";
 import type { SigningDeviceVector, SigningKeyRole, SigningPeerVector } from "./signing-vectors";
@@ -16,7 +14,7 @@ export const CHANNEL_KEY_FIELDS = [
     "tlc_base_pubkey",
 ] as const;
 
-export const COMMITMENT_FIELDS = ["secret", "point", "tlc_privkey", "tlc_pubkey", "musig2_nonce_seckey"] as const;
+export const COMMITMENT_FIELDS = ["secret", "point", "tlc_privkey", "tlc_pubkey"] as const;
 
 export const MUSIG_FIELDS = ["remote_seckey", "remote_pubkey", "remote_pubnonce", "message"] as const;
 
@@ -42,8 +40,6 @@ export type TenantRegistryVector = Record<(typeof TENANT_REGISTRY_FIELDS)[number
 
 export type HashVector = { label: string; chunks: string[]; digest: string };
 
-export type NonceSeedVector = { commitment_number: number; context: NonceContext; seed: string };
-
 export type MasterSeedVector = { account_index: number; path: string; master_seed: string };
 
 export type ScriptVector = { code_hash: string; hash_type: string; args: string };
@@ -64,7 +60,6 @@ export type TlcVector = {
 export type CommitmentCaseVector = {
     name: string;
     for_remote: boolean;
-    lock_layout: string;
     funding_out_point: OutPointVector;
     commitment_number: number;
     delay_epoch: string;
@@ -110,7 +105,6 @@ export type ShutdownCaseVector = {
 export type RevocationCaseVector = {
     name: string;
     for_remote: boolean;
-    lock_layout: string;
     revoked_commitment_number: number;
     payout_script: ScriptVector;
     delay_epoch: string;
@@ -141,7 +135,7 @@ export type AnnouncementCaseVector = {
 export type ReserveCaseVector = {
     name: string;
     shutdown_script: ScriptVector;
-    reserved: { legacy: string; full_payment_hash: string };
+    reserved: string;
 };
 
 export type DigestVectors = {
@@ -175,7 +169,7 @@ export type Vectors = {
         master_seed: string;
         wallet_identity_key: string;
         channel_seeds: { channel_index: number; seed: string }[];
-        channel: { channel_index: number; seed: string; channel_keys: ChannelKeysVector; nonce_seeds: NonceSeedVector[] };
+        channel: { channel_index: number; seed: string; channel_keys: ChannelKeysVector };
     };
     musig: MusigVector;
     digest: DigestVectors;
@@ -303,7 +297,6 @@ function asDigestVectors(value: unknown): DigestVectors {
                 settlement: asSettlement(record.settlement, `${path}.settlement`),
                 ...asStringFields(record, path, [
                     "name",
-                    "lock_layout",
                     "delay_epoch",
                     "fee_rate",
                     "to_local",
@@ -355,7 +348,6 @@ function asDigestVectors(value: unknown): DigestVectors {
                 udt_type_script: asNullable(record.udt_type_script, `${path}.udt_type_script`, asScript),
                 ...asStringFields(record, path, [
                     "name",
-                    "lock_layout",
                     "delay_epoch",
                     "fee_rate",
                     "to_local",
@@ -387,8 +379,7 @@ function asDigestVectors(value: unknown): DigestVectors {
             const record = asRecord(entry, path);
             return {
                 shutdown_script: asScript(record.shutdown_script, `${path}.shutdown_script`),
-                reserved: asStringFields(record.reserved, `${path}.reserved`, ["legacy", "full_payment_hash"] as const),
-                ...asStringFields(record, path, ["name"] as const),
+                ...asStringFields(record, path, ["name", "reserved"] as const),
             };
         }),
     };
@@ -411,13 +402,6 @@ function asFundingLockVector(value: unknown): FundingLockVector {
         lock: asScript(root.lock, "funding_lock.lock"),
         ...asStringFields(root, "funding_lock", ["aggregated_pubkey", "channel_id"] as const),
     };
-}
-
-function asNonceContext(value: unknown, path: string): NonceContext {
-    const raw = asString(value, path);
-    const context = NONCE_CONTEXTS.find((known) => known === raw);
-    if (context === undefined) throw new Error(`${path} is not a known nonce context: ${raw}`);
-    return context;
 }
 
 export function parseVectors(value: unknown): Vectors {
@@ -471,15 +455,6 @@ export function parseVectors(value: unknown): Vectors {
                 channel_index: asNumber(sdkChannel.channel_index, "sdk_scheme.channel.channel_index"),
                 seed: asString(sdkChannel.seed, "sdk_scheme.channel.seed"),
                 channel_keys: asStringFields(sdkChannel.channel_keys, "sdk_scheme.channel.channel_keys", CHANNEL_KEY_FIELDS),
-                nonce_seeds: asArray(sdkChannel.nonce_seeds, "sdk_scheme.channel.nonce_seeds").map((entry, index) => {
-                    const path = `sdk_scheme.channel.nonce_seeds[${index}]`;
-                    const record = asRecord(entry, path);
-                    return {
-                        commitment_number: asNumber(record.commitment_number, `${path}.commitment_number`),
-                        context: asNonceContext(record.context, `${path}.context`),
-                        seed: asString(record.seed, `${path}.seed`),
-                    };
-                }),
             },
         },
         musig: asStringFields(root.musig, "musig", MUSIG_FIELDS),

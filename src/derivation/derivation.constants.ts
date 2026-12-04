@@ -28,7 +28,7 @@ export const MAX_ACCOUNT_INDEX = 2 ** 31 - 1;
 export const DERIVATION_SCHEME_VERSION = 1;
 
 /**
- * The commitment secret chain reads only the low 48 bits; above this a secret and its nonce repeat.
+ * The commitment secret chain reads only the low 48 bits; above this two numbers share a secret.
  */
 export const MAX_COMMITMENT_NUMBER = 2 ** 48 - 1;
 
@@ -41,8 +41,3 @@ export const MAX_CHANNEL_INDEX = Number.MAX_SAFE_INTEGER;
  * Beyond this, two indices format to the same preimage string.
  */
 export const MAX_INVOICE_INDEX = MAX_CHANNEL_INDEX;
-
-/**
- * A cooperative close signs in the `COMMITMENT` slot of its number: fiber's nonce purposes have no close of their own.
- */
-export const NONCE_CONTEXTS = ["COMMITMENT", "REVOKE", "ANNOUNCEMENT"] as const;

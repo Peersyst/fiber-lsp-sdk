@@ -1,13 +1,11 @@
 import type { CellOutput, Transaction } from "../common";
-import type { NonceContext } from "../derivation";
 import type { SigningSettlement } from "../digest";
-import type { NonceCounter, SignSlotRef, WatchtowerSpendRequest } from "../policy";
+import type { WatchtowerKeyPurpose } from "../policy";
 import type { BareHexWire, HexWire, TlcHashAlgorithmWire, TransactionWire, UintHexWire } from "../wire";
 import type {
+    CHANNEL_NONCE_PURPOSES,
     CHANNEL_SIGNING_CONTENT_KINDS,
     CHANNEL_SIGNING_TRANSITIONS,
-    COMMITMENT_COUNTERS,
-    NONCE_PURPOSE_CONTEXTS,
     SIGNABLE_CONTENT_KINDS,
 } from "./protocol.constants";
 
@@ -15,9 +13,9 @@ export type ChannelSigningTransition = (typeof CHANNEL_SIGNING_TRANSITIONS)[numb
 
 export type ChannelSigningContentKind = (typeof CHANNEL_SIGNING_CONTENT_KINDS)[number];
 
-export type NoncePurposeWire = keyof typeof NONCE_PURPOSE_CONTEXTS;
+export type NoncePurposeWire = keyof typeof CHANNEL_NONCE_PURPOSES;
 
-export type CommitmentCounterWire = keyof typeof COMMITMENT_COUNTERS;
+export type ChannelNoncePurpose = (typeof CHANNEL_NONCE_PURPOSES)[NoncePurposeWire];
 
 export type SignableContentTypeWire = keyof typeof SIGNABLE_CONTENT_KINDS;
 
@@ -37,9 +35,18 @@ export type SignableContentWire =
       }
     | { type: "ChannelAnnouncement"; unsigned_announcement: HexWire };
 
+export type V2NonceBindingWire = { channel_id: HexWire; owner: BareHexWire; public_nonce: HexWire };
+
 export type Musig2SigningContentWire = {
+    /**
+     * Fiber types it `Option`, and its signer refuses a request without one.
+     */
+    v2: V2NonceBindingWire | null;
     slot: NonceSlotWire;
-    commitment_counter: CommitmentCounterWire | null;
+    /**
+     * Always `null` since the nonces are bound by `v2`.
+     */
+    commitment_counter: null;
     key_agg_ctx: HexWire;
     agg_nonce: HexWire;
     content: SignableContentWire;
@@ -83,8 +90,15 @@ export type ChannelSigningStatusWire =
       };
 
 export type ChannelSigningRule = {
-    context: NonceContext;
-    counter: NonceCounter | null;
+    purpose: ChannelNoncePurpose;
+    /**
+     * The one number fiber allocates the purpose at, or `null` where the slot carries the owner's commitment number.
+     */
+    slotNumber: 0 | null;
+    /**
+     * Whose funding key owns the commitment the nonce is allocated for: the device's, or the peer's.
+     */
+    bindingOwner: "local" | "remote";
     contentKind: ChannelSigningContentKind;
     /**
      * The `for_remote` the settlement must carry, or `null` where the request carries none.
@@ -92,9 +106,13 @@ export type ChannelSigningRule = {
     settlementForRemote: boolean | null;
     peerPartialSignature: boolean;
     /**
-     * Whether the answer carries the material of the next commitment number.
+     * Whether the node requires the answer to carry fresh material: at least one nonce.
      */
     nextMaterial: boolean;
+    /**
+     * Whether that material must also carry the commitment points of `slot + 1` and `slot + 2`.
+     */
+    commitmentPoints: boolean;
 };
 
 export type ChannelSigningContent =
@@ -131,15 +149,29 @@ export type SigningSessionEvidence = {
     peerPartialSignature: Uint8Array | null;
 };
 
+export type ChannelNonceSlot = { purpose: ChannelNoncePurpose; commitmentNumber: number };
+
+/**
+ * The fresh nonce a request is signed with, named by the node.
+ */
+export type ChannelNonceBinding = {
+    /**
+     * Wire hex.
+     */
+    channelId: string;
+    /**
+     * The funding key of the commitment's owner, not necessarily the signer's.
+     */
+    owner: Uint8Array;
+    publicNonce: Uint8Array;
+};
+
 export type ChannelSigningRequest = {
     kind: "required";
     requestId: Uint8Array;
     transition: ChannelSigningTransition;
-    slot: SignSlotRef;
-    /**
-     * `null` only for the announcement.
-     */
-    counter: NonceCounter | null;
+    binding: ChannelNonceBinding;
+    slot: ChannelNonceSlot;
     /**
      * In the order `key_agg_ctx` aggregated them.
      */
@@ -163,8 +195,34 @@ export type OnchainKeyPurposeWire = { type: "Settlement" } | { type: "Tlc"; comm
 export type OnchainSigningContentWire = { key_purpose: OnchainKeyPurposeWire; transaction: TransactionWire };
 
 export type WatchtowerSigningStatusWire =
-    { type: "NoSignatureRequired" } | { type: "SignatureRequired"; request_id: HexWire; content: OnchainSigningContentWire };
+    | { type: "NoSignatureRequired" }
+    | {
+          type: "ExternalFundingRequired";
+          request_id: HexWire;
+          content: OnchainSigningContentWire;
+          expires_at_ms: UintHexWire;
+          /**
+           * Fiber leaves it out when it has none, never writing `null`.
+           */
+          required_expiry_since?: UintHexWire;
+      }
+    | { type: "Backoff"; retry_after_ms: UintHexWire; consecutive_expired_requests: UintHexWire };
 
-export type WatchtowerSigningRequest = WatchtowerSpendRequest & { kind: "required" };
+export type WatchtowerSigningRequest = {
+    kind: "required";
+    requestId: Uint8Array;
+    purpose: WatchtowerKeyPurpose;
+    /**
+     * The unfunded template: input 0, the settlement outputs and witness 0, the unlock's placeholder.
+     */
+    transaction: Transaction;
+    expiresAtMs: bigint;
+    /**
+     * The absolute `since` a funding input of a TLC timeout must carry; every timeout carries one, null otherwise.
+     */
+    requiredExpirySince: bigint | null;
+};
 
-export type WatchtowerSigningStatus = { kind: "none" } | WatchtowerSigningRequest;
+export type WatchtowerBackoff = { kind: "backoff"; retryAfterMs: bigint; consecutiveExpiredRequests: number };
+
+export type WatchtowerSigningStatus = { kind: "none" } | WatchtowerSigningRequest | WatchtowerBackoff;

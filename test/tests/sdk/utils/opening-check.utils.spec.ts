@@ -45,8 +45,8 @@ const REQUEST: SdkOpeningRequest = {
     fundingLock: { codeHash: hexToBytes(TESTNET_FUNDING_LOCK_CODE_HASH), hashType: "type" },
 };
 
-// The RPC vector's opening, over the keys and scripts above: 720 CKB funded, 285 CKB from the peer, both reserves 100 CKB
-// under the full payment hash layout, and a change output for each party.
+// The RPC vector's opening, over the keys and scripts above: 720 CKB funded, 285 CKB from the peer, both reserves 100 CKB,
+// and a change output for each party.
 const ANSWER: OpenTenantChannelResult = {
     channelId: CHANNEL_ID,
     unsignedFundingTx: {
@@ -129,30 +129,18 @@ describe("checkTenantOpening", () => {
         expect(pins).toStrictEqual(PINS);
     });
 
-    it("accepts both reserves under the legacy layout, the liquid capacity growing by both differences", () => {
-        const answer = withFields(ANSWER, [
-            ["openingContext.localReservedCkbShannons", "9900000000"],
-            ["openingContext.remoteReservedCkbShannons", "9900000000"],
-        ]);
-        expect(checkTenantOpening(REQUEST, answer)).toStrictEqual({
-            terms: { ...PINS.terms, remoteReservedCkbShannons: "9900000000", liquidCapacityShannons: "80700000000" },
-            fundingCapacityShannons: "100500000000",
-        });
-    });
-
-    it("accepts one reserve under either layout when a script's args are as long as both layouts' lock args, pinning each side's own", () => {
-        const longLock = { ...PEER_LOCK, args: new Uint8Array(58).fill(0x8f) };
-        // 8 + 32 + 1 + 58 bytes, then the shutdown fee: one value under both layouts.
+    it("pins the peer's reserve over a shutdown script whose args are longer than the commitment lock's", () => {
+        const longLock = { ...PEER_LOCK, args: new Uint8Array(59).fill(0x8f) };
+        // 8 + 32 + 1 + 59 bytes, then the shutdown fee.
         const answer = withFields(ANSWER, [
             ["openingContext.remoteShutdownScript", longLock],
-            ["openingContext.localReservedCkbShannons", "9900000000"],
-            ["openingContext.remoteReservedCkbShannons", "10000000000"],
+            ["openingContext.remoteReservedCkbShannons", "10100000000"],
         ]);
         expect(checkTenantOpening(REQUEST, answer)).toStrictEqual({
             terms: {
                 ...PINS.terms,
-                remoteReservedCkbShannons: "10000000000",
-                liquidCapacityShannons: "80600000000",
+                remoteReservedCkbShannons: "10100000000",
+                liquidCapacityShannons: "80400000000",
                 remoteCloseScript: longLock,
             },
             fundingCapacityShannons: "100500000000",
@@ -160,23 +148,17 @@ describe("checkTenantOpening", () => {
     });
 
     it.each([
-        ["legacy", "9900000000", "80600000000"],
-        ["full payment hash", "10000000000", "80500000000"],
-    ])(
-        "accepts the peer's reserve under the %s layout when the user's lock args are as long as both layouts' lock args",
-        (_, reserve, liquid) => {
-            // 8 + 32 + 1 + 58 bytes, then the shutdown fee: the device's reserve is one value under both layouts.
-            const request = { ...REQUEST, userLock: { ...USER_LOCK, args: new Uint8Array(58).fill(0x8d) } };
-            const answer = withFields(ANSWER, [
-                ["openingContext.localReservedCkbShannons", "10000000000"],
-                ["openingContext.remoteReservedCkbShannons", reserve],
-            ]);
-            expect(checkTenantOpening(request, answer)).toStrictEqual({
-                terms: { ...PINS.terms, remoteReservedCkbShannons: reserve, liquidCapacityShannons: liquid },
-                fundingCapacityShannons: "100500000000",
-            });
-        },
-    );
+        ["as long as the commitment lock's", 58, "10000000000", "80500000000"],
+        ["a byte longer than the commitment lock's", 59, "10100000000", "80400000000"],
+    ])("holds the device's reserve to its lock when the lock's args are %s", (_, argsLength, reserve, liquid) => {
+        // 8 + 32 + 1 bytes and the args, at no fewer than 58, then the shutdown fee.
+        const request = { ...REQUEST, userLock: { ...USER_LOCK, args: new Uint8Array(argsLength).fill(0x8d) } };
+        const answer = withFields(ANSWER, [["openingContext.localReservedCkbShannons", reserve]]);
+        expect(checkTenantOpening(request, answer)).toStrictEqual({
+            terms: { ...PINS.terms, liquidCapacityShannons: liquid },
+            fundingCapacityShannons: "100500000000",
+        });
+    });
 
     it("accepts a peer that brings exactly its reserve", () => {
         const answer = withFields(ANSWER, [
@@ -290,7 +272,7 @@ describe("checkTenantOpening", () => {
                 [["openingContext.localReservedCkbShannons", "9999999999"]],
                 openingRejected(
                     "openingContext.localReservedCkbShannons",
-                    "9999999999 is not the device's reserve over its lock under either layout",
+                    "9999999999 is not the device's reserve over its lock, 10000000000",
                 ),
             ],
             [
@@ -298,23 +280,20 @@ describe("checkTenantOpening", () => {
                 [["openingContext.localReservedCkbShannons", "10000000001"]],
                 openingRejected(
                     "openingContext.localReservedCkbShannons",
-                    "10000000001 is not the device's reserve over its lock under either layout",
+                    "10000000001 is not the device's reserve over its lock, 10000000000",
                 ),
             ],
             [
                 "a local reserve of nothing",
                 [["openingContext.localReservedCkbShannons", "0"]],
-                openingRejected(
-                    "openingContext.localReservedCkbShannons",
-                    "0 is not the device's reserve over its lock under either layout",
-                ),
+                openingRejected("openingContext.localReservedCkbShannons", "0 is not the device's reserve over its lock, 10000000000"),
             ],
             [
                 "a remote reserve one below the peer's",
                 [["openingContext.remoteReservedCkbShannons", "9999999999"]],
                 openingRejected(
                     "openingContext.remoteReservedCkbShannons",
-                    "9999999999 is not the peer's reserve over its shutdown script under the device's layout",
+                    "9999999999 is not the peer's reserve over its shutdown script, 10000000000",
                 ),
             ],
             [
@@ -322,23 +301,23 @@ describe("checkTenantOpening", () => {
                 [["openingContext.remoteReservedCkbShannons", "10000000001"]],
                 openingRejected(
                     "openingContext.remoteReservedCkbShannons",
-                    "10000000001 is not the peer's reserve over its shutdown script under the device's layout",
+                    "10000000001 is not the peer's reserve over its shutdown script, 10000000000",
                 ),
             ],
             [
-                "a legacy local reserve with a full payment hash remote one",
+                "a local reserve over 57 bytes of args, fewer than the commitment lock's 58",
                 [["openingContext.localReservedCkbShannons", "9900000000"]],
                 openingRejected(
-                    "openingContext.remoteReservedCkbShannons",
-                    "10000000000 is not the peer's reserve over its shutdown script under the device's layout",
+                    "openingContext.localReservedCkbShannons",
+                    "9900000000 is not the device's reserve over its lock, 10000000000",
                 ),
             ],
             [
-                "a full payment hash local reserve with a legacy remote one",
+                "a remote reserve over 57 bytes of args, fewer than the commitment lock's 58",
                 [["openingContext.remoteReservedCkbShannons", "9900000000"]],
                 openingRejected(
                     "openingContext.remoteReservedCkbShannons",
-                    "9900000000 is not the peer's reserve over its shutdown script under the device's layout",
+                    "9900000000 is not the peer's reserve over its shutdown script, 10000000000",
                 ),
             ],
             [

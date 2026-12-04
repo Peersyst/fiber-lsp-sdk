@@ -165,3 +165,13 @@ export function decodeNull(field: WireField): void {
 export function decodeOrNull<Value>(field: WireField, read: (field: WireField) => Value): Value | null {
     return field.value === null ? null : read(field);
 }
+
+/**
+ * Reads a field with a reader, or as an absent member; an explicit `null` is refused, as the reader refuses it.
+ * @param field Field to read.
+ * @param read Reader of the value when it is present.
+ * @returns The value, or `null` when the member is absent.
+ */
+export function decodeOrAbsent<Value>(field: WireField, read: (field: WireField) => Value): Value | null {
+    return field.value === undefined ? null : read(field);
+}

@@ -2,27 +2,37 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { Script } from "../../../src/common";
 import { blake160, moleculeScript } from "../../../src/common";
 import { computeTxMessage, readCommitmentLockSettlementHash } from "../../../src/digest";
-import type { ChannelPolicyRecord, NonceReuseMode, PolicyView } from "../../../src/policy";
+import type { ChannelPolicyRecord, PolicyView } from "../../../src/policy";
 import { CHANNEL_RECORD_KEY_PREFIX, POLICY_VIEWS } from "../../../src/policy";
-import type { SubmitChannelSignatureParams } from "../../../src/rpc";
+import type { NextChannelSignerMaterial, SubmitChannelSignatureParams } from "../../../src/rpc";
 import { FiberRpcClient, RpcError } from "../../../src/rpc";
-import { buildNextMaterial, getPublicNonce } from "../../../src/signer";
+import type { SdkEvent, SdkSignFundingInputs } from "../../../src/sdk";
+import { FiberLspSdk } from "../../../src/sdk";
+import { getPublicNonce } from "../../../src/signer";
 import { decodeMoleculeCellOutput } from "../../../src/wire";
+import { TimerMock } from "../../mocks/common";
 import { InMemorySignerStorage } from "../../mocks/policy";
+import { RandomBytesMock } from "../../mocks/signer";
+import { flush } from "../../utils/flush";
+import { rejection } from "../../utils/rejection";
 import { signingDeviceKeys } from "../../utils/signing-channel";
-import { forgetSecondSession } from "../../utils/nonce-cap-bypass";
 import { loadSigningVectors } from "../../utils/signing-vectors";
+import { writes } from "../../utils/stored-records";
 import type { TenantDevice, TenantFlow } from "../../utils/tenant-flow";
 import {
     CHANNEL,
     CHANNEL_ID,
-    CHANNEL_INDEX,
+    FUNDED,
+    LSP_PUBKEY,
     OTHER_CHANNEL_ID,
     TENANT_NODE_URL,
     methods,
+    negotiateChannel,
     openChannel,
     post,
     recordOf,
+    settleOpening,
+    signFundingInputs,
     start,
     tenantDevice,
     tenantNode,
@@ -30,8 +40,6 @@ import {
     ticks,
 } from "../../utils/tenant-flow";
 import type { InMemoryTenantNode, TenantNodePayment } from "../../utils/tenant-node";
-import { writes } from "../../utils/stored-records";
-import { rejection } from "../../utils/rejection";
 
 const vectors = loadSigningVectors();
 const SIGNED_TICK = ["get_channel_signing_status", "submit_channel_signature"];
@@ -66,21 +74,40 @@ const SENT_AGAIN_BUDGET = "900000000";
 // The bound 20 bytes of SENT's hash, another tail.
 const SENT_TWIN_HASH = "b570807ecd66dbcebb2947e7406032a30e8cf3aa0000000000000000000000ff";
 
-function device(node: InMemoryTenantNode, nonceReuse: NonceReuseMode, storage: InMemorySignerStorage): TenantDevice {
-    return tenantDevice(node, { policy: { nonceReuse }, watchtower: false, storage });
+// What the node holds of the device's nonces once the open is signed: the opening's 67 and the two answers', less the three
+// allocated to the open's commitments and the device's next one.
+const OPENED_POOL = 66;
+
+function device(node: InMemoryTenantNode, storage: InMemorySignerStorage, random = new RandomBytesMock()): TenantDevice {
+    return tenantDevice(node, { policy: {}, watchtower: false, storage, random });
 }
 
-function flow(nonceReuse: NonceReuseMode): TenantFlow {
+function flow(): TenantFlow {
     const node = tenantNode();
-    return { node, device: device(node, nonceReuse, new InMemorySignerStorage()) };
+    return { node, device: device(node, new InMemorySignerStorage()) };
 }
 
-async function openedUnderAllow(): Promise<TenantFlow> {
-    const h = flow("allow");
-    await openChannel(h, "CompleteReceivedCommitment");
+async function opened(): Promise<TenantFlow> {
+    const h = flow();
+    await openChannel(h);
     await start(h.device);
     await tick(h.device);
     return h;
+}
+
+async function received(h: TenantFlow, payment: TenantNodePayment): Promise<void> {
+    h.node.receivePayment(payment);
+    await tick(h.device, 4);
+    h.node.fulfil(payment.paymentHash);
+    await tick(h.device, 4);
+}
+
+async function sent(h: TenantFlow, payment: TenantNodePayment, budget: string): Promise<void> {
+    await h.device.policy.recordDebitIntent(payment.paymentHash, budget);
+    h.node.sendPayment(payment);
+    await tick(h.device, 4);
+    h.node.fulfil(payment.paymentHash);
+    await tick(h.device, 4);
 }
 
 function signings(h: TenantFlow, device = h.device): string[] {
@@ -94,7 +121,7 @@ function signings(h: TenantFlow, device = h.device): string[] {
     });
 }
 
-function requests(h: TenantFlow): string[] {
+function requests(h: Pick<TenantFlow, "node">): string[] {
     return h.node.served.map((request) => `${request.transition} ${request.slot} ${request.answers.join("+") || "unanswered"}`);
 }
 
@@ -108,6 +135,24 @@ function messageOf(h: TenantFlow, index: number): string {
     const request = h.node.served[index];
     if (request === undefined) throw new Error(`the node served no request ${index}`);
     return request.message;
+}
+
+function publicNonceOf(h: Pick<TenantFlow, "node">, index: number): string {
+    const request = h.node.served[index];
+    if (request === undefined) throw new Error(`the node served no request ${index}`);
+    return request.publicNonce;
+}
+
+// No two requests the node served name one nonce, and the device holds every nonce the node does, pooled or allocated.
+async function expectNoncesOnce(h: TenantFlow): Promise<void> {
+    const named = h.node.served.map(({ publicNonce }) => publicNonce);
+    expect(new Set(named).size).toBe(named.length);
+    const record = await recordOf(h.device);
+    const { pool, allocated } = h.node.published;
+    expect(record.nonces).toHaveLength(pool + allocated.length);
+    expect(record.nonces.filter(({ boundContent }) => boundContent !== null)).toHaveLength(
+        h.node.served.filter(({ answers }) => answers.includes("Applied")).length,
+    );
 }
 
 // Each view's last commitment, once its kept cell is the one the kept message signs.
@@ -140,12 +185,12 @@ function signedCommitmentsOf(record: ChannelPolicyRecord): Partial<Record<Policy
 
 async function expectRefused(h: TenantFlow, served: string, refusal: string): Promise<void> {
     const before = await recordOf(h.device);
-    const sent = h.node.calls.length;
+    const sentCalls = h.node.calls.length;
     h.device.storage.ops.length = 0;
     const told = signings(h).length;
     await tick(h.device, 2);
     expect(writes(h.device.storage)).toEqual([]);
-    expect(h.node.calls.slice(sent).map((call) => call.method)).toEqual(ticks(UNSIGNED_TICK, 2));
+    expect(h.node.calls.slice(sentCalls).map((call) => call.method)).toEqual(ticks(UNSIGNED_TICK, 2));
     expect(requests(h).at(-1)).toBe(`${served} unanswered`);
     expect(signings(h).slice(told)).toEqual([`${served} ${refusal}`]);
     expect(await recordOf(h.device)).toEqual(before);
@@ -153,96 +198,77 @@ async function expectRefused(h: TenantFlow, served: string, refusal: string): Pr
 
 describe("the signing step over the tenant node", () => {
     describe("the open", () => {
-        it("signs the received commitment, then the sent one on the same slot as a warned second session, and goes idle", async () => {
-            const h = await openedUnderAllow();
+        it("completes the peer's commitment_signed, then signs the device's own, both on number 1 on nonces of their own, and goes idle", async () => {
+            const h = await opened();
             await tick(h.device);
             expect(methods(h)).toEqual([...ticks(SIGNED_TICK, 2), ...UNSIGNED_TICK]);
             expect(requests(h)).toEqual(["CompleteReceivedCommitment Commitment@1 Applied", "SendCommitmentSigned Commitment@1 Applied"]);
-            expect(signings(h)).toEqual(["CompleteReceivedCommitment Commitment@1 signed", "SendCommitmentSigned Commitment@1 warning"]);
+            expect(h.node.served.map(({ owner }) => owner)).toEqual(["device", "peer"]);
+            expect(signings(h)).toEqual(["CompleteReceivedCommitment Commitment@1 signed", "SendCommitmentSigned Commitment@1 signed"]);
             expect(h.node.counters).toEqual({ local: 2, remote: 2 });
             expect(h.node.published).toEqual({
-                nonces: ["Commitment@0", "Commitment@1", "Commitment@2", "Revocation@2"],
-                points: [1, 2],
+                pool: OPENED_POOL,
+                allocated: ["Commitment@1 device", "Commitment@1 peer", "Commitment@2 device"],
+                points: [1, 2, 3],
             });
+            await expectNoncesOnce(h);
             const record = await recordOf(h.device);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 1 });
+            expect(record.lastSignedCommitmentNumbers).toEqual({});
             expect(signedCommitmentsOf(record)).toEqual({
                 local: { commitmentNumber: 1, txHash: messageOf(h, 0) },
                 remote: { commitmentNumber: 1, txHash: messageOf(h, 1) },
-            });
-            expect(Object.keys(record.nonceReuse)).toEqual(["COMMITMENT:1"]);
-            expect(record.revocations).toEqual([]);
-        });
-
-        it("signs the sent commitment first when fiber sends before the peer's arrives, the received one second", async () => {
-            const h = flow("allow");
-            await openChannel(h, "SendCommitmentSigned");
-            await start(h.device);
-            await tick(h.device);
-            expect(methods(h)).toEqual(ticks(SIGNED_TICK, 2));
-            expect(requests(h)).toEqual(["SendCommitmentSigned Commitment@1 Applied", "CompleteReceivedCommitment Commitment@1 Applied"]);
-            expect(signings(h)).toEqual(["SendCommitmentSigned Commitment@1 signed", "CompleteReceivedCommitment Commitment@1 warning"]);
-            expect(h.node.counters).toEqual({ local: 2, remote: 2 });
-            const record = await recordOf(h.device);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 1 });
-            expect(signedCommitmentsOf(record)).toEqual({
-                remote: { commitmentNumber: 1, txHash: messageOf(h, 0) },
-                local: { commitmentNumber: 1, txHash: messageOf(h, 1) },
             });
             expect(record.revocations).toEqual([]);
         });
     });
 
     describe("a payment received", () => {
-        it("signs both rounds under allow, warning on the four second sessions the lifecycle asks for", async () => {
-            const h = await openedUnderAllow();
-            h.node.receivePayment(RECEIVED);
-            await tick(h.device, 4);
-            h.node.fulfil(RECEIVED.paymentHash);
-            await tick(h.device, 4);
+        it("signs both rounds, each signature on a nonce no other request named, the pool at its size", async () => {
+            const h = await opened();
+            await received(h, RECEIVED);
             expect(methods(h)).toEqual(ticks(SIGNED_TICK, 10));
-            expect(requests(h)).toEqual([
-                "CompleteReceivedCommitment Commitment@1 Applied",
-                "SendCommitmentSigned Commitment@1 Applied",
+            expect(requests(h).slice(2)).toEqual([
                 "CompleteReceivedCommitment Commitment@2 Applied",
                 "SendRevokeAndAck Revocation@2 Applied",
                 "SendCommitmentSigned Commitment@2 Applied",
                 "CompleteReceivedRevokeAndAck Revocation@2 Applied",
                 "SendCommitmentSigned Commitment@3 Applied",
                 "CompleteReceivedRevokeAndAck Revocation@3 Applied",
-                "CompleteReceivedCommitment Commitment@4 Applied",
+                "CompleteReceivedCommitment Commitment@3 Applied",
                 "SendRevokeAndAck Revocation@3 Applied",
             ]);
-            expect(signings(h)).toEqual([
-                "CompleteReceivedCommitment Commitment@1 signed",
-                "SendCommitmentSigned Commitment@1 warning",
-                "CompleteReceivedCommitment Commitment@2 signed",
-                "SendRevokeAndAck Revocation@2 signed",
-                "SendCommitmentSigned Commitment@2 warning",
-                "CompleteReceivedRevokeAndAck Revocation@2 warning",
-                "SendCommitmentSigned Commitment@3 signed",
-                "CompleteReceivedRevokeAndAck Revocation@3 signed",
-                "CompleteReceivedCommitment Commitment@4 signed",
-                "SendRevokeAndAck Revocation@3 warning",
+            expect(h.node.served.slice(2).map(({ owner }) => owner)).toEqual([
+                "device",
+                "device",
+                "peer",
+                "peer",
+                "peer",
+                "peer",
+                "device",
+                "device",
             ]);
+            expect(signings(h).filter((line) => !line.endsWith(" signed"))).toEqual([]);
             expect(h.node.counters).toEqual({ local: 4, remote: 4 });
             expect(h.node.published).toEqual({
-                nonces: [
-                    "Commitment@0",
-                    "Commitment@1",
-                    "Commitment@2",
-                    "Commitment@3",
-                    "Commitment@4",
-                    "Commitment@5",
-                    "Revocation@2",
-                    "Revocation@3",
-                    "Revocation@4",
-                    "Revocation@5",
+                pool: OPENED_POOL,
+                allocated: [
+                    "Commitment@1 device",
+                    "Commitment@1 peer",
+                    "Commitment@2 device",
+                    "Revocation@2 device",
+                    "Commitment@3 device",
+                    "Commitment@2 peer",
+                    "Revocation@2 peer",
+                    "Commitment@3 peer",
+                    "Revocation@3 peer",
+                    "Revocation@3 device",
+                    "Commitment@4 device",
                 ],
                 points: [1, 2, 3, 4, 5],
             });
+            await expectNoncesOnce(h);
             const record = await recordOf(h.device);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 4, "REVOKE:local": 3, "REVOKE:remote": 3 });
+            expect(record.lastSignedCommitmentNumbers).toEqual({ "revocation:local": 3, "revocation:remote": 3 });
             expect(signedCommitmentsOf(record)).toEqual({
                 local: { commitmentNumber: 3, txHash: messageOf(h, 8) },
                 remote: { commitmentNumber: 3, txHash: messageOf(h, 6) },
@@ -251,40 +277,42 @@ describe("the signing step over the tenant node", () => {
                 { version: 1, forRemote: true },
                 { version: 2, forRemote: true },
             ]);
-            expect(Object.keys(record.nonceReuse).sort()).toEqual(["COMMITMENT:1", "COMMITMENT:2", "REVOKE:2", "REVOKE:3"]);
             // The received amount, now the device's in both views, reserve included.
             expect([record.views.local.exposureShannons, record.views.remote.exposureShannons]).toEqual(["74250000000", "74250000000"]);
         });
 
-        it("stalls the second payment received at Commitment@4 under allow: the peer's round asks for a third session there", async () => {
-            const h = await openedUnderAllow();
-            h.node.receivePayment(RECEIVED);
-            await tick(h.device, 4);
-            h.node.fulfil(RECEIVED.paymentHash);
-            await tick(h.device, 4);
-            h.node.receivePayment(RECEIVED_AGAIN);
-            await tick(h.device, 2);
-            const before = await recordOf(h.device);
-            await expectRefused(h, "SendCommitmentSigned Commitment@4", "refused policy_refusal");
-            expect(refusalOf(h)).toBe("slot COMMITMENT:4 has already served two signing sessions, the most one nonce can");
-            expect(methods(h)).toEqual([...ticks(SIGNED_TICK, 12), ...ticks(UNSIGNED_TICK, 2)]);
+        it("signs a second payment received the same way, the next numbers on fresh nonces", async () => {
+            const h = await opened();
+            await received(h, RECEIVED);
+            await received(h, RECEIVED_AGAIN);
+            await tick(h.device);
+            expect(methods(h)).toEqual([...ticks(SIGNED_TICK, 18), ...UNSIGNED_TICK]);
             expect(requests(h).slice(10)).toEqual([
                 "CompleteReceivedCommitment Commitment@4 Applied",
                 "SendRevokeAndAck Revocation@4 Applied",
-                "SendCommitmentSigned Commitment@4 unanswered",
+                "SendCommitmentSigned Commitment@4 Applied",
+                "CompleteReceivedRevokeAndAck Revocation@4 Applied",
+                "SendCommitmentSigned Commitment@5 Applied",
+                "CompleteReceivedRevokeAndAck Revocation@5 Applied",
+                "CompleteReceivedCommitment Commitment@5 Applied",
+                "SendRevokeAndAck Revocation@5 Applied",
             ]);
-            expect(signings(h).slice(10)).toEqual([
-                "CompleteReceivedCommitment Commitment@4 warning",
-                "SendRevokeAndAck Revocation@4 signed",
-                "SendCommitmentSigned Commitment@4 refused policy_refusal",
-            ]);
-            expect(h.node.counters).toEqual({ local: 4, remote: 5 });
-            expect(before.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 4, "REVOKE:local": 3, "REVOKE:remote": 4 });
-            expect(Object.keys(before.nonceReuse).sort()).toEqual(["COMMITMENT:1", "COMMITMENT:2", "COMMITMENT:4", "REVOKE:2", "REVOKE:3"]);
+            expect(signings(h).filter((line) => !line.endsWith(" signed"))).toEqual([]);
+            expect(h.node.counters).toEqual({ local: 6, remote: 6 });
+            expect(h.node.published.pool).toBe(OPENED_POOL);
+            await expectNoncesOnce(h);
+            const record = await recordOf(h.device);
+            expect(record.lastSignedCommitmentNumbers).toEqual({ "revocation:local": 5, "revocation:remote": 5 });
+            expect(signedCommitmentsOf(record)).toEqual({
+                local: { commitmentNumber: 5, txHash: messageOf(h, 16) },
+                remote: { commitmentNumber: 5, txHash: messageOf(h, 14) },
+            });
+            expect(record.revocations.map(({ version }) => version)).toEqual([1, 2, 3, 4]);
+            expect([record.views.local.exposureShannons, record.views.remote.exposureShannons]).toEqual(["75500000000", "75500000000"]);
         });
 
         it("keeps the requests waiting on the node while the app is closed, and serves them in order once it starts", async () => {
-            const h = await openedUnderAllow();
+            const h = await opened();
             h.device.poller.stop();
             h.node.receivePayment(RECEIVED);
             await tick(h.device, 3);
@@ -302,12 +330,12 @@ describe("the signing step over the tenant node", () => {
             expect(signings(h).slice(2)).toEqual([
                 "CompleteReceivedCommitment Commitment@2 signed",
                 "SendRevokeAndAck Revocation@2 signed",
-                "SendCommitmentSigned Commitment@2 warning",
-                "CompleteReceivedRevokeAndAck Revocation@2 warning",
+                "SendCommitmentSigned Commitment@2 signed",
+                "CompleteReceivedRevokeAndAck Revocation@2 signed",
             ]);
             expect(h.node.counters).toEqual({ local: 3, remote: 3 });
             const record = await recordOf(h.device);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 2, "REVOKE:local": 2, "REVOKE:remote": 2 });
+            expect(record.lastSignedCommitmentNumbers).toEqual({ "revocation:local": 2, "revocation:remote": 2 });
             expect(signedCommitmentsOf(record)).toEqual({
                 local: { commitmentNumber: 2, txHash: messageOf(h, 2) },
                 remote: { commitmentNumber: 2, txHash: messageOf(h, 4) },
@@ -317,111 +345,27 @@ describe("the signing step over the tenant node", () => {
     });
 
     describe("a payment sent", () => {
-        it("signs the add round and the peer's fulfil, then refuses the third session on Commitment@3 even under allow", async () => {
-            const h = await openedUnderAllow();
-            await h.device.policy.recordDebitIntent(SENT.paymentHash, SENT_BUDGET);
-            h.node.sendPayment(SENT);
-            await tick(h.device, 4);
-            h.node.fulfil(SENT.paymentHash);
-            await tick(h.device, 3);
-            h.device.storage.ops.length = 0;
-            await tick(h.device);
-            expect(writes(h.device.storage)).toEqual([]);
-            expect(methods(h)).toEqual([...ticks(SIGNED_TICK, 8), ...ticks(UNSIGNED_TICK, 2)]);
-            expect(requests(h)).toEqual([
-                "CompleteReceivedCommitment Commitment@1 Applied",
-                "SendCommitmentSigned Commitment@1 Applied",
-                "SendCommitmentSigned Commitment@2 Applied",
-                "CompleteReceivedRevokeAndAck Revocation@2 Applied",
-                "CompleteReceivedCommitment Commitment@3 Applied",
-                "SendRevokeAndAck Revocation@2 Applied",
-                "CompleteReceivedCommitment Commitment@3 Applied",
-                "SendRevokeAndAck Revocation@3 Applied",
-                "SendCommitmentSigned Commitment@3 unanswered",
-            ]);
-            expect(signings(h)).toEqual([
-                "CompleteReceivedCommitment Commitment@1 signed",
-                "SendCommitmentSigned Commitment@1 warning",
-                "SendCommitmentSigned Commitment@2 signed",
-                "CompleteReceivedRevokeAndAck Revocation@2 signed",
-                "CompleteReceivedCommitment Commitment@3 signed",
-                "SendRevokeAndAck Revocation@2 warning",
-                "CompleteReceivedCommitment Commitment@3 warning",
-                "SendRevokeAndAck Revocation@3 signed",
-                "SendCommitmentSigned Commitment@3 refused policy_refusal",
-            ]);
-            expect(refusalOf(h)).toBe("slot COMMITMENT:3 has already served two signing sessions, the most one nonce can");
-            expect(h.node.counters).toEqual({ local: 3, remote: 4 });
-            const record = await recordOf(h.device);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 3, "REVOKE:local": 2, "REVOKE:remote": 3 });
-            expect(signedCommitmentsOf(record)).toEqual({
-                remote: { commitmentNumber: 2, txHash: messageOf(h, 2) },
-                local: { commitmentNumber: 3, txHash: messageOf(h, 6) },
-            });
-            expect(record.revocations.map(({ version }) => version)).toEqual([1]);
-            // The local view paid the TLC out; the remote one still holds it offered.
-            expect(record.views.local).toMatchObject({ exposureShannons: "70500000000", tlcs: [] });
-            expect(record.views.local.chargedShannons).toEqual({ [SENT.paymentHash.slice(0, 40)]: SENT.amountShannons });
-            expect(record.views.remote.tlcs.map(({ direction, amountShannons }) => ({ direction, amountShannons }))).toEqual([
-                { direction: "offered", amountShannons: SENT.amountShannons },
-            ]);
-        });
-    });
-
-    describe("past Fiber's nonce stall, under a test-only bypass of the cap", () => {
-        function bypassing(h: TenantFlow): void {
-            h.node.bypassNonceCap((slot) => forgetSecondSession(h.device.storage, CHANNEL_INDEX, slot));
-        }
-
-        async function sentToTheEnd(h: TenantFlow): Promise<void> {
-            bypassing(h);
-            await h.device.policy.recordDebitIntent(SENT.paymentHash, SENT_BUDGET);
-            h.node.sendPayment(SENT);
-            await tick(h.device, 4);
-            h.node.fulfil(SENT.paymentHash);
-            await tick(h.device, 4);
-        }
-
-        async function receivedTwice(h: TenantFlow): Promise<void> {
-            bypassing(h);
-            h.node.receivePayment(RECEIVED);
-            await tick(h.device, 4);
-            h.node.fulfil(RECEIVED.paymentHash);
-            await tick(h.device, 4);
-            h.node.receivePayment(RECEIVED_AGAIN);
-            await tick(h.device, 4);
-            h.node.fulfil(RECEIVED_AGAIN.paymentHash);
-            await tick(h.device, 4);
-        }
-
-        it("completes the payment sent: the third session on Commitment@3, then the peer's revocation of version 2", async () => {
-            const h = await openedUnderAllow();
-            await sentToTheEnd(h);
+        it("signs the add round and the peer's fulfil to the end, the payment charged once per view", async () => {
+            const h = await opened();
+            await sent(h, SENT, SENT_BUDGET);
             await tick(h.device);
             expect(methods(h)).toEqual([...ticks(SIGNED_TICK, 10), ...UNSIGNED_TICK]);
             expect(requests(h).slice(2)).toEqual([
                 "SendCommitmentSigned Commitment@2 Applied",
                 "CompleteReceivedRevokeAndAck Revocation@2 Applied",
-                "CompleteReceivedCommitment Commitment@3 Applied",
+                "CompleteReceivedCommitment Commitment@2 Applied",
                 "SendRevokeAndAck Revocation@2 Applied",
                 "CompleteReceivedCommitment Commitment@3 Applied",
                 "SendRevokeAndAck Revocation@3 Applied",
                 "SendCommitmentSigned Commitment@3 Applied",
                 "CompleteReceivedRevokeAndAck Revocation@3 Applied",
             ]);
-            expect(signings(h).slice(2)).toEqual([
-                "SendCommitmentSigned Commitment@2 signed",
-                "CompleteReceivedRevokeAndAck Revocation@2 signed",
-                "CompleteReceivedCommitment Commitment@3 signed",
-                "SendRevokeAndAck Revocation@2 warning",
-                "CompleteReceivedCommitment Commitment@3 warning",
-                "SendRevokeAndAck Revocation@3 signed",
-                "SendCommitmentSigned Commitment@3 warning",
-                "CompleteReceivedRevokeAndAck Revocation@3 warning",
-            ]);
+            expect(signings(h).filter((line) => !line.endsWith(" signed"))).toEqual([]);
             expect(h.node.counters).toEqual({ local: 4, remote: 4 });
+            expect(h.node.published.pool).toBe(OPENED_POOL);
+            await expectNoncesOnce(h);
             const record = await recordOf(h.device);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 3, "REVOKE:local": 3, "REVOKE:remote": 3 });
+            expect(record.lastSignedCommitmentNumbers).toEqual({ "revocation:local": 3, "revocation:remote": 3 });
             expect(signedCommitmentsOf(record)).toEqual({
                 local: { commitmentNumber: 3, txHash: messageOf(h, 6) },
                 remote: { commitmentNumber: 3, txHash: messageOf(h, 8) },
@@ -438,94 +382,54 @@ describe("the signing step over the tenant node", () => {
             }
         });
 
-        it("signs a cooperative close after the payment sent, on the fresh Commitment@4", async () => {
-            const h = await openedUnderAllow();
-            await sentToTheEnd(h);
-            h.node.shutdown();
-            await tick(h.device);
-            expect(methods(h)).toEqual(ticks(SIGNED_TICK, 11));
-            expect(requests(h).slice(10)).toEqual(["SendClosingSigned Commitment@4 Applied"]);
-            expect(signings(h).slice(10)).toEqual(["SendClosingSigned Commitment@4 signed"]);
-            expect(signings(h).filter((line) => line.includes("refused"))).toEqual([]);
-            const record = await recordOf(h.device);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 4, "REVOKE:local": 3, "REVOKE:remote": 3 });
-            expect(signedCommitmentsOf(record)).toEqual({
-                local: { commitmentNumber: 3, txHash: messageOf(h, 6) },
-                remote: { commitmentNumber: 3, txHash: messageOf(h, 8) },
-            });
-            expect(record.revocations.map(({ version }) => version)).toEqual([1, 2]);
-        });
-
-        it("completes the second payment received: the third session on Commitment@4, then both rounds of its fulfil", async () => {
-            const h = await openedUnderAllow();
-            await receivedTwice(h);
-            await tick(h.device);
-            expect(methods(h)).toEqual([...ticks(SIGNED_TICK, 18), ...UNSIGNED_TICK]);
-            expect(requests(h).slice(10)).toEqual([
-                "CompleteReceivedCommitment Commitment@4 Applied",
-                "SendRevokeAndAck Revocation@4 Applied",
-                "SendCommitmentSigned Commitment@4 Applied",
-                "CompleteReceivedRevokeAndAck Revocation@4 Applied",
-                "SendCommitmentSigned Commitment@5 Applied",
-                "CompleteReceivedRevokeAndAck Revocation@5 Applied",
-                "CompleteReceivedCommitment Commitment@6 Applied",
-                "SendRevokeAndAck Revocation@5 Applied",
-            ]);
-            expect(signings(h).slice(10)).toEqual([
-                "CompleteReceivedCommitment Commitment@4 warning",
-                "SendRevokeAndAck Revocation@4 signed",
-                "SendCommitmentSigned Commitment@4 warning",
-                "CompleteReceivedRevokeAndAck Revocation@4 warning",
-                "SendCommitmentSigned Commitment@5 signed",
-                "CompleteReceivedRevokeAndAck Revocation@5 signed",
-                "CompleteReceivedCommitment Commitment@6 signed",
-                "SendRevokeAndAck Revocation@5 warning",
-            ]);
-            expect(signings(h).filter((line) => line.includes("refused"))).toEqual([]);
-            expect(h.node.counters).toEqual({ local: 6, remote: 6 });
-            const record = await recordOf(h.device);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 6, "REVOKE:local": 5, "REVOKE:remote": 5 });
-            expect(signedCommitmentsOf(record)).toEqual({
-                local: { commitmentNumber: 5, txHash: messageOf(h, 16) },
-                remote: { commitmentNumber: 5, txHash: messageOf(h, 14) },
-            });
-            expect(record.revocations.map(({ version }) => version)).toEqual([1, 2, 3, 4]);
-            expect([record.views.local.exposureShannons, record.views.remote.exposureShannons]).toEqual(["75500000000", "75500000000"]);
-        });
-
-        it("runs a third payment, sent, after the second received: the third session on Commitment@7 the same way", async () => {
-            const h = await openedUnderAllow();
-            await receivedTwice(h);
-            await h.device.policy.recordDebitIntent(SENT_AGAIN.paymentHash, SENT_AGAIN_BUDGET);
-            h.node.sendPayment(SENT_AGAIN);
+        it("holds the add round's TLC offered in the remote view until the peer's fulfil", async () => {
+            const h = await opened();
+            await h.device.policy.recordDebitIntent(SENT.paymentHash, SENT_BUDGET);
+            h.node.sendPayment(SENT);
             await tick(h.device, 4);
-            h.node.fulfil(SENT_AGAIN.paymentHash);
-            await tick(h.device, 5);
+            expect(requests(h).slice(2)).toEqual([
+                "SendCommitmentSigned Commitment@2 Applied",
+                "CompleteReceivedRevokeAndAck Revocation@2 Applied",
+                "CompleteReceivedCommitment Commitment@2 Applied",
+                "SendRevokeAndAck Revocation@2 Applied",
+            ]);
+            const record = await recordOf(h.device);
+            for (const view of [record.views.local, record.views.remote]) {
+                expect(view.tlcs.map(({ direction, amountShannons }) => ({ direction, amountShannons }))).toEqual([
+                    { direction: "offered", amountShannons: SENT.amountShannons },
+                ]);
+            }
+        });
+
+        it("runs a payment sent after two received, the node's pool at its size after every round", async () => {
+            const h = await opened();
+            const pools = [h.node.published.pool];
+            await received(h, RECEIVED);
+            pools.push(h.node.published.pool);
+            await received(h, RECEIVED_AGAIN);
+            pools.push(h.node.published.pool);
+            await sent(h, SENT_AGAIN, SENT_AGAIN_BUDGET);
+            pools.push(h.node.published.pool);
+            await tick(h.device);
+            expect(pools).toEqual([OPENED_POOL, OPENED_POOL, OPENED_POOL, OPENED_POOL]);
             expect(methods(h)).toEqual([...ticks(SIGNED_TICK, 26), ...UNSIGNED_TICK]);
             expect(requests(h).slice(18)).toEqual([
                 "SendCommitmentSigned Commitment@6 Applied",
                 "CompleteReceivedRevokeAndAck Revocation@6 Applied",
-                "CompleteReceivedCommitment Commitment@7 Applied",
+                "CompleteReceivedCommitment Commitment@6 Applied",
                 "SendRevokeAndAck Revocation@6 Applied",
                 "CompleteReceivedCommitment Commitment@7 Applied",
                 "SendRevokeAndAck Revocation@7 Applied",
                 "SendCommitmentSigned Commitment@7 Applied",
                 "CompleteReceivedRevokeAndAck Revocation@7 Applied",
             ]);
-            expect(signings(h).slice(18)).toEqual([
-                "SendCommitmentSigned Commitment@6 warning",
-                "CompleteReceivedRevokeAndAck Revocation@6 signed",
-                "CompleteReceivedCommitment Commitment@7 signed",
-                "SendRevokeAndAck Revocation@6 warning",
-                "CompleteReceivedCommitment Commitment@7 warning",
-                "SendRevokeAndAck Revocation@7 signed",
-                "SendCommitmentSigned Commitment@7 warning",
-                "CompleteReceivedRevokeAndAck Revocation@7 warning",
-            ]);
-            expect(signings(h).filter((line) => line.includes("refused"))).toEqual([]);
+            expect(signings(h).filter((line) => !line.endsWith(" signed"))).toEqual([]);
             expect(h.node.counters).toEqual({ local: 8, remote: 8 });
+            // Each answer installs the points of the two numbers past its slot.
+            expect(h.node.published.points).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            await expectNoncesOnce(h);
             const record = await recordOf(h.device);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 7, "REVOKE:local": 7, "REVOKE:remote": 7 });
+            expect(record.lastSignedCommitmentNumbers).toEqual({ "revocation:local": 7, "revocation:remote": 7 });
             expect(signedCommitmentsOf(record)).toEqual({
                 local: { commitmentNumber: 7, txHash: messageOf(h, 22) },
                 remote: { commitmentNumber: 7, txHash: messageOf(h, 24) },
@@ -544,12 +448,13 @@ describe("the signing step over the tenant node", () => {
     describe("a crash between signing and submitting", () => {
         it("signs the same bytes again after the restart, and takes the node's AlreadyApplied as success", async () => {
             const node = tenantNode();
-            const crashed = device(node, "allow", new InMemorySignerStorage());
-            await openChannel({ node, device: crashed }, "CompleteReceivedCommitment");
+            const crashed = device(node, new InMemorySignerStorage());
+            await openChannel({ node, device: crashed });
             node.parkNextSubmission();
             await start(crashed);
             crashed.poller.stop();
-            const restarted = device(node, "allow", crashed.storage);
+            // The same source of randomness: a fresh one would draw the nonces it already published.
+            const restarted = device(node, crashed.storage, crashed.random);
             const h = { node, device: restarted };
             restarted.storage.ops.length = 0;
             await start(restarted);
@@ -563,10 +468,11 @@ describe("the signing step over the tenant node", () => {
                 "SendCommitmentSigned Commitment@1 Applied",
             ]);
             expect(signings(h, crashed)).toEqual([]);
-            expect(signings(h)).toEqual(["CompleteReceivedCommitment Commitment@1 signed", "SendCommitmentSigned Commitment@1 warning"]);
+            expect(signings(h)).toEqual(["CompleteReceivedCommitment Commitment@1 signed", "SendCommitmentSigned Commitment@1 signed"]);
             expect(node.counters).toEqual({ local: 2, remote: 2 });
+            expect(node.published.pool).toBe(OPENED_POOL);
+            await expectNoncesOnce(h);
             const record = await recordOf(restarted);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 1 });
             expect(signedCommitmentsOf(record)).toEqual({
                 local: { commitmentNumber: 1, txHash: messageOf(h, 0) },
                 remote: { commitmentNumber: 1, txHash: messageOf(h, 1) },
@@ -575,45 +481,47 @@ describe("the signing step over the tenant node", () => {
     });
 
     describe("the cooperative close", () => {
-        it("signs the close on the commitment slot at the local number, with no next material", async () => {
-            const h = await openedUnderAllow();
+        it("signs the close on the nonce its shutdown allocated, with no next material", async () => {
+            const h = await opened();
             h.node.shutdown();
             await tick(h.device);
             expect(methods(h)).toEqual(ticks(SIGNED_TICK, 3));
             expect(h.node.calls[5]?.params).not.toHaveProperty("next_material");
-            expect(requests(h).slice(2)).toEqual(["SendClosingSigned Commitment@2 Applied"]);
-            expect(signings(h).slice(2)).toEqual(["SendClosingSigned Commitment@2 signed"]);
+            expect(requests(h).slice(2)).toEqual(["SendClosingSigned Closing@0 Applied"]);
+            expect(h.node.served[2]?.owner).toBe("device");
+            expect(signings(h).slice(2)).toEqual(["SendClosingSigned Closing@0 signed"]);
             expect(h.node.counters).toEqual({ local: 2, remote: 2 });
+            expect(h.node.published).toEqual({
+                pool: OPENED_POOL - 1,
+                allocated: ["Commitment@1 device", "Commitment@1 peer", "Commitment@2 device", "Closing@0 device"],
+                points: [1, 2, 3],
+            });
+            await expectNoncesOnce(h);
             const record = await recordOf(h.device);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 2 });
+            expect(record.lastSignedCommitmentNumbers).toEqual({});
             expect(signedCommitmentsOf(record)).toEqual({
                 local: { commitmentNumber: 1, txHash: messageOf(h, 0) },
                 remote: { commitmentNumber: 1, txHash: messageOf(h, 1) },
             });
         });
 
-        it("signs a close after a payment received as a warned second session on Commitment@4, where the device's own last commitment was completed", async () => {
-            const h = await openedUnderAllow();
-            h.node.receivePayment(RECEIVED);
-            await tick(h.device, 4);
-            h.node.fulfil(RECEIVED.paymentHash);
-            await tick(h.device, 4);
+        it("signs a close after a payment received the same way, the commitments where the payment left them", async () => {
+            const h = await opened();
+            await received(h, RECEIVED);
             h.node.shutdown();
             await tick(h.device);
             expect(methods(h)).toEqual(ticks(SIGNED_TICK, 11));
-            expect(requests(h).slice(8)).toEqual([
-                "CompleteReceivedCommitment Commitment@4 Applied",
-                "SendRevokeAndAck Revocation@3 Applied",
-                "SendClosingSigned Commitment@4 Applied",
-            ]);
-            expect(signings(h).slice(8)).toEqual([
-                "CompleteReceivedCommitment Commitment@4 signed",
-                "SendRevokeAndAck Revocation@3 warning",
-                "SendClosingSigned Commitment@4 warning",
-            ]);
+            expect(requests(h).slice(10)).toEqual(["SendClosingSigned Closing@0 Applied"]);
+            expect(signings(h).slice(10)).toEqual(["SendClosingSigned Closing@0 signed"]);
+            expect(h.node.published.pool).toBe(OPENED_POOL - 1);
+            await expectNoncesOnce(h);
             const record = await recordOf(h.device);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 4, "REVOKE:local": 3, "REVOKE:remote": 3 });
-            expect(Object.keys(record.nonceReuse).sort()).toEqual(["COMMITMENT:1", "COMMITMENT:2", "COMMITMENT:4", "REVOKE:2", "REVOKE:3"]);
+            expect(record.lastSignedCommitmentNumbers).toEqual({ "revocation:local": 3, "revocation:remote": 3 });
+            expect(signedCommitmentsOf(record)).toEqual({
+                local: { commitmentNumber: 3, txHash: messageOf(h, 8) },
+                remote: { commitmentNumber: 3, txHash: messageOf(h, 6) },
+            });
+            expect(record.revocations.map(({ version }) => version)).toEqual([1, 2]);
         });
     });
 
@@ -628,11 +536,8 @@ describe("the signing step over the tenant node", () => {
         }
 
         it("reports fiber's deadline on the add round's commitments, which state the TLC received, and none on the rest", async () => {
-            const h = await openedUnderAllow();
-            h.node.receivePayment(RECEIVED);
-            await tick(h.device, 4);
-            h.node.fulfil(RECEIVED.paymentHash);
-            await tick(h.device, 4);
+            const h = await opened();
+            await received(h, RECEIVED);
             h.node.shutdown();
             await tick(h.device);
             // RECEIVED's expiry, 1_760_580_000_000, less two thirds of the delay the open pinned, one epoch of 4 h: 9_600_000.
@@ -648,9 +553,9 @@ describe("the signing step over the tenant node", () => {
                 // The fulfil's commitments no longer state the TLC.
                 "SendCommitmentSigned Commitment@3 absent",
                 "CompleteReceivedRevokeAndAck Revocation@3 absent",
-                "CompleteReceivedCommitment Commitment@4 absent",
+                "CompleteReceivedCommitment Commitment@3 absent",
                 "SendRevokeAndAck Revocation@3 absent",
-                "SendClosingSigned Commitment@4 absent",
+                "SendClosingSigned Closing@0 absent",
             ]);
         });
     });
@@ -658,7 +563,7 @@ describe("the signing step over the tenant node", () => {
     describe("a received revocation whose evidence write failed", () => {
         // The receive's add round up to its CompleteReceivedRevokeAndAck, whose claim lands and evidence write throws.
         async function failedEvidence(): Promise<TenantFlow> {
-            const h = await openedUnderAllow();
+            const h = await opened();
             h.node.receivePayment(RECEIVED);
             await tick(h.device, 3);
             const { storage } = h.device;
@@ -674,7 +579,7 @@ describe("the signing step over the tenant node", () => {
             expect(requests(h).at(-1)).toBe("CompleteReceivedRevokeAndAck Revocation@2 unanswered");
             expect(signings(h).at(-1)).toBe("ERROR poll_failed");
             const record = await recordOf(h.device);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 2, "REVOKE:local": 2, "REVOKE:remote": 2 });
+            expect(record.lastSignedCommitmentNumbers).toEqual({ "revocation:local": 2, "revocation:remote": 2 });
             expect(record.revocations).toEqual([]);
             return h;
         }
@@ -685,7 +590,7 @@ describe("the signing step over the tenant node", () => {
             h.node.fulfil(RECEIVED.paymentHash);
             await expectRefused(h, "SendCommitmentSigned Commitment@3", "refused stale_state");
             expect(refusalOf(h)).toBe(
-                "the remote commitment's version 3 must follow the revocation of version 1, at slot REVOKE:2, and its complete signature has not been recorded",
+                "the remote commitment's version 3 must follow the revocation of version 1, at Revocation@2, and its complete signature has not been recorded",
             );
             expect(h.node.counters).toEqual({ local: 3, remote: 3 });
         });
@@ -703,65 +608,285 @@ describe("the signing step over the tenant node", () => {
             ]);
             expect(signings(h).slice(5)).toEqual([
                 "ERROR poll_failed",
-                "CompleteReceivedRevokeAndAck Revocation@2 warning",
+                "CompleteReceivedRevokeAndAck Revocation@2 signed",
                 "SendCommitmentSigned Commitment@3 signed",
             ]);
             const record = await recordOf(h.device);
-            expect(record.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 3, "REVOKE:local": 2, "REVOKE:remote": 2 });
+            expect(record.lastSignedCommitmentNumbers).toEqual({ "revocation:local": 2, "revocation:remote": 2 });
             expect(record.revocations.map(({ version, forRemote }) => ({ version, forRemote }))).toEqual([{ version: 1, forRemote: true }]);
             expect(signedCommitmentsOf(record).remote).toEqual({ commitmentNumber: 3, txHash: messageOf(h, 6) });
         });
     });
 
-    describe("the controls", () => {
-        it("refuses a second message on a slot under refuse: the open's second commitment", async () => {
-            const h = flow("refuse");
-            await openChannel(h, "CompleteReceivedCommitment");
-            await start(h.device);
-            await expectRefused(h, "SendCommitmentSigned Commitment@1", "refused policy_refusal");
-            expect(refusalOf(h)).toBe("slot COMMITMENT:1 has already served a different signing session");
-            expect(signings(h)).toEqual([
-                "CompleteReceivedCommitment Commitment@1 signed",
-                "SendCommitmentSigned Commitment@1 refused policy_refusal",
+    describe("the peer's reconnect", () => {
+        it("rotates nothing while a request waits, and the device signs it on the nonce it named", async () => {
+            const h = await opened();
+            h.node.receivePayment(RECEIVED);
+            await tick(h.device);
+            h.device.poller.stop();
+            // Its commitment 2 signed, the device's nonce would rotate but for the revocation in flight.
+            expect(requests(h).slice(2)).toEqual([
+                "CompleteReceivedCommitment Commitment@2 Applied",
+                "SendRevokeAndAck Revocation@2 unanswered",
             ]);
-            expect(h.node.counters).toEqual({ local: 1, remote: 1 });
-            const record = await recordOf(h.device);
-            expect(signedCommitmentsOf(record)).toEqual({ local: { commitmentNumber: 1, txHash: messageOf(h, 0) } });
-            expect(record.nonceReuse).toEqual({});
+            const before = h.node.published;
+            h.node.reconnectPeer();
+            expect(h.node.published).toEqual(before);
+            await start(h.device);
+            await tick(h.device, 2);
+            expect(signings(h).slice(2)).toEqual([
+                "CompleteReceivedCommitment Commitment@2 signed",
+                "SendRevokeAndAck Revocation@2 signed",
+                "SendCommitmentSigned Commitment@2 signed",
+                "CompleteReceivedRevokeAndAck Revocation@2 signed",
+            ]);
+            expect(h.node.published.pool).toBe(OPENED_POOL);
+            await expectNoncesOnce(h);
+        });
+
+        it("rebinds the device's commitment in wait to fresh nonces once the peer's rotates, the cancelled nonce kept on its content", async () => {
+            const h = await opened();
+            await h.device.policy.recordDebitIntent(SENT.paymentHash, SENT_BUDGET);
+            h.node.sendPayment(SENT);
+            // The connection drops before the device's submission reaches the node.
+            h.node.dropNextCall("submit_channel_signature");
+            await tick(h.device);
+            expect(requests(h).slice(2)).toEqual(["SendCommitmentSigned Commitment@2 unanswered"]);
+            expect(signings(h).slice(2)).toEqual(["ERROR poll_failed"]);
+            const cancelled = publicNonceOf(h, 2);
+            const signedFirst = (await recordOf(h.device)).nonces.find(({ publicNonce }) => publicNonce === cancelled)?.boundContent;
+            expect(signedFirst).toEqual(expect.any(String));
+            h.node.reconnectPeer({ peerRotatesNonce: true });
+            expect(requests(h).slice(2)).toEqual([
+                "SendCommitmentSigned Commitment@2 unanswered",
+                "SendCommitmentSigned Commitment@2 unanswered",
+            ]);
+            expect(h.node.published).toEqual({
+                pool: OPENED_POOL - 3,
+                allocated: [
+                    "Commitment@1 device",
+                    "Commitment@1 peer",
+                    "Commitment@2 device",
+                    "Commitment@2 peer",
+                    "Commitment@2 peer",
+                    "Revocation@2 peer",
+                ],
+                points: [1, 2, 3],
+            });
+            const rebound = publicNonceOf(h, 3);
+            expect(rebound).not.toBe(cancelled);
+            expect(messageOf(h, 3)).toBe(messageOf(h, 2));
+            // The cancelled request's submission lands late, and the node takes it for no request of its.
+            h.node.landDroppedCall();
+            expect(requests(h).slice(2)).toEqual([
+                "SendCommitmentSigned Commitment@2 unanswered",
+                "SendCommitmentSigned Commitment@2 unanswered",
+            ]);
+            await tick(h.device, 4);
+            h.node.fulfil(SENT.paymentHash);
+            await tick(h.device, 4);
+            expect(requests(h).slice(2)).toEqual([
+                "SendCommitmentSigned Commitment@2 unanswered",
+                "SendCommitmentSigned Commitment@2 Applied",
+                "CompleteReceivedRevokeAndAck Revocation@2 Applied",
+                "CompleteReceivedCommitment Commitment@2 Applied",
+                "SendRevokeAndAck Revocation@2 Applied",
+                "CompleteReceivedCommitment Commitment@3 Applied",
+                "SendRevokeAndAck Revocation@3 Applied",
+                "SendCommitmentSigned Commitment@3 Applied",
+                "CompleteReceivedRevokeAndAck Revocation@3 Applied",
+            ]);
+            expect(
+                signings(h)
+                    .slice(3)
+                    .filter((line) => !line.endsWith(" signed")),
+            ).toEqual([]);
+            const { nonces } = await recordOf(h.device);
+            // The cancelled nonce stays bound to the content it signed; the rebound one is bound to the request it signed.
+            expect(nonces.find(({ publicNonce }) => publicNonce === cancelled)?.boundContent).toBe(signedFirst);
+            const signedAgain = nonces.find(({ publicNonce }) => publicNonce === rebound)?.boundContent;
+            expect(signedAgain).toEqual(expect.any(String));
+            expect(signedAgain).not.toBe(signedFirst);
+            const named = h.node.served.map(({ publicNonce }) => publicNonce);
+            expect(new Set(named).size).toBe(named.length);
+            expect(nonces.filter(({ boundContent }) => boundContent !== null)).toHaveLength(
+                h.node.served.filter(({ answers }) => answers.includes("Applied")).length + 1,
+            );
+        });
+
+        it("rotates nothing before the open's first commitment is accepted, which then names the material's commitment nonce", async () => {
+            const h = flow();
+            await negotiateChannel(h);
+            const before = h.node.published;
+            expect(before).toEqual({ pool: OPENED_POOL, allocated: ["Commitment@1 device"], points: [1, 2] });
+            h.node.reconnectPeer();
+            expect(h.node.published).toEqual(before);
+            h.node.completeTxCollaboration();
+            await start(h.device);
+            await tick(h.device);
+            expect(signings(h)).toEqual(["CompleteReceivedCommitment Commitment@1 signed", "SendCommitmentSigned Commitment@1 signed"]);
+            // The opening's material lists the commitment nonce first of all.
+            expect(publicNonceOf(h, 0)).toBe((await recordOf(h.device)).nonces[0]?.publicNonce);
+        });
+
+        it("rotates nothing once a round leaves the device's next nonce unsigned on the remote number, which the next round names", async () => {
+            const h = await opened();
+            await received(h, RECEIVED);
+            const before = h.node.published;
+            expect(before.allocated.at(-1)).toBe("Commitment@4 device");
+            h.node.reconnectPeer();
+            expect(h.node.published).toEqual(before);
+            h.node.receivePayment(RECEIVED_AGAIN);
+            await tick(h.device);
+            expect(requests(h).slice(10)).toEqual([
+                "CompleteReceivedCommitment Commitment@4 Applied",
+                "SendRevokeAndAck Revocation@4 unanswered",
+            ]);
+            expect(signings(h).slice(10)).toEqual(["CompleteReceivedCommitment Commitment@4 signed"]);
+            // The commitment names the nonce allocated before the reconnect: no second one stands for its number.
+            expect(h.node.published.allocated.filter((slot) => slot === "Commitment@4 device")).toHaveLength(1);
+        });
+
+        describe("in the funding wait of an open through the facade", () => {
+            // Past the allocation floor: the channel takes index 1_791_367_200.
+            const NOW_MS = 1_791_367_200_000;
+            const OPENING_INDEX = 1_791_367_200;
+            // A TLC received at NOW_MS that expires a day later.
+            const RECEIVED_NOW: TenantNodePayment = { ...RECEIVED, expiryMs: "1791453600000" };
+
+            type Published = InMemoryTenantNode["published"];
+
+            async function openedReconnecting(
+                reconnects: number,
+            ): Promise<{ node: InMemoryTenantNode; timer: TimerMock; events: SdkEvent[]; waits: Published[] }> {
+                const node = tenantNode([OPENING_INDEX], () => NOW_MS);
+                const timer = new TimerMock();
+                const sdk = new FiberLspSdk(hexToBytes(vectors.device.master_seed), {
+                    network: "testnet",
+                    storage: new InMemorySignerStorage(),
+                    rpcUrl: TENANT_NODE_URL,
+                    lspPubkey: LSP_PUBKEY,
+                    fetch: node.fetch,
+                    timer,
+                    now: () => NOW_MS,
+                });
+                const events: SdkEvent[] = [];
+                sdk.onEvent((event) => events.push(event));
+                sdk.connect();
+                await flush();
+                const waits: Published[] = [];
+                // The host signs while both opening commitments are in and the node waits for the funding tx.
+                const reconnecting: SdkSignFundingInputs = (unsigned) => {
+                    for (let index = 0; index < reconnects; index++) {
+                        waits.push(node.published);
+                        node.reconnectPeer();
+                    }
+                    waits.push(node.published);
+                    return signFundingInputs(unsigned);
+                };
+                await settleOpening(timer, sdk.openChannel("opening-1", FUNDED, CHANNEL.localCloseScript, reconnecting));
+                return { node, timer, events, waits };
+            }
+
+            function signedOf(events: SdkEvent[]): string[] {
+                return events.flatMap((event) => (event.type === "SIGNING" ? [`${event.transition ?? "unread"} ${event.outcome}`] : []));
+            }
+
+            it("rotates the device's signed nonce of commitment 1 for a fresh one, a pool nonce spent, and the fresh one stands at the next", async () => {
+                const { node, waits } = await openedReconnecting(2);
+                expect(requests({ node })).toEqual([
+                    "CompleteReceivedCommitment Commitment@1 Applied",
+                    "SendCommitmentSigned Commitment@1 Applied",
+                ]);
+                expect(waits).toEqual([
+                    { pool: OPENED_POOL + 1, allocated: ["Commitment@1 device", "Commitment@1 peer"], points: [1, 2, 3] },
+                    {
+                        pool: OPENED_POOL,
+                        allocated: ["Commitment@1 device", "Commitment@1 peer", "Commitment@1 device"],
+                        points: [1, 2, 3],
+                    },
+                    {
+                        pool: OPENED_POOL,
+                        allocated: ["Commitment@1 device", "Commitment@1 peer", "Commitment@1 device"],
+                        points: [1, 2, 3],
+                    },
+                ]);
+                // channel_ready, once the funding tx is in, allocates the device's commitment 2 over whichever nonce stands.
+                expect(node.published).toEqual({
+                    pool: OPENED_POOL - 1,
+                    allocated: ["Commitment@1 device", "Commitment@1 peer", "Commitment@1 device", "Commitment@2 device"],
+                    points: [1, 2, 3],
+                });
+            });
+
+            it("signs the next round on the nonce channel_ready allocated, the pool short of the rotations", async () => {
+                const { node, timer, events } = await openedReconnecting(1);
+                const opened = events.length;
+                node.receivePayment(RECEIVED_NOW);
+                await tick({ timer }, 4);
+                expect(requests({ node }).slice(2)).toEqual([
+                    "CompleteReceivedCommitment Commitment@2 Applied",
+                    "SendRevokeAndAck Revocation@2 Applied",
+                    "SendCommitmentSigned Commitment@2 Applied",
+                    "CompleteReceivedRevokeAndAck Revocation@2 Applied",
+                ]);
+                expect(signedOf(events.slice(opened))).toEqual([
+                    "CompleteReceivedCommitment signed",
+                    "SendRevokeAndAck signed",
+                    "SendCommitmentSigned signed",
+                    "CompleteReceivedRevokeAndAck signed",
+                ]);
+                expect(node.published.allocated.filter((slot) => slot === "Commitment@2 device")).toHaveLength(1);
+                expect(node.published.pool).toBe(OPENED_POOL - 1);
+            });
+        });
+    });
+
+    describe("the controls", () => {
+        it("refuses a binding that names a nonce the device never published", async () => {
+            const h = await opened();
+            h.node.tamperNext({ kind: "unpublishedNonce" });
+            h.node.receivePayment(RECEIVED);
+            await expectRefused(h, "CompleteReceivedCommitment Commitment@2", "refused policy_refusal");
+            expect(refusalOf(h)).toBe(`the nonce ${publicNonceOf(h, 2)} is not one this device published for the channel`);
+        });
+
+        it("refuses a binding that names a nonce already bound to another content", async () => {
+            const h = await opened();
+            h.node.tamperNext({ kind: "rebind" });
+            h.node.receivePayment(RECEIVED);
+            await expectRefused(h, "CompleteReceivedCommitment Commitment@2", "refused policy_refusal");
+            // The open's commitment 1 signed under it.
+            expect(publicNonceOf(h, 2)).toBe(publicNonceOf(h, 0));
+            expect(refusalOf(h)).toBe(`the nonce ${publicNonceOf(h, 2)} already signs another content`);
         });
 
         it("tells a refusal once however many ticks the node keeps the request pending, and again to a device that restarts", async () => {
-            const h = flow("refuse");
-            await openChannel(h, "CompleteReceivedCommitment");
-            await start(h.device);
+            const h = await opened();
+            h.node.tamperNext({ kind: "rebind" });
+            h.node.receivePayment(RECEIVED);
             await tick(h.device, 6);
-            expect(methods(h)).toEqual([...SIGNED_TICK, ...ticks(UNSIGNED_TICK, 6)]);
-            expect(requests(h)).toEqual([
-                "CompleteReceivedCommitment Commitment@1 Applied",
-                "SendCommitmentSigned Commitment@1 unanswered",
-            ]);
-            expect(signings(h)).toEqual([
-                "CompleteReceivedCommitment Commitment@1 signed",
-                "SendCommitmentSigned Commitment@1 refused policy_refusal",
-            ]);
+            expect(methods(h)).toEqual([...ticks(SIGNED_TICK, 2), ...ticks(UNSIGNED_TICK, 6)]);
+            expect(requests(h).slice(2)).toEqual(["CompleteReceivedCommitment Commitment@2 unanswered"]);
+            expect(signings(h).slice(2)).toEqual(["CompleteReceivedCommitment Commitment@2 refused policy_refusal"]);
             h.device.poller.stop();
-            const restarted = device(h.node, "refuse", h.device.storage);
+            const restarted = device(h.node, h.device.storage, h.device.random);
             await start(restarted);
             await tick(restarted, 3);
-            expect(signings(h, restarted)).toEqual(["SendCommitmentSigned Commitment@1 refused policy_refusal"]);
-            expect(signings(h)).toHaveLength(2);
+            expect(signings(h, restarted)).toEqual(["CompleteReceivedCommitment Commitment@2 refused policy_refusal"]);
+            expect(signings(h)).toHaveLength(3);
         });
 
-        it("refuses an aggregate that sums another nonce than the device's at the slot", async () => {
-            const h = await openedUnderAllow();
+        it("refuses an aggregate that sums another nonce than the one the binding names", async () => {
+            const h = await opened();
             h.node.tamperNext({ kind: "aggNonce" });
             h.node.receivePayment(RECEIVED);
             await expectRefused(h, "CompleteReceivedCommitment Commitment@2", "refused malformed");
-            expect(refusalOf(h)).toBe("the aggregated nonce is not the sum of this device's nonce at COMMITMENT:2 and the peer's");
+            expect(refusalOf(h)).toBe("the aggregated nonce is not the sum of the nonce the binding names and the peer's");
         });
 
         it("refuses a peer partial signature over another message than the content's", async () => {
-            const h = await openedUnderAllow();
+            const h = await opened();
             h.node.tamperNext({ kind: "peerSignature" });
             h.node.receivePayment(RECEIVED);
             await expectRefused(h, "CompleteReceivedCommitment Commitment@2", "refused malformed");
@@ -769,7 +894,7 @@ describe("the signing step over the tenant node", () => {
         });
 
         it("refuses a peer partial signature over another message on a received revocation", async () => {
-            const h = await openedUnderAllow();
+            const h = await opened();
             await h.device.policy.recordDebitIntent(SENT.paymentHash, SENT_BUDGET);
             h.node.tamperNext({ kind: "peerSignature" });
             h.node.sendPayment(SENT);
@@ -783,7 +908,7 @@ describe("the signing step over the tenant node", () => {
         });
 
         it("refuses a settlement whose commitment does not hash to the transaction's", async () => {
-            const h = await openedUnderAllow();
+            const h = await opened();
             // One shannon above the 72000000000 the transaction pays the device, reserve included.
             h.node.tamperNext({ kind: "settlement", localAmountShannons: "72000000001" });
             h.node.receivePayment(RECEIVED);
@@ -792,7 +917,7 @@ describe("the signing step over the tenant node", () => {
         });
 
         it("refuses an offered TLC under a hash that shares the debit intent's bound 20 bytes and not the rest", async () => {
-            const h = await openedUnderAllow();
+            const h = await opened();
             await h.device.policy.recordDebitIntent(SENT.paymentHash, SENT_BUDGET);
             h.node.sendPayment({ ...SENT, paymentHash: SENT_TWIN_HASH });
             await expectRefused(h, "SendCommitmentSigned Commitment@2", "refused policy_refusal");
@@ -802,7 +927,7 @@ describe("the signing step over the tenant node", () => {
         });
 
         it("refuses a commitment that moves a value the open pinned", async () => {
-            const h = await openedUnderAllow();
+            const h = await opened();
             h.node.tamperNext({ kind: "delayEpoch", commitmentDelayEpoch: "1099511627778" });
             h.node.receivePayment(RECEIVED);
             await expectRefused(h, "CompleteReceivedCommitment Commitment@2", "refused policy_refusal");
@@ -810,7 +935,7 @@ describe("the signing step over the tenant node", () => {
         });
 
         it("refuses a close that pays the device's side to another script", async () => {
-            const h = await openedUnderAllow();
+            const h = await opened();
             const elsewhere: Script = {
                 codeHash: hexToBytes("9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8"),
                 hashType: "type",
@@ -818,7 +943,7 @@ describe("the signing step over the tenant node", () => {
             };
             h.node.tamperNext({ kind: "closeScript", script: elsewhere });
             h.node.shutdown();
-            await expectRefused(h, "SendClosingSigned Commitment@2", "refused policy_refusal");
+            await expectRefused(h, "SendClosingSigned Closing@0", "refused policy_refusal");
             expect(refusalOf(h)).toBe(
                 `the request states localCloseScript ${bytesToHex(moleculeScript(elsewhere))}, ` +
                     `but the channel pinned ${bytesToHex(moleculeScript(CHANNEL.localCloseScript))}`,
@@ -826,15 +951,15 @@ describe("the signing step over the tenant node", () => {
         });
 
         it("refuses the peer's next commitment while the revocation of the one before it was never served", async () => {
-            const h = await openedUnderAllow();
+            const h = await opened();
             h.node.receivePayment(RECEIVED);
-            // The node goes past the peer's revoke_and_ack without the device: L moves, REVOKE:local never does.
+            // The node goes past the peer's revoke_and_ack without the device: L moves, revocation:remote never does.
             h.node.skipNext("CompleteReceivedRevokeAndAck");
             await tick(h.device, 3);
             h.node.fulfil(RECEIVED.paymentHash);
             await expectRefused(h, "SendCommitmentSigned Commitment@3", "refused stale_state");
             expect(refusalOf(h)).toBe(
-                "the remote commitment's version 3 must follow the revocation of version 1, at slot REVOKE:2, and nothing has been signed on REVOKE:local",
+                "the remote commitment's version 3 must follow the revocation of version 1, at Revocation@2, and nothing has been signed on revocation:remote",
             );
             expect(requests(h).slice(2)).toEqual([
                 "CompleteReceivedCommitment Commitment@2 Applied",
@@ -847,8 +972,8 @@ describe("the signing step over the tenant node", () => {
 
     describe("the node's checks on a submission", () => {
         async function pendingAnswer(): Promise<{ h: TenantFlow; rpc: FiberRpcClient; valid: SubmitChannelSignatureParams }> {
-            const h = flow("allow");
-            await openChannel(h, "CompleteReceivedCommitment");
+            const h = flow();
+            await openChannel(h);
             const rpc = new FiberRpcClient({ url: TENANT_NODE_URL, fetch: h.node.fetch });
             const { status } = await rpc.getChannelSigningStatus({ channelId: CHANNEL_ID });
             const outcome = await h.device.dispatch.handle(CHANNEL_ID, status);
@@ -862,11 +987,13 @@ describe("the signing step over the tenant node", () => {
             return { h, rpc, valid };
         }
 
-        it.each<[string, (valid: SubmitChannelSignatureParams) => SubmitChannelSignatureParams, string]>([
+        const UNPUBLISHED_NONCE = getPublicNonce(signingDeviceKeys(vectors), new Uint8Array(32).fill(7));
+
+        it.each<[string, (valid: SubmitChannelSignatureParams, h: TenantFlow) => SubmitChannelSignatureParams, string]>([
             [
                 "a partial signature that does not verify",
                 (valid) => ({ ...valid, partialSignature: new Uint8Array(32).fill(1) }),
-                "Invalid parameter: signature is invalid: Musig2 VerifyError: failed to verify signature: signature is invalid",
+                "Musig2 VerifyError: failed to verify signature: signature is invalid",
             ],
             [
                 "a partial signature at or above the curve order",
@@ -881,36 +1008,72 @@ describe("the signing step over the tenant node", () => {
             [
                 "no next material on an advancing transition",
                 (valid) => ({ ...valid, nextMaterial: null }),
-                "Invalid parameter: channel signer must provide next_material for transition CompleteReceivedCommitment",
+                "Invalid state: External V2 advancement requires fresh next material",
             ],
             [
-                "one nonce for both purposes",
-                (valid) => ({ ...valid, nextMaterial: withMaterial(valid, { nextRevocationNonce: material(valid).nextCommitmentNonce }) }),
-                "Invalid parameter: channel signer commitment and revocation nonces must be distinct",
+                "next material without the point two numbers past the slot",
+                (valid) => ({
+                    ...valid,
+                    nextMaterial: { ...material(valid), commitmentPoints: material(valid).commitmentPoints.slice(0, 1) },
+                }),
+                "Invalid state: External V2 material lacks fresh nonce or exact next commitment points",
+            ],
+            [
+                "a nonce the node already allocated",
+                (valid, h) => ({ ...valid, nextMaterial: { ...material(valid), v2Nonces: [hexToBytes(publicNonceOf(h, 0))] } }),
+                "Invalid state: External V2 nonce was already allocated or published",
+            ],
+            [
+                "one fresh nonce twice",
+                (valid) => ({ ...valid, nextMaterial: { ...material(valid), v2Nonces: [UNPUBLISHED_NONCE, UNPUBLISHED_NONCE] } }),
+                "Invalid state: External V2 nonce was already allocated or published",
             ],
             [
                 "another point than the one the open published",
                 (valid) => ({
                     ...valid,
-                    nextMaterial: withMaterial(valid, { nextCommitmentPoint: hexToBytes(vectors.peer.funding_pubkey) }),
+                    nextMaterial: {
+                        ...material(valid),
+                        commitmentPoints: [
+                            { commitmentNumber: 2, point: hexToBytes(vectors.peer.funding_pubkey) },
+                            ...material(valid).commitmentPoints.slice(1),
+                        ],
+                    },
                 }),
-                "Invalid parameter: channel signer commitment point 2 conflicts with persisted material",
+                "Invalid state: Conflicting external V2 commitment point",
             ],
             [
-                "another revocation nonce than the one the open published",
+                "a point past the lookahead",
                 (valid) => ({
                     ...valid,
-                    nextMaterial: withMaterial(valid, { nextRevocationNonce: getPublicNonce(signingDeviceKeys(vectors), 0, "COMMITMENT") }),
+                    // One past the window: the remote number, 1, and 16 ahead.
+                    nextMaterial: {
+                        ...material(valid),
+                        commitmentPoints: [
+                            ...material(valid).commitmentPoints,
+                            { commitmentNumber: 18, point: hexToBytes(vectors.peer.funding_pubkey) },
+                        ],
+                    },
                 }),
-                "Invalid parameter: channel signer nonce NonceSlot { purpose: Revocation, commitment_number: 2 } conflicts with persisted material",
+                "Invalid state: External V2 commitment point number exceeds lookahead window",
             ],
         ])("refuses %s, leaving the request pending", async (_name, mutate, message) => {
             const { h, rpc, valid } = await pendingAnswer();
-            await expect(rpc.submitChannelSignature(mutate(valid))).rejects.toEqual(
+            const before = h.node.published;
+            await expect(rpc.submitChannelSignature(mutate(valid, h))).rejects.toEqual(
                 new RpcError("submit_channel_signature", -32000, message),
             );
             expect(requests(h)).toEqual(["CompleteReceivedCommitment Commitment@1 unanswered"]);
+            expect(h.node.published).toEqual(before);
             await expect(rpc.submitChannelSignature(valid)).resolves.toBe("Applied");
+        });
+
+        it("installs a point at the lookahead's edge with the material", async () => {
+            const { h, rpc, valid } = await pendingAnswer();
+            const edge = { commitmentNumber: 17, point: hexToBytes(vectors.peer.funding_pubkey) };
+            const nextMaterial = { ...material(valid), commitmentPoints: [...material(valid).commitmentPoints, edge] };
+            await expect(rpc.submitChannelSignature({ ...valid, nextMaterial })).resolves.toBe("Applied");
+            expect(h.node.published.points).toEqual([1, 2, 3, 17]);
         });
 
         it("answers a repeat with AlreadyApplied and another signature for the same request with a mismatch", async () => {
@@ -930,64 +1093,35 @@ describe("the signing step over the tenant node", () => {
             ]);
         });
 
-        it.each(["next_commitment_point", "next_commitment_nonce", "next_revocation_nonce"])(
-            "refuses next material without its %s, leaving the request pending",
+        it.each(["v2_nonces", "commitment_points"])(
+            "reads next material without its %s as an empty list, which the received commitment lacks",
             async (missing) => {
                 const { h, valid } = await pendingAnswer();
-                const { nextCommitmentPoint, nextCommitmentNonce, nextRevocationNonce } = material(valid);
-                const full: Record<string, string> = {
-                    next_commitment_point: bytesToHex(nextCommitmentPoint),
-                    next_commitment_nonce: `0x${bytesToHex(nextCommitmentNonce)}`,
-                    next_revocation_nonce: `0x${bytesToHex(nextRevocationNonce)}`,
+                const { v2Nonces, commitmentPoints } = material(valid);
+                const full: Record<string, unknown> = {
+                    v2_nonces: v2Nonces.map((nonce) => `0x${bytesToHex(nonce)}`),
+                    commitment_points: commitmentPoints.map(({ commitmentNumber, point }) => [
+                        `0x${commitmentNumber.toString(16)}`,
+                        bytesToHex(point),
+                    ]),
                 };
                 const nextMaterial = Object.fromEntries(Object.entries(full).filter(([member]) => member !== missing));
                 const answer = await post(h.node, rawSubmission(valid, nextMaterial));
                 expect(answer).toEqual({
                     jsonrpc: "2.0",
                     id: 4,
-                    error: { code: -32000, message: `Invalid parameter: channel signer next_material missing ${missing} for commitment 2` },
+                    error: {
+                        code: -32000,
+                        message: "Invalid state: External V2 material lacks fresh nonce or exact next commitment points",
+                    },
                 });
                 expect(requests(h)).toEqual(["CompleteReceivedCommitment Commitment@1 unanswered"]);
             },
         );
 
-        it("checks and installs next material sent with a close, which needs none", async () => {
-            const h = await openedUnderAllow();
-            h.node.shutdown();
-            const rpc = new FiberRpcClient({ url: TENANT_NODE_URL, fetch: h.node.fetch });
-            const { status } = await rpc.getChannelSigningStatus({ channelId: CHANNEL_ID });
-            const outcome = await h.device.dispatch.handle(CHANNEL_ID, status);
-            if (outcome.kind !== "signed") throw new Error("the close was not signed");
-            const submission = { channelId: CHANNEL_ID, requestId: outcome.requestId, partialSignature: outcome.partialSignature };
-            const next = buildNextMaterial(signingDeviceKeys(vectors), 3);
-            await expect(
-                rpc.submitChannelSignature({ ...submission, nextMaterial: { ...next, nextRevocationNonce: next.nextCommitmentNonce } }),
-            ).rejects.toEqual(
-                new RpcError(
-                    "submit_channel_signature",
-                    -32000,
-                    "Invalid parameter: channel signer commitment and revocation nonces must be distinct",
-                ),
-            );
-            await expect(rpc.submitChannelSignature({ ...submission, nextMaterial: next })).resolves.toBe("Applied");
-            expect(requests(h).slice(2)).toEqual(["SendClosingSigned Commitment@2 Applied"]);
-            expect(h.node.published).toEqual({
-                nonces: ["Commitment@0", "Commitment@1", "Commitment@2", "Commitment@3", "Revocation@2", "Revocation@3"],
-                points: [1, 2, 3],
-            });
-        });
-
         it("refuses a nonce of another length, leaving the request pending", async () => {
             const { h, valid } = await pendingAnswer();
-            const { nextCommitmentPoint, nextRevocationNonce } = material(valid);
-            const answer = await post(
-                h.node,
-                rawSubmission(valid, {
-                    next_commitment_point: bytesToHex(nextCommitmentPoint),
-                    next_commitment_nonce: "0x12",
-                    next_revocation_nonce: `0x${bytesToHex(nextRevocationNonce)}`,
-                }),
-            );
+            const answer = await post(h.node, rawSubmission(valid, { v2_nonces: ["0x12"], commitment_points: [] }));
             expect(answer).toEqual({
                 jsonrpc: "2.0",
                 id: 4,
@@ -996,22 +1130,26 @@ describe("the signing step over the tenant node", () => {
             expect(requests(h)).toEqual(["CompleteReceivedCommitment Commitment@1 unanswered"]);
         });
 
-        it("installs only the members of partial next material sent with a close", async () => {
-            const h = await openedUnderAllow();
+        it("checks and installs next material sent with a close, which needs none", async () => {
+            const h = await opened();
             h.node.shutdown();
             const rpc = new FiberRpcClient({ url: TENANT_NODE_URL, fetch: h.node.fetch });
             const { status } = await rpc.getChannelSigningStatus({ channelId: CHANNEL_ID });
             const outcome = await h.device.dispatch.handle(CHANNEL_ID, status);
             if (outcome.kind !== "signed") throw new Error("the close was not signed");
-            const next = buildNextMaterial(signingDeviceKeys(vectors), 3);
-            const answer = await post(
-                h.node,
-                rawSubmission(outcome, { next_commitment_nonce: `0x${bytesToHex(next.nextCommitmentNonce)}` }),
+            expect(outcome.nextMaterial).toBeNull();
+            const submission = { channelId: CHANNEL_ID, requestId: outcome.requestId, partialSignature: outcome.partialSignature };
+            const published: NextChannelSignerMaterial = { v2Nonces: [hexToBytes(publicNonceOf(h, 2))], commitmentPoints: [] };
+            await expect(rpc.submitChannelSignature({ ...submission, nextMaterial: published })).rejects.toEqual(
+                new RpcError("submit_channel_signature", -32000, "Invalid state: External V2 nonce was already allocated or published"),
             );
-            expect(answer).toEqual({ jsonrpc: "2.0", id: 4, result: { type: "Applied" } });
+            const fresh: NextChannelSignerMaterial = { v2Nonces: [UNPUBLISHED_NONCE], commitmentPoints: [] };
+            await expect(rpc.submitChannelSignature({ ...submission, nextMaterial: fresh })).resolves.toBe("Applied");
+            expect(requests(h).slice(2)).toEqual(["SendClosingSigned Closing@0 Applied"]);
             expect(h.node.published).toEqual({
-                nonces: ["Commitment@0", "Commitment@1", "Commitment@2", "Commitment@3", "Revocation@2"],
-                points: [1, 2],
+                pool: OPENED_POOL,
+                allocated: ["Commitment@1 device", "Commitment@1 peer", "Commitment@2 device", "Closing@0 device"],
+                points: [1, 2, 3],
             });
         });
 
@@ -1021,7 +1159,7 @@ describe("the signing step over the tenant node", () => {
         });
 
         it("answers a method it does not serve as jsonrpsee does", async () => {
-            const h = await openedUnderAllow();
+            const h = await opened();
             const answer = await post(h.node, { jsonrpc: "2.0", id: 9, method: "abandon_channel", params: [{}] });
             expect(answer).toEqual({ jsonrpc: "2.0", id: 9, error: { code: -32601, message: "Method not found" } });
         });
@@ -1040,7 +1178,7 @@ describe("the signing step over the tenant node", () => {
                 "failed to convert vector into type: params.partial_signature must be 32 bytes of 0x-prefixed lowercase hex",
             ],
         ])("refuses %s params it cannot read as jsonrpsee does", async (method, params, data) => {
-            const h = await openedUnderAllow();
+            const h = await opened();
             const answer = await post(h.node, { jsonrpc: "2.0", id: 5, method, params: [params] });
             expect(answer).toEqual({ jsonrpc: "2.0", id: 5, error: { code: -32602, message: "Invalid params", data } });
         });
@@ -1052,7 +1190,7 @@ describe("the signing step over the tenant node", () => {
                 { channel_id: OTHER_CHANNEL_ID, request_id: `0x${"ab".repeat(32)}`, partial_signature: `0x${"01".repeat(32)}` },
             ],
         ])("refuses %s for a channel it does not hold", async (method, params) => {
-            const h = await openedUnderAllow();
+            const h = await opened();
             const answer = await post(h.node, { jsonrpc: "2.0", id: 6, method, params: [params] });
             expect(answer).toEqual({
                 jsonrpc: "2.0",
@@ -1062,7 +1200,7 @@ describe("the signing step over the tenant node", () => {
         });
 
         it("refuses a submission while no request is pending", async () => {
-            const h = await openedUnderAllow();
+            const h = await opened();
             const rpc = new FiberRpcClient({ url: TENANT_NODE_URL, fetch: h.node.fetch });
             const request = h.node.served[0];
             if (request === undefined) throw new Error("the node served no request");
@@ -1084,7 +1222,7 @@ describe("the signing step over the tenant node", () => {
     });
 });
 
-function rawSubmission(answer: { requestId: Uint8Array; partialSignature: Uint8Array }, nextMaterial: Record<string, string>): unknown {
+function rawSubmission(answer: { requestId: Uint8Array; partialSignature: Uint8Array }, nextMaterial: Record<string, unknown>): unknown {
     const params = {
         channel_id: CHANNEL_ID,
         request_id: `0x${bytesToHex(answer.requestId)}`,
@@ -1094,14 +1232,7 @@ function rawSubmission(answer: { requestId: Uint8Array; partialSignature: Uint8A
     return { jsonrpc: "2.0", id: 4, method: "submit_channel_signature", params: [params] };
 }
 
-function material(valid: SubmitChannelSignatureParams): NonNullable<SubmitChannelSignatureParams["nextMaterial"]> {
+function material(valid: SubmitChannelSignatureParams): NextChannelSignerMaterial {
     if (valid.nextMaterial === null) throw new Error("the answer carries no next material");
     return valid.nextMaterial;
-}
-
-function withMaterial(
-    valid: SubmitChannelSignatureParams,
-    changes: Partial<NonNullable<SubmitChannelSignatureParams["nextMaterial"]>>,
-): SubmitChannelSignatureParams["nextMaterial"] {
-    return { ...material(valid), ...changes };
 }

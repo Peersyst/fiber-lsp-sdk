@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { getRandomValues } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { FiberLspSdk } from "@peersyst/fiber-lsp-sdk";
 import { Agent } from "./agent";
@@ -31,7 +31,7 @@ async function main(): Promise<void> {
     const effects: AgentEffects = {
         fetch,
         now: Date.now,
-        randomBytes: (length) => randomBytes(length),
+        randomBytes: (length) => getRandomValues(new Uint8Array(length)),
         sleep: (ms) => sleep(ms),
         exit: (code) => process.exit(code),
         log: (line) => process.stdout.write(`${line}\n`),

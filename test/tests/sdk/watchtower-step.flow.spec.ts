@@ -1,11 +1,13 @@
 import { bytesToHex, concatBytes, hexToBytes } from "@noble/hashes/utils.js";
-import type { CellDep, Script } from "../../../src/common";
+import type { CellDep, Transaction } from "../../../src/common";
 import type { PolicyEngineOptions, PolicyView, WatchtowerKeyPurpose, WatchtowerSpendRecord } from "../../../src/policy";
 import { CHANNEL_RECORD_KEY_PREFIX } from "../../../src/policy";
+import type { WatchtowerSigningRequest } from "../../../src/protocol";
+import { decodeWatchtowerSigningStatus } from "../../../src/protocol";
 import type { SubmitWatchtowerSignatureParams } from "../../../src/rpc";
 import { FiberRpcClient, RpcError } from "../../../src/rpc";
 import type { SdkEvent } from "../../../src/sdk";
-import type { WireField } from "../../../src/wire";
+import { encodeTransaction } from "../../../src/wire";
 import { InMemorySignerStorage } from "../../mocks/policy";
 import { asList, asRecord } from "../../utils/json-shape";
 import { loadSigningVectors, toCkbCellDep, watchtowerApprovalOf } from "../../utils/signing-vectors";
@@ -26,21 +28,21 @@ import {
     tick,
     ticks,
 } from "../../utils/tenant-flow";
-import type { InMemoryTenantNode, TenantNodeForceClose, TenantNodePayment } from "../../utils/tenant-node";
+import type { InMemoryTenantNode, TenantNodeForceClose, TenantNodePayment, TenantNodeWatchtowerServed } from "../../utils/tenant-node";
 import { writes } from "../../utils/stored-records";
 import { rejection } from "../../utils/rejection";
 
 const vectors = loadSigningVectors();
 
 const APPROVAL = watchtowerApprovalOf(vectors);
-const APPROVED: PolicyEngineOptions = { nonceReuse: "allow", watchtower: APPROVAL };
-const UNAPPROVED: PolicyEngineOptions = { nonceReuse: "allow" };
+const APPROVED: PolicyEngineOptions = { watchtower: APPROVAL };
+const UNAPPROVED: PolicyEngineOptions = {};
 
 const PREIMAGE = "9c4e2a7b1d3f5e8a0c6b4d2f1e3a5c7b9d0e2f4a6c8b1d3e5f7a9c0b2d4e6f81";
-// Under PREIMAGE's sha256, which the node learns as the payee.
+// Under PREIMAGE's sha256, which the node learns as the payee; above the 61 CKB and fee buffer a payout funds itself with.
 const INBOUND: TenantNodePayment = {
     paymentHash: "32df43e34e9725d638e55b4e2555daf427e0bf85db599dcae76e0b35bfdb6fcc",
-    amountShannons: "2250000000",
+    amountShannons: "7500000000",
     hashAlgorithm: "sha256",
     expiryMs: "1760608800000",
 };
@@ -54,11 +56,9 @@ const OUTBOUND_BUDGET = "1600000000";
 
 const FUNDING_CELL_DEPS: CellDep[] = vectors.watchtower.funding_cell_deps.map(toCkbCellDep);
 
-// The node's lock is the destination the host approves: fiber's watchtower pays the node it runs on.
 const FORCE_CLOSE: TenantNodeForceClose = {
     fundingCellDeps: FUNDING_CELL_DEPS,
     settlementCellDeps: vectors.watchtower.settlement_cell_deps.map(toCkbCellDep),
-    nodeLock: APPROVAL.destination,
     // Past the outbound TLC's expiry, short of the inbound one's.
     medianTimeMs: "1760600000000",
     preimages: [PREIMAGE],
@@ -66,31 +66,37 @@ const FORCE_CLOSE: TenantNodeForceClose = {
 };
 // Short of both expiries.
 const EARLY_MEDIAN_TIME_MS = "1760580000000";
-// Past both: the peer times the inbound TLC out.
-const PEER_FIRST_MEDIAN_TIME_MS = "1760612400000";
+// Past both.
+const LATE_MEDIAN_TIME_MS = "1760612400000";
 
 // The funding lock's dep as a peer configured otherwise resolves it.
 const OTHER_FUNDING_CELL_DEPS: CellDep[] = [
     { outPoint: { txHash: hexToBytes("8d2f4b6a1c3e5d7f9b0a2c4e6d8f1a3b5c7e9d0f2a4b6c8e1d3f5a7b9c0e2d4f"), index: 0 }, depType: "code" },
     ...FUNDING_CELL_DEPS.slice(1),
 ];
-// Other cells of the node's, under which the rebuilt spend's request id sorts below the first one's, and above.
-const LOWER_ID_SPONSOR = "node's backup";
-const HIGHER_ID_SPONSOR = "node's second";
-const ELSEWHERE: Script = {
-    codeHash: hexToBytes("9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8"),
-    hashType: "type",
-    args: hexToBytes("4f2b8e6d1c3a5b7d9f0e2c4a6b8d0f1e3c5a7b9d"),
-};
+
+// The node's clock when it sees the channel force closed: fiber's watchtower holds a request and backs off on it.
+const CLOSED_AT_MS = 1_760_600_000_000;
+// `WATCHTOWER_HOLD_MS` (`ckb/held_cells.rs:23`) and the first backoff (`watchtower/actor.rs:616-628`).
+const HOLD_MS = 1_800_000;
+const FIRST_BACKOFF_MS = 300_000;
 
 const SOURCE_REFUSAL =
     "watchtower source: input 0, spent with a since, must be the cell of the last local or remote commitment signed, or of the " +
     "remote one before it, and the settlement body is none of theirs";
+const TIMEOUT_REFUSAL =
+    "watchtower timeout: the spend needs an input whose since is the absolute timestamp 0x4000000068f07bd0 or later, which only a " +
+    "wallet cell carries, and the device funds a spend from its payout alone";
+const UNAPPROVED_REFUSAL = "watchtower option: the host approved no destination, so the device signs no watchtower spend";
+
+// A well-formed transaction with nothing to spend, for the checks that come before fiber looks a request up.
+const EMPTY_TX = { version: "0x0", cell_deps: [], header_deps: [], inputs: [], outputs: [], outputs_data: [], witnesses: [] };
 
 // The channel step lists while the channel is open; the two signing steps read their status alone.
 const SIGNED_TICK = ["list_channels", "get_channel_signing_status", "submit_channel_signature", "get_watchtower_signing_status"];
 // The first tick past a force close: the channel step sees it closed and forgets it, the signing step polls it no more.
 const CLOSING_TICK = ["list_channels", "get_watchtower_signing_status", "submit_watchtower_signature"];
+const UNSPENT_CLOSING_TICK = ["list_channels", "get_watchtower_signing_status"];
 // Then only the watchtower step polls it: no call fiber would wake an evicted tenant for.
 const SPENT_TICK = ["get_watchtower_signing_status", "submit_watchtower_signature"];
 const UNSPENT_TICK = ["get_watchtower_signing_status"];
@@ -99,13 +105,13 @@ function device(node: InMemoryTenantNode, policy: PolicyEngineOptions, storage: 
     return tenantDevice(node, { policy, watchtower: true, channelStep: true, storage });
 }
 
-function flow(policy: PolicyEngineOptions): TenantFlow {
-    const node = tenantNode();
+function flow(policy: PolicyEngineOptions, now?: () => number): TenantFlow {
+    const node = tenantNode([CHANNEL_INDEX], now);
     return { node, device: device(node, policy, new InMemorySignerStorage()) };
 }
 
 async function open(h: TenantFlow): Promise<void> {
-    await openChannel(h, "CompleteReceivedCommitment");
+    await openChannel(h);
     await start(h.device);
     await tick(h.device);
 }
@@ -137,6 +143,22 @@ function spends(h: TenantFlow): string[] {
     );
 }
 
+function servedAt(h: TenantFlow, index: number): TenantNodeWatchtowerServed {
+    const request = h.node.watchtowerServed[index];
+    if (request === undefined) throw new Error(`the node served no request ${index}`);
+    return request;
+}
+
+// The payout of each spend the device submitted, as it funded it.
+function submittedPayouts(h: TenantFlow): unknown[] {
+    return h.node.calls
+        .filter((call) => call.method === "submit_watchtower_signature")
+        .map((call) => {
+            const signed = asRecord(asRecord(call.params, "params").signed_transaction, "signed_transaction");
+            return asList(signed.outputs, "outputs", (output) => output).at(-1);
+        });
+}
+
 function chain(h: TenantFlow): string[] {
     return h.node.onchain.map((tx) => `${tx.by} ${tx.what}`);
 }
@@ -144,37 +166,55 @@ function chain(h: TenantFlow): string[] {
 function watchtowerSignings(device: TenantDevice): string[] {
     return device.events.flatMap((event) => {
         if (event.type === "ERROR") return [`ERROR ${event.error.code}`];
+        if (event.type === "WATCHTOWER_BACKOFF") return [`Backoff ${event.consecutiveExpiredRequests}`];
         if (event.type !== "WATCHTOWER_SIGNING") return [];
         return [`${purposeOf(event.purpose)} ${event.outcome === "refused" ? `refused ${event.error.code}` : event.outcome}`];
     });
 }
 
-function signedEventsOf(h: TenantFlow): SdkEvent[] {
-    return h.node.watchtowerServed.map((served) => ({
+function signedEventsOf(requests: TenantNodeWatchtowerServed[]): SdkEvent[] {
+    return requests.map(({ requestId, purpose }) => ({
         type: "WATCHTOWER_SIGNING",
         channelId: CHANNEL_ID,
-        requestId: served.requestId,
-        purpose: served.purpose,
+        requestId,
+        purpose,
         outcome: "signed",
     }));
 }
 
-function watchtowerEventsOf(device: TenantDevice): SdkEvent[] {
-    return device.events.filter((event) => event.type === "WATCHTOWER_SIGNING");
+function refusedEventOf({ requestId, purpose }: TenantNodeWatchtowerServed, message: string): SdkEvent {
+    return {
+        type: "WATCHTOWER_SIGNING",
+        channelId: CHANNEL_ID,
+        requestId,
+        purpose,
+        outcome: "refused",
+        error: { code: "policy_refusal", message },
+    };
 }
 
-function appliedSpendsOf(h: TenantFlow, view: PolicyView): WatchtowerSpendRecord[] {
-    return h.node.watchtowerServed.map((served) => {
-        if (served.signature === null) throw new Error(`fiber applied no signature for ${served.requestId}`);
+function backoffEventOf(retryAfterMs: number, consecutiveExpiredRequests: number): SdkEvent {
+    return { type: "WATCHTOWER_BACKOFF", channelId: CHANNEL_ID, retryAfterMs: BigInt(retryAfterMs), consecutiveExpiredRequests };
+}
+
+function watchtowerEventsOf(device: TenantDevice): SdkEvent[] {
+    return device.events.filter((event) => event.type === "WATCHTOWER_SIGNING" || event.type === "WATCHTOWER_BACKOFF");
+}
+
+// What the record keeps of each spend fiber applied: the payout the device funded, as fiber took it.
+function appliedSpendsOf(view: PolicyView, requests: TenantNodeWatchtowerServed[]): WatchtowerSpendRecord[] {
+    return requests.map((request) => {
+        if (request.signature === null || request.payout === null) throw new Error(`fiber applied no signature for ${request.requestId}`);
         return {
-            requestId: served.requestId.slice(2),
-            purpose: served.purpose,
+            requestId: request.requestId.slice(2),
+            purpose: request.purpose,
             view,
-            commitmentNumber: served.commitmentNumber,
-            tlcEntry: served.tlcEntry,
-            txHash: served.txHash,
-            remainder: served.remainder === null ? null : { output: served.remainder, outputData: "" },
-            signature: served.signature,
+            commitmentNumber: request.commitmentNumber,
+            tlcEntry: request.tlcEntry,
+            templateHash: request.templateHash,
+            remainder: request.remainder === null ? null : { output: request.remainder, outputData: "" },
+            payout: { output: request.payout, outputData: "" },
+            signature: request.signature,
             applied: true,
         };
     });
@@ -193,12 +233,19 @@ async function expectRefused(h: TenantFlow, spend: string, refusal: string): Pro
     await tick(h.device, 2);
     // The channel step forgets the closed channel; the refusals write nothing.
     expect(writes(h.device.storage)).toEqual(["fiber-lsp-sdk:activity"]);
-    expect(methods(h, sent)).toEqual(["list_channels", ...ticks(UNSPENT_TICK, 2)]);
+    expect(methods(h, sent)).toEqual([...UNSPENT_CLOSING_TICK, ...UNSPENT_TICK]);
     expect(spends(h)).toEqual([`${spend} unanswered`]);
     const purpose = spend.split(" ")[0];
     expect(watchtowerSignings(h.device)).toEqual([`${purpose} ${refusal}`, `${purpose} ${refusal}`]);
     expect(await recordOf(h.device)).toEqual(before);
     expect(before.watchtowerSpends).toBeUndefined();
+}
+
+async function readRequest(rpc: FiberRpcClient): Promise<WatchtowerSigningRequest> {
+    const { status } = await rpc.getWatchtowerSigningStatus({ channelId: CHANNEL_ID });
+    const request = decodeWatchtowerSigningStatus(status);
+    if (request.kind !== "required") throw new Error(`the watchtower asks for no signature: ${request.kind}`);
+    return request;
 }
 
 describe("the watchtower step over the tenant node", () => {
@@ -214,117 +261,124 @@ describe("the watchtower step over the tenant node", () => {
     });
 
     describe("a force close with a TLC each way in flight", () => {
-        it("sweeps the device's own commitment: the outbound TLC by timeout, the inbound one by preimage, then its balance", async () => {
-            const h = await inFlight(APPROVED);
-            const sent = h.node.calls.length;
-            h.node.forceClose("local", FORCE_CLOSE);
-            await tick(h.device, 4);
-            expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...ticks(SPENT_TICK, 2), ...UNSPENT_TICK]);
-            expect(spends(h)).toEqual([
-                "Tlc@3 outbound TLC by timeout Applied",
-                "Tlc@2 inbound TLC by preimage Applied",
-                "Settlement settlement Applied",
-            ]);
-            expect(chain(h)).toEqual([
-                "node local commitment",
-                "node outbound TLC by timeout",
-                "node inbound TLC by preimage",
-                "node settlement",
-            ]);
-            expect(watchtowerEventsOf(h.device)).toEqual(signedEventsOf(h));
-            expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf(h, "local"));
-        });
-
-        it("sweeps the peer's commitment: the inbound TLC by preimage, the outbound one by timeout, then the device's balance", async () => {
-            const h = await inFlight(APPROVED);
-            const sent = h.node.calls.length;
-            h.node.forceClose("remote", FORCE_CLOSE);
-            await tick(h.device, 4);
-            expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...ticks(SPENT_TICK, 2), ...UNSPENT_TICK]);
-            expect(spends(h)).toEqual([
-                "Tlc@2 inbound TLC by preimage Applied",
-                "Tlc@3 outbound TLC by timeout Applied",
-                "Settlement settlement Applied",
-            ]);
-            expect(chain(h)).toEqual([
-                "peer remote commitment",
-                "node inbound TLC by preimage",
-                "node outbound TLC by timeout",
-                "node settlement",
-            ]);
-            expect(watchtowerEventsOf(h.device)).toEqual(signedEventsOf(h));
-            expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf(h, "remote"));
-        });
+        it.each<[PolicyView, string]>([
+            ["local", "node local commitment"],
+            ["remote", "peer remote commitment"],
+        ])(
+            "sweeps the %s commitment: the inbound TLC by preimage, then the balance ahead of the expired outbound TLC, whose timeout it refuses",
+            async (view, broadcast) => {
+                const h = await inFlight(APPROVED);
+                const sent = h.node.calls.length;
+                h.node.forceClose(view, FORCE_CLOSE);
+                await tick(h.device, 4);
+                expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...SPENT_TICK, ...ticks(UNSPENT_TICK, 2)]);
+                expect(spends(h)).toEqual([
+                    "Tlc@2 inbound TLC by preimage Applied",
+                    "Settlement settlement Applied",
+                    "Tlc@3 outbound TLC by timeout unanswered",
+                ]);
+                expect(chain(h)).toEqual([broadcast, "node inbound TLC by preimage", "node settlement"]);
+                // To the approved destination, less the fee its size takes at the approved rate: 837 shannons off the inbound TLC's 75 CKB.
+                expect(submittedPayouts(h)).toEqual([
+                    { capacity: "0x1bf08e7bb", lock: vectors.watchtower.destination, type: null },
+                    { capacity: "0x106a209e3c", lock: vectors.watchtower.destination, type: null },
+                ]);
+                const [inbound, settlement, timeout] = [servedAt(h, 0), servedAt(h, 1), servedAt(h, 2)];
+                expect(watchtowerEventsOf(h.device)).toEqual([
+                    ...signedEventsOf([inbound, settlement]),
+                    refusedEventOf(timeout, TIMEOUT_REFUSAL),
+                    refusedEventOf(timeout, TIMEOUT_REFUSAL),
+                ]);
+                expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf(view, [inbound, settlement]));
+            },
+        );
 
         // No signature covers them: the device names the commitment cell by the settlement body it carries.
         it("sweeps the peer's commitment broadcast with funding lock cell deps of the peer's own", async () => {
             const h = await inFlight(APPROVED);
             const sent = h.node.calls.length;
             h.node.forceClose("remote", { ...FORCE_CLOSE, fundingCellDeps: OTHER_FUNDING_CELL_DEPS });
-            await tick(h.device, 4);
-            expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...ticks(SPENT_TICK, 2), ...UNSPENT_TICK]);
+            await tick(h.device, 3);
+            expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...SPENT_TICK, ...UNSPENT_TICK]);
             expect(spends(h)).toEqual([
                 "Tlc@2 inbound TLC by preimage Applied",
-                "Tlc@3 outbound TLC by timeout Applied",
                 "Settlement settlement Applied",
+                "Tlc@3 outbound TLC by timeout unanswered",
             ]);
-            expect(watchtowerEventsOf(h.device)).toEqual(signedEventsOf(h));
-            expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf(h, "remote"));
+            expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf("remote", h.node.watchtowerServed.slice(0, 2)));
         });
 
-        it("signs the inbound TLC's claim by preimage at once, and the outbound one's only once the node asks for it past its expiry", async () => {
+        it("claims the inbound TLC by preimage at once, and settles the balance only once the outbound TLC has expired", async () => {
             const h = await inFlight(APPROVED);
             const sent = h.node.calls.length;
             h.node.forceClose("local", { ...FORCE_CLOSE, medianTimeMs: EARLY_MEDIAN_TIME_MS });
             await tick(h.device, 2);
             expect(spends(h)).toEqual(["Tlc@2 inbound TLC by preimage Applied"]);
             h.node.passTime(FORCE_CLOSE.medianTimeMs);
-            await tick(h.device, 3);
-            expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...UNSPENT_TICK, ...ticks(SPENT_TICK, 2), ...UNSPENT_TICK]);
+            await tick(h.device, 2);
+            expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...UNSPENT_TICK, ...SPENT_TICK, ...UNSPENT_TICK]);
             expect(spends(h)).toEqual([
                 "Tlc@2 inbound TLC by preimage Applied",
-                "Tlc@3 outbound TLC by timeout Applied",
                 "Settlement settlement Applied",
+                "Tlc@3 outbound TLC by timeout unanswered",
             ]);
-            expect(watchtowerEventsOf(h.device)).toEqual(signedEventsOf(h));
-            expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf(h, "local"));
+            expect(chain(h)).toEqual(["node local commitment", "node inbound TLC by preimage", "node settlement"]);
+            expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf("local", h.node.watchtowerServed.slice(0, 2)));
         });
 
-        it("signs no claim of the inbound TLC the node holds no preimage for, and the device's balance once that TLC has expired", async () => {
+        it("refuses the outbound TLC's timeout while the inbound TLC is unexpired with no preimage, then settles once both expired", async () => {
             const h = await inFlight(APPROVED);
             const sent = h.node.calls.length;
             h.node.forceClose("local", { ...FORCE_CLOSE, preimages: [] });
             await tick(h.device, 2);
-            h.node.passTime(PEER_FIRST_MEDIAN_TIME_MS);
+            expect(spends(h)).toEqual(["Tlc@3 outbound TLC by timeout unanswered"]);
+            h.node.passTime(LATE_MEDIAN_TIME_MS);
             await tick(h.device, 2);
-            expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...UNSPENT_TICK, ...SPENT_TICK, ...UNSPENT_TICK]);
-            expect(spends(h)).toEqual(["Tlc@3 outbound TLC by timeout Applied", "Settlement settlement Applied"]);
-            expect(chain(h)).toEqual(["node local commitment", "node outbound TLC by timeout", "node settlement"]);
-            expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf(h, "local"));
+            expect(methods(h, sent)).toEqual([...UNSPENT_CLOSING_TICK, ...UNSPENT_TICK, ...SPENT_TICK, ...UNSPENT_TICK]);
+            // The balance outranks the timeout fiber keeps pending; its landing prunes it, and the remainder's is a new request.
+            expect(spends(h)).toEqual([
+                "Tlc@3 outbound TLC by timeout unanswered",
+                "Settlement settlement Applied",
+                "Tlc@3 outbound TLC by timeout unanswered",
+            ]);
+            expect(watchtowerSignings(h.device)).toEqual([
+                "Tlc@3 refused policy_refusal",
+                "Tlc@3 refused policy_refusal",
+                "Settlement signed",
+                "Tlc@3 refused policy_refusal",
+            ]);
+            expect(chain(h)).toEqual(["node local commitment", "node settlement"]);
+            expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf("local", h.node.watchtowerServed.slice(1, 2)));
         });
 
-        it("claims the device's TLC from the peer's remainder, then settles as the last party once the peer has", async () => {
+        it("settles the balance from the peer's remainder once the peer timed the inbound TLC out", async () => {
             const h = await inFlight(APPROVED);
             const sent = h.node.calls.length;
-            h.node.forceClose("local", { ...FORCE_CLOSE, medianTimeMs: PEER_FIRST_MEDIAN_TIME_MS });
+            h.node.forceClose("local", { ...FORCE_CLOSE, medianTimeMs: LATE_MEDIAN_TIME_MS });
             h.node.peerSpend();
-            await tick(h.device);
-            h.node.peerSpend();
-            await tick(h.device, 2);
-            expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...SPENT_TICK, ...UNSPENT_TICK]);
-            expect(spends(h)).toEqual(["Tlc@3 outbound TLC by timeout Applied", "Settlement settlement as the last party Applied"]);
-            expect(chain(h)).toEqual([
-                "node local commitment",
-                "peer outbound TLC by timeout",
-                "node outbound TLC by timeout",
-                "peer settlement",
-                "node settlement as the last party",
-            ]);
-            expect(watchtowerEventsOf(h.device)).toEqual(signedEventsOf(h));
+            await tick(h.device, 3);
+            expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...ticks(UNSPENT_TICK, 2)]);
+            expect(spends(h)).toEqual(["Settlement settlement Applied", "Tlc@3 outbound TLC by timeout unanswered"]);
+            expect(chain(h)).toEqual(["node local commitment", "peer outbound TLC by timeout", "node settlement"]);
             const record = await recordOf(h.device);
-            expect(record.watchtowerSpends).toEqual(appliedSpendsOf(h, "local"));
-            expect(record.watchtowerSpends?.map(({ remainder }) => remainder !== null)).toEqual([true, false]);
+            expect(record.watchtowerSpends).toEqual(appliedSpendsOf("local", h.node.watchtowerServed.slice(0, 1)));
+            expect(record.watchtowerSpends?.map(({ remainder }) => remainder !== null)).toEqual([true]);
         });
+    });
+
+    it("settles as the last party once the peer settled first, taking the whole cell", async () => {
+        const h = flow(APPROVED);
+        await open(h);
+        const sent = h.node.calls.length;
+        h.node.forceClose("local", FORCE_CLOSE);
+        h.node.peerSpend();
+        await tick(h.device, 2);
+        expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...UNSPENT_TICK]);
+        expect(spends(h)).toEqual(["Settlement settlement as the last party Applied"]);
+        expect(chain(h)).toEqual(["node local commitment", "peer settlement", "node settlement as the last party"]);
+        const record = await recordOf(h.device);
+        expect(record.watchtowerSpends).toEqual(appliedSpendsOf("local", h.node.watchtowerServed));
+        expect(record.watchtowerSpends?.map(({ remainder }) => remainder)).toEqual([null]);
     });
 
     it("signs the spends of the peer's commitment before its last, which the peer may broadcast until it revokes it", async () => {
@@ -345,8 +399,8 @@ describe("the watchtower step over the tenant node", () => {
         expect(spends(h)).toEqual(["Tlc@2 inbound TLC by preimage Applied", "Settlement settlement Applied"]);
         expect(h.node.watchtowerServed.map(({ commitmentNumber }) => commitmentNumber)).toEqual([2, 2]);
         expect(chain(h)).toEqual(["peer remote commitment", "node inbound TLC by preimage", "node settlement"]);
-        expect(watchtowerEventsOf(h.device)).toEqual(signedEventsOf(h));
-        expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf(h, "remote"));
+        expect(watchtowerEventsOf(h.device)).toEqual(signedEventsOf(h.node.watchtowerServed));
+        expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf("remote", h.node.watchtowerServed));
     });
 
     it("settles a commitment with no TLC in flight in one spend of the device's balance", async () => {
@@ -358,10 +412,10 @@ describe("the watchtower step over the tenant node", () => {
         expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...UNSPENT_TICK]);
         expect(spends(h)).toEqual(["Settlement settlement Applied"]);
         expect(chain(h)).toEqual(["peer remote commitment", "node settlement"]);
-        expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf(h, "remote"));
+        expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf("remote", h.node.watchtowerServed));
     });
 
-    // Fiber creates the watch row at `RemoteTxComplete` (`event_handler.rs:41-65`), and answers "watched channel not found" before.
+    // Fiber creates the watch row at `RemoteTxComplete` (`event_handler.rs:162-208`), and answers "watched channel not found" before.
     it("reads nothing pending while the channel opens unwatched, then signs its spend once fiber watches it", async () => {
         const h = flow(APPROVED);
         await negotiateChannel(h);
@@ -370,7 +424,7 @@ describe("the watchtower step over the tenant node", () => {
         const opening = ["list_channels", "get_channel_signing_status", "get_watchtower_signing_status"];
         expect(methods(h)).toEqual(ticks(opening, 2));
         expect(h.device.events).toEqual([]);
-        h.node.completeTxCollaboration("CompleteReceivedCommitment");
+        h.node.completeTxCollaboration();
         await tick(h.device, 2);
         const sent = h.node.calls.length;
         h.node.forceClose("remote", FORCE_CLOSE);
@@ -378,10 +432,10 @@ describe("the watchtower step over the tenant node", () => {
         expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...UNSPENT_TICK]);
         expect(spends(h)).toEqual(["Settlement settlement Applied"]);
         expect(watchtowerSignings(h.device)).toEqual(["Settlement signed"]);
-        expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf(h, "remote"));
+        expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf("remote", h.node.watchtowerServed));
     });
 
-    // Fiber deletes the watch row of a channel closed cooperatively and never creates one after (`event_handler.rs:66-76`).
+    // Fiber deletes the watch row of a channel closed cooperatively and never creates one after (`event_handler.rs:209-218`).
     it("drops a channel closed cooperatively once the node no longer watches it, and then calls the node for nothing", async () => {
         const h = flow(APPROVED);
         await open(h);
@@ -421,38 +475,33 @@ describe("the watchtower step over the tenant node", () => {
     it("refuses every spend while the host approved no destination, signing nothing, and the node keeps the first waiting", async () => {
         const h = await inFlight(UNAPPROVED);
         h.node.forceClose("local", FORCE_CLOSE);
-        await expectRefused(h, "Tlc@3 outbound TLC by timeout", "refused policy_refusal");
-        expect(refusalOf(h.device)).toBe("watchtower option: the host approved no destination, so the device signs no watchtower spend");
+        await expectRefused(h, "Tlc@2 inbound TLC by preimage", "refused policy_refusal");
+        expect(refusalOf(h.device)).toBe(UNAPPROVED_REFUSAL);
         expect(chain(h)).toEqual(["node local commitment"]);
     });
 
     it("signs the spend the node kept waiting once the host approves a destination after the device was built, rebuilding nothing", async () => {
         const h = await inFlight(UNAPPROVED);
         h.node.forceClose("local", FORCE_CLOSE);
-        await expectRefused(h, "Tlc@3 outbound TLC by timeout", "refused policy_refusal");
+        await expectRefused(h, "Tlc@2 inbound TLC by preimage", "refused policy_refusal");
         const refused = h.node.watchtowerServed[0]?.requestId;
         h.device.policy.setWatchtowerApproval(APPROVAL);
-        await tick(h.device, 4);
+        await tick(h.device, 3);
         expect(spends(h)).toEqual([
-            "Tlc@3 outbound TLC by timeout Applied",
             "Tlc@2 inbound TLC by preimage Applied",
             "Settlement settlement Applied",
+            "Tlc@3 outbound TLC by timeout unanswered",
         ]);
         expect(h.node.watchtowerServed[0]?.requestId).toBe(refused);
         expect(watchtowerSignings(h.device)).toEqual([
-            "Tlc@3 refused policy_refusal",
-            "Tlc@3 refused policy_refusal",
-            "Tlc@3 signed",
+            "Tlc@2 refused policy_refusal",
+            "Tlc@2 refused policy_refusal",
             "Tlc@2 signed",
             "Settlement signed",
+            "Tlc@3 refused policy_refusal",
         ]);
-        expect(chain(h)).toEqual([
-            "node local commitment",
-            "node outbound TLC by timeout",
-            "node inbound TLC by preimage",
-            "node settlement",
-        ]);
-        expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf(h, "local"));
+        expect(chain(h)).toEqual(["node local commitment", "node inbound TLC by preimage", "node settlement"]);
+        expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf("local", h.node.watchtowerServed.slice(0, 2)));
     });
 
     it("signs the same bytes again after a lost answer, and takes the node's AlreadyApplied as success", async () => {
@@ -473,75 +522,86 @@ describe("the watchtower step over the tenant node", () => {
         await tick(restarted, 3);
         const calls = node.calls;
         // The crashed device's tick saw the close: the restarted one polls the watchtower alone.
-        expect(methods(h, parked + 1)).toEqual([...ticks(SPENT_TICK, 3), ...UNSPENT_TICK]);
+        expect(methods(h, parked + 1)).toEqual([...ticks(SPENT_TICK, 2), ...ticks(UNSPENT_TICK, 2)]);
         expect(calls[parked + 2]?.params).toEqual(calls[parked]?.params);
         expect(spends(h)).toEqual([
-            "Tlc@3 outbound TLC by timeout Applied+AlreadyApplied",
-            "Tlc@2 inbound TLC by preimage Applied",
+            "Tlc@2 inbound TLC by preimage Applied+AlreadyApplied",
             "Settlement settlement Applied",
+            "Tlc@3 outbound TLC by timeout unanswered",
         ]);
         expect(watchtowerSignings(crashed)).toEqual([]);
-        expect(watchtowerEventsOf(restarted)).toEqual(signedEventsOf(h));
-        expect((await recordOf(restarted)).watchtowerSpends).toEqual(appliedSpendsOf(h, "local"));
+        expect(watchtowerSignings(restarted)).toEqual([
+            "Tlc@2 signed",
+            "Settlement signed",
+            "Tlc@3 refused policy_refusal",
+            "Tlc@3 refused policy_refusal",
+        ]);
+        expect((await recordOf(restarted)).watchtowerSpends).toEqual(appliedSpendsOf("local", node.watchtowerServed.slice(0, 2)));
     });
 
-    // Fiber keeps the request a rebuild supersedes pending, and serves the lowest id first (`fiber-types/src/watchtower.rs:266-268`).
-    describe("a spend fiber rebuilds for an unlock the device signed", () => {
-        async function firstRequestPending(): Promise<{ h: TenantFlow; status: WireField }> {
-            const h = flow(APPROVED);
+    // Fiber expires a request at its hold's end and backs off before it issues the unlock again (`watchtower/actor.rs:943-997`).
+    describe("a request left unsigned past fiber's hold", () => {
+        // The force close's settlement, its request issued while the device does not poll.
+        async function issuedUnpolled(policy: PolicyEngineOptions): Promise<{ h: TenantFlow; clock: { ms: number }; sent: number }> {
+            const clock = { ms: CLOSED_AT_MS };
+            const h = flow(policy, () => clock.ms);
             await open(h);
             h.node.forceClose("remote", FORCE_CLOSE);
-            const rpc = new FiberRpcClient({ url: TENANT_NODE_URL, fetch: h.node.fetch });
-            const { status } = await rpc.getWatchtowerSigningStatus({ channelId: CHANNEL_ID });
-            return { h, status };
+            const request = await readRequest(new FiberRpcClient({ url: TENANT_NODE_URL, fetch: h.node.fetch }));
+            expect(request.expiresAtMs).toBe(BigInt(CLOSED_AT_MS + HOLD_MS));
+            return { h, clock, sent: h.node.calls.length };
         }
 
-        function submissionsOf(h: TenantFlow): unknown[] {
-            return h.node.calls.filter((call) => call.method === "submit_watchtower_signature").map((call) => call.params);
-        }
-
-        it("signs it unclaimed when the first one's submission was lost, then keeps the first, which fiber confirms after", async () => {
-            const { h, status } = await firstRequestPending();
-            // The device signs the first request, and its submission never reaches the node.
-            if ((await h.device.dispatch.handleWatchtower(CHANNEL_ID, status)).kind !== "signed")
-                throw new Error("the spend was not signed");
-            h.node.fundSpendsFrom(LOWER_ID_SPONSOR);
-            const sent = h.node.calls.length;
-            await tick(h.device, 3);
-            const [first, rebuilt] = h.node.watchtowerServed;
-            if (first === undefined || rebuilt === undefined) throw new Error("the node rebuilt no spend");
-            expect(rebuilt.requestId < first.requestId).toBe(true);
-            expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...SPENT_TICK, ...UNSPENT_TICK]);
-            expect(submissionsOf(h)).toEqual([
-                { channel_id: CHANNEL_ID, request_id: rebuilt.requestId, signature: `0x${rebuilt.signature ?? ""}` },
-                { channel_id: CHANNEL_ID, request_id: first.requestId, signature: `0x${first.signature ?? ""}` },
-            ]);
-            expect(spends(h)).toEqual(["Settlement settlement Applied", "Settlement settlement Applied"]);
-            // The rebuilt spend lands; fiber still takes the first one's signature once it serves it again.
-            expect(h.node.onchain.map(({ txHash }) => txHash)).toEqual([expect.any(String), rebuilt.txHash]);
-            expect(watchtowerEventsOf(h.device)).toEqual(signedEventsOf(h).reverse());
-            expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf(h, "remote").slice(0, 1));
+        it("is signed on its hold's last millisecond", async () => {
+            const { h, clock, sent } = await issuedUnpolled(APPROVED);
+            clock.ms = CLOSED_AT_MS + HOLD_MS - 1;
+            await tick(h.device, 2);
+            expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...UNSPENT_TICK]);
+            expect(spends(h)).toEqual(["Settlement settlement Applied"]);
+            expect(chain(h)).toEqual(["peer remote commitment", "node settlement"]);
+            expect(watchtowerEventsOf(h.device)).toEqual(signedEventsOf(h.node.watchtowerServed));
         });
 
-        it("signs it unclaimed when the first one's mark was lost, keeping the first unconfirmed", async () => {
-            const { h } = await firstRequestPending();
-            h.node.fundSpendsFrom(HIGHER_ID_SPONSOR);
-            jest.spyOn(h.device.policy, "markWatchtowerSpendApplied").mockRejectedValueOnce(new TypeError("storage is full"));
-            const sent = h.node.calls.length;
-            await tick(h.device, 3);
-            const [first, rebuilt] = h.node.watchtowerServed;
-            if (first === undefined || rebuilt === undefined) throw new Error("the node rebuilt no spend");
-            expect(first.requestId < rebuilt.requestId).toBe(true);
-            expect(methods(h, sent)).toEqual([...CLOSING_TICK, ...SPENT_TICK, ...UNSPENT_TICK]);
-            expect(submissionsOf(h)).toEqual([
-                { channel_id: CHANNEL_ID, request_id: first.requestId, signature: `0x${first.signature ?? ""}` },
-                { channel_id: CHANNEL_ID, request_id: rebuilt.requestId, signature: `0x${rebuilt.signature ?? ""}` },
-            ]);
-            expect(spends(h)).toEqual(["Settlement settlement Applied", "Settlement settlement Applied"]);
-            expect(h.node.onchain.map(({ txHash }) => txHash)).toEqual([expect.any(String), rebuilt.txHash]);
-            expect(watchtowerSignings(h.device)).toEqual(["ERROR poll_failed", "Settlement signed"]);
-            const [recorded] = appliedSpendsOf(h, "remote");
-            expect((await recordOf(h.device)).watchtowerSpends).toEqual([{ ...recorded, applied: false }]);
+        it("expires at its hold's end into a backoff, and the unlock comes back under a fresh request id once it ends", async () => {
+            const { h, clock, sent } = await issuedUnpolled(APPROVED);
+            const retryAfterMs = CLOSED_AT_MS + HOLD_MS + FIRST_BACKOFF_MS;
+            clock.ms = CLOSED_AT_MS + HOLD_MS;
+            await tick(h.device);
+            clock.ms = retryAfterMs - 1;
+            await tick(h.device);
+            expect(spends(h)).toEqual(["Settlement settlement unanswered"]);
+            clock.ms = retryAfterMs;
+            await tick(h.device, 2);
+            expect(methods(h, sent)).toEqual([...UNSPENT_CLOSING_TICK, ...UNSPENT_TICK, ...SPENT_TICK, ...UNSPENT_TICK]);
+            const [expired, reissued] = [servedAt(h, 0), servedAt(h, 1)];
+            expect(reissued.requestId).not.toBe(expired.requestId);
+            expect(reissued.templateHash).toBe(expired.templateHash);
+            expect(spends(h)).toEqual(["Settlement settlement unanswered", "Settlement settlement Applied"]);
+            expect(chain(h)).toEqual(["peer remote commitment", "node settlement"]);
+            // The backoff told once over the two ticks it lasts; the landing clears it, so the last tick reads nothing to sign.
+            expect(watchtowerEventsOf(h.device)).toEqual([backoffEventOf(retryAfterMs, 1), ...signedEventsOf([reissued])]);
+            expect((await recordOf(h.device)).watchtowerSpends).toEqual(appliedSpendsOf("remote", [reissued]));
+        });
+
+        it("doubles the backoff for each request in a row that expires, up to an hour", async () => {
+            const { h, clock } = await issuedUnpolled(UNAPPROVED);
+            let issuedAtMs = CLOSED_AT_MS;
+            const backoffs: number[] = [];
+            for (let expiry = 1; expiry <= 7; expiry++) {
+                clock.ms = issuedAtMs + HOLD_MS;
+                await tick(h.device);
+                const event = h.device.events.at(-1);
+                if (event?.type !== "WATCHTOWER_BACKOFF") throw new Error(`expiry ${expiry} armed no backoff`);
+                expect(event.consecutiveExpiredRequests).toBe(expiry);
+                backoffs.push(Number(event.retryAfterMs) - clock.ms);
+                issuedAtMs = Number(event.retryAfterMs);
+                clock.ms = issuedAtMs;
+                await tick(h.device);
+                expect(refusalOf(h.device)).toBe(UNAPPROVED_REFUSAL);
+            }
+            expect(backoffs).toEqual([300_000, 600_000, 1_200_000, 2_400_000, 3_600_000, 3_600_000, 3_600_000]);
+            expect(spends(h)).toEqual(ticks(["Settlement settlement unanswered"], 8));
+            expect(new Set(h.node.watchtowerServed.map(({ requestId }) => requestId)).size).toBe(8);
         });
     });
 
@@ -556,42 +616,36 @@ describe("the watchtower step over the tenant node", () => {
             expect(refusalOf(h.device)).toBe(SOURCE_REFUSAL);
         });
 
-        it("refuses a spend that pays another lock than the approved destination", async () => {
-            const h = await inFlight(APPROVED);
-            h.node.tamperSpends({ kind: "destination", lock: ELSEWHERE });
-            h.node.forceClose("local", FORCE_CLOSE);
-            await expectRefused(h, "Tlc@3 outbound TLC by timeout", "refused policy_refusal");
-            expect(refusalOf(h.device)).toBe(
-                "watchtower destination: output 1 must pay the approved destination, with no type and no data",
-            );
-        });
-
         it("refuses a spend whose remainder keeps less than the cell less what the unlock releases", async () => {
             const h = await inFlight(APPROVED);
             h.node.tamperSpends({ kind: "remainder", shannons: "100000000" });
             h.node.forceClose("local", FORCE_CLOSE);
-            await expectRefused(h, "Tlc@3 outbound TLC by timeout", "refused policy_refusal");
+            await expectRefused(h, "Tlc@2 inbound TLC by preimage", "refused policy_refusal");
             expect(refusalOf(h.device)).toBe("watchtower remainder: output 0 is not the remainder fiber's watchtower leaves");
         });
 
         it("refuses a spend that names the key of another commitment number than the TLC's", async () => {
             const h = await inFlight(APPROVED);
-            h.node.tamperSpends({ kind: "purpose", purpose: { kind: "tlc", commitmentNumber: 2 } });
+            h.node.tamperSpends({ kind: "purpose", purpose: { kind: "tlc", commitmentNumber: 3 } });
             h.node.forceClose("local", FORCE_CLOSE);
-            await expectRefused(h, "Tlc@2 outbound TLC by timeout", "refused policy_refusal");
-            expect(refusalOf(h.device)).toBe("watchtower key: TLC 0 does not settle to the device's TLC key at commitment number 2");
+            await expectRefused(h, "Tlc@3 inbound TLC by preimage", "refused policy_refusal");
+            expect(refusalOf(h.device)).toBe("watchtower key: TLC 1 does not settle to the device's TLC key at commitment number 3");
         });
     });
 
     describe("the node's checks on a watchtower submission", () => {
-        async function pendingSpend(): Promise<{ h: TenantFlow; rpc: FiberRpcClient; valid: SubmitWatchtowerSignatureParams }> {
-            const h = await inFlight(APPROVED);
+        async function pendingSpend(
+            now?: () => number,
+        ): Promise<{ h: TenantFlow; rpc: FiberRpcClient; valid: SubmitWatchtowerSignatureParams }> {
+            const h = flow(APPROVED, now);
+            await withTlcsInFlight(h);
             h.node.forceClose("local", FORCE_CLOSE);
             const rpc = new FiberRpcClient({ url: TENANT_NODE_URL, fetch: h.node.fetch });
             const { status } = await rpc.getWatchtowerSigningStatus({ channelId: CHANNEL_ID });
-            const outcome = await h.device.dispatch.handleWatchtower(CHANNEL_ID, status);
+            const outcome = await h.device.dispatch.handleWatchtower(CHANNEL_ID, status, h.node.now());
             if (outcome.kind !== "signed") throw new Error("the first spend was not signed");
-            return { h, rpc, valid: { channelId: CHANNEL_ID, requestId: outcome.requestId, signature: outcome.signature } };
+            const { requestId, signature, transaction } = outcome;
+            return { h, rpc, valid: { channelId: CHANNEL_ID, requestId, signature, signedTransaction: transaction } };
         }
 
         it.each<[string, (valid: SubmitWatchtowerSignatureParams) => SubmitWatchtowerSignatureParams, string]>([
@@ -620,57 +674,76 @@ describe("the watchtower step over the tenant node", () => {
                 (valid) => ({ ...valid, requestId: new Uint8Array(32).fill(0xee) }),
                 "signature request id not found in pending requests",
             ],
+            [
+                "a payout funded otherwise than the device signed",
+                (valid) => ({ ...valid, signedTransaction: withPayoutShannons(valid.signedTransaction, -1n) }),
+                "recovered public key does not match expected public key",
+            ],
         ])("refuses %s, leaving the request pending", async (_name, mutate, message) => {
             const { h, rpc, valid } = await pendingSpend();
             await expect(rpc.submitWatchtowerSignature(mutate(valid))).rejects.toEqual(
                 new RpcError("submit_watchtower_signature", -32000, message),
             );
-            expect(spends(h)).toEqual(["Tlc@3 outbound TLC by timeout unanswered"]);
+            expect(spends(h)).toEqual(["Tlc@2 inbound TLC by preimage unanswered"]);
             await expect(rpc.submitWatchtowerSignature(valid)).resolves.toBe("Applied");
-            expect(spends(h)).toEqual(["Tlc@3 outbound TLC by timeout Applied"]);
+            expect(spends(h)).toEqual(["Tlc@2 inbound TLC by preimage Applied"]);
+        });
+
+        it.each<[string, number, string | null]>([
+            ["takes a signature on the hold's last millisecond", HOLD_MS - 1, null],
+            ["refuses a signature at the hold's end as expired", HOLD_MS, "watchtower signature request has expired"],
+        ])("%s", async (_name, elapsedMs, refusal) => {
+            const clock = { ms: CLOSED_AT_MS };
+            const { h, rpc, valid } = await pendingSpend(() => clock.ms);
+            clock.ms = CLOSED_AT_MS + elapsedMs;
+            const submitted = rpc.submitWatchtowerSignature(valid);
+            if (refusal === null) await expect(submitted).resolves.toBe("Applied");
+            else await expect(submitted).rejects.toEqual(new RpcError("submit_watchtower_signature", -32000, refusal));
+            expect(spends(h)).toEqual([`Tlc@2 inbound TLC by preimage ${refusal === null ? "Applied" : "unanswered"}`]);
         });
 
         it("refuses a signature of another length than 65 bytes, leaving the request pending", async () => {
             const { h, valid } = await pendingSpend();
-            const answer = await post(h.node, submission(valid.requestId, "0x12"));
+            const answer = await post(h.node, submission(valid.requestId, "0x12", encodeTransaction("tx", valid.signedTransaction)));
             expect(answer).toEqual({ jsonrpc: "2.0", id: 4, error: { code: -32000, message: "watchtower signature must be 65 bytes" } });
-            expect(spends(h)).toEqual(["Tlc@3 outbound TLC by timeout unanswered"]);
+            expect(spends(h)).toEqual(["Tlc@2 inbound TLC by preimage unanswered"]);
         });
 
-        it("answers a resubmission of an applied spend with AlreadyApplied, and another signature for it with a mismatch", async () => {
-            const h = await inFlight(APPROVED);
-            h.node.forceClose("local", FORCE_CLOSE);
-            await tick(h.device, 2);
-            const [first] = h.node.watchtowerServed;
-            if (first?.signature === null || first === undefined) throw new Error("fiber applied no first spend");
-            const rpc = new FiberRpcClient({ url: TENANT_NODE_URL, fetch: h.node.fetch });
-            const resubmission = {
-                channelId: CHANNEL_ID,
-                requestId: hexToBytes(first.requestId.slice(2)),
-                signature: hexToBytes(first.signature),
-            };
-            await expect(rpc.submitWatchtowerSignature(resubmission)).resolves.toBe("AlreadyApplied");
-            await expect(
-                rpc.submitWatchtowerSignature({ ...resubmission, signature: withRecoveryId(resubmission.signature, 2) }),
-            ).rejects.toEqual(
-                new RpcError("submit_watchtower_signature", -32000, "submitted signature does not match the previously applied result"),
-            );
-            expect(spends(h)).toEqual(["Tlc@3 outbound TLC by timeout Applied+AlreadyApplied", "Tlc@2 inbound TLC by preimage Applied"]);
-        });
+        it.each<[string, number]>([
+            ["before the spend lands, from the request it signed", 0],
+            ["once the spend has landed, from the last one it applied", 1],
+        ])(
+            "answers a resubmission of an applied spend with AlreadyApplied %s, and another signature for it with a mismatch",
+            async (_name, polls) => {
+                const { h, rpc, valid } = await pendingSpend();
+                await expect(rpc.submitWatchtowerSignature(valid)).resolves.toBe("Applied");
+                for (let poll = 0; poll < polls; poll++) await rpc.getWatchtowerSigningStatus({ channelId: CHANNEL_ID });
+                expect(chain(h)).toHaveLength(1 + polls);
+                await expect(rpc.submitWatchtowerSignature(valid)).resolves.toBe("AlreadyApplied");
+                await expect(rpc.submitWatchtowerSignature({ ...valid, signature: withRecoveryId(valid.signature, 2) })).rejects.toEqual(
+                    new RpcError("submit_watchtower_signature", -32000, "submitted signature does not match the previously applied result"),
+                );
+                await expect(
+                    rpc.submitWatchtowerSignature({ ...valid, signedTransaction: withPayoutShannons(valid.signedTransaction, -1n) }),
+                ).rejects.toEqual(
+                    new RpcError("submit_watchtower_signature", -32000, "submitted signature does not match the previously applied result"),
+                );
+                expect(spends(h)[0]).toBe("Tlc@2 inbound TLC by preimage Applied+AlreadyApplied");
+            },
+        );
 
-        it("refuses a signature for a TLC key no commitment it watches holds, before reading the signature", async () => {
+        it("refuses a signature for a TLC key no commitment it watches holds, before verifying the signature", async () => {
             const h = await inFlight(APPROVED);
             h.node.tamperSpends({ kind: "purpose", purpose: { kind: "tlc", commitmentNumber: 9 } });
             h.node.forceClose("local", FORCE_CLOSE);
             const rpc = new FiberRpcClient({ url: TENANT_NODE_URL, fetch: h.node.fetch });
-            await rpc.getWatchtowerSigningStatus({ channelId: CHANNEL_ID });
-            const [request] = h.node.watchtowerServed;
-            if (request === undefined) throw new Error("the node built no spend");
+            const request = await readRequest(rpc);
             const refused = await rejection(
                 rpc.submitWatchtowerSignature({
                     channelId: CHANNEL_ID,
-                    requestId: hexToBytes(request.requestId.slice(2)),
+                    requestId: request.requestId,
                     signature: new Uint8Array(65).fill(1),
+                    signedTransaction: fundedByHand(request.transaction),
                 }),
             );
             expect(refused).toBeInstanceOf(RpcError);
@@ -679,12 +752,12 @@ describe("the watchtower step over the tenant node", () => {
                 code: -32000,
                 message: "TLC signing key not found for derivation index 9",
             });
-            expect(spends(h)).toEqual(["Tlc@9 outbound TLC by timeout unanswered"]);
+            expect(spends(h)).toEqual(["Tlc@9 inbound TLC by preimage unanswered"]);
         });
 
         it("answers a submission while nothing is pending with the request it does not find", async () => {
             const h = await inFlight(APPROVED);
-            const answer = await post(h.node, submission(new Uint8Array(32).fill(0xab), `0x${"01".repeat(65)}`));
+            const answer = await post(h.node, submission(new Uint8Array(32).fill(0xab), `0x${"01".repeat(65)}`, EMPTY_TX));
             expect(answer).toEqual({
                 jsonrpc: "2.0",
                 id: 4,
@@ -696,7 +769,12 @@ describe("the watchtower step over the tenant node", () => {
             ["get_watchtower_signing_status", { channel_id: OTHER_CHANNEL_ID }],
             [
                 "submit_watchtower_signature",
-                { channel_id: OTHER_CHANNEL_ID, request_id: `0x${"ab".repeat(32)}`, signature: `0x${"01".repeat(65)}` },
+                {
+                    channel_id: OTHER_CHANNEL_ID,
+                    request_id: `0x${"ab".repeat(32)}`,
+                    signature: `0x${"01".repeat(65)}`,
+                    signed_transaction: EMPTY_TX,
+                },
             ],
         ])("refuses %s for a channel it does not watch", async (method, params) => {
             const h = await inFlight(APPROVED);
@@ -708,8 +786,13 @@ describe("the watchtower step over the tenant node", () => {
             ["get_watchtower_signing_status", {}, "params.channel_id must be 32 bytes of 0x-prefixed lowercase hex"],
             [
                 "submit_watchtower_signature",
-                { channel_id: CHANNEL_ID, request_id: "0x12", signature: "0x12" },
+                { channel_id: CHANNEL_ID, request_id: "0x12", signature: "0x12", signed_transaction: EMPTY_TX },
                 "failed to convert vector into type: params.request_id must be 32 bytes of 0x-prefixed lowercase hex",
+            ],
+            [
+                "submit_watchtower_signature",
+                { channel_id: CHANNEL_ID, request_id: `0x${"ab".repeat(32)}`, signature: `0x${"01".repeat(65)}` },
+                "params.signed_transaction must be an object",
             ],
         ])("refuses %s params it cannot read as jsonrpsee does", async (method, params, data) => {
             const h = await inFlight(APPROVED);
@@ -771,7 +854,22 @@ function withRecoveryId(signature: Uint8Array, recoveryId: number): Uint8Array {
     return concatBytes(signature.subarray(0, 64), Uint8Array.of(recoveryId));
 }
 
-function submission(requestId: Uint8Array, signature: string): unknown {
-    const params = { channel_id: CHANNEL_ID, request_id: `0x${bytesToHex(requestId)}`, signature };
+// The funded spend with its payout moved by some shannons, which the fee absorbs.
+function withPayoutShannons(funded: Transaction, shannons: bigint): Transaction {
+    const payout = funded.outputs.at(-1);
+    if (payout === undefined) throw new Error("a funded spend pays at its last output");
+    return { ...funded, outputs: [...funded.outputs.slice(0, -1), { ...payout, capacityShannons: payout.capacityShannons + shannons }] };
+}
+
+// Funded as the device funds a template, signed by no device.
+function fundedByHand(template: Transaction): Transaction {
+    const payout = template.outputs.at(-1);
+    if (payout === undefined) throw new Error("a template pays at its last output");
+    const funded = { ...payout, capacityShannons: payout.capacityShannons - 1_000n, lock: APPROVAL.destination };
+    return { ...template, outputs: [...template.outputs.slice(0, -1), funded] };
+}
+
+function submission(requestId: Uint8Array, signature: string, signedTransaction: unknown): unknown {
+    const params = { channel_id: CHANNEL_ID, request_id: `0x${bytesToHex(requestId)}`, signature, signed_transaction: signedTransaction };
     return { jsonrpc: "2.0", id: 4, method: "submit_watchtower_signature", params: [params] };
 }

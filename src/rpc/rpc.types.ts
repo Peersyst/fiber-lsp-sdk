@@ -83,6 +83,7 @@ export type RpcChannelWire = {
     channel_id: HexWire;
     pubkey: BareHexWire;
     funding_udt_type_script: ScriptWire | null;
+    channel_features: UintHexWire;
     state: RpcChannelStateWire;
     local_balance: UintHexWire;
     offered_tlc_balance: UintHexWire;
@@ -132,6 +133,7 @@ export type RpcPaymentWire = {
 };
 
 export type ChannelOpenSignerMaterialWire = {
+    v2_nonces: HexWire[];
     base_public_keys: { funding_pubkey: BareHexWire; tlc_base_key: BareHexWire };
     first_commitment_point: BareHexWire;
     second_commitment_point: BareHexWire;
@@ -165,10 +167,12 @@ export type ShutdownChannelParamsWire = { channel_id: HexWire; close_script?: Sc
 
 export type RpcSigningStatusResultWire = { channel_id: HexWire; status: unknown };
 
+/**
+ * Fiber's three legacy members, which its V2 node reads and never uses, are left out.
+ */
 export type NextChannelSignerMaterialWire = {
-    next_commitment_point: BareHexWire;
-    next_commitment_nonce: HexWire;
-    next_revocation_nonce: HexWire;
+    v2_nonces: HexWire[];
+    commitment_points: [UintHexWire, BareHexWire][];
 };
 
 export type SubmitChannelSignatureParamsWire = {
@@ -182,7 +186,12 @@ export type RpcSubmissionResult = (typeof RPC_SUBMISSION_RESULTS)[number];
 
 export type RpcSubmissionResultWire = { type: RpcSubmissionResult };
 
-export type SubmitWatchtowerSignatureParamsWire = { channel_id: HexWire; request_id: HexWire; signature: HexWire };
+export type SubmitWatchtowerSignatureParamsWire = {
+    channel_id: HexWire;
+    request_id: HexWire;
+    signature: HexWire;
+    signed_transaction: TransactionWire;
+};
 
 export type RegisterTenantParamsWire = {
     root_signer_pubkey: BareHexWire;
@@ -204,7 +213,11 @@ export type LspTenantStatusWire = {
     runtime_status: RpcTenantRuntimeStatus;
 };
 
-export type RegisterTenantResultWire = { tenant: LspTenantStatusWire; access_token: string };
+export type RegisterTenantResultWire = { tenant: LspTenantStatusWire; access_token: string; expires_at_ms: UintHexWire };
+
+export type RevokeTenantTokensParamsWire = { tenant_id: string };
+
+export type RevokeTenantTokensResultWire = { tenant_id: string; token_epoch: UintHexWire };
 
 export type LspNodeStatusWire = {
     public_node_id: BareHexWire;
@@ -230,6 +243,7 @@ export type RpcParamsWireByMethod = {
     get_watchtower_signing_status: RpcChannelIdParamsWire;
     submit_watchtower_signature: SubmitWatchtowerSignatureParamsWire;
     lsp_register_tenant: RegisterTenantParamsWire;
+    lsp_revoke_tenant_tokens: RevokeTenantTokensParamsWire;
     lsp_get_status: null;
 };
 
@@ -350,10 +364,17 @@ export type RpcPayment = {
 };
 
 export type ChannelOpenSignerMaterial = {
+    /**
+     * The fresh nonces the node pools for the channel, from one up to `RPC_MAX_V2_NONCE_BATCH`.
+     */
+    v2Nonces: Uint8Array[];
     fundingPubkey: Uint8Array;
     tlcBaseKey: Uint8Array;
     firstCommitmentPoint: Uint8Array;
     secondCommitmentPoint: Uint8Array;
+    /**
+     * This and the next two are three more nonces of the pool.
+     */
     commitmentNonce: Uint8Array;
     nextCommitmentNonce: Uint8Array;
     revocationNonce: Uint8Array;
@@ -421,10 +442,17 @@ export type RpcSigningStatusResult = {
     status: WireField;
 };
 
+export type RpcCommitmentPoint = { commitmentNumber: number; point: Uint8Array };
+
 export type NextChannelSignerMaterial = {
-    nextCommitmentPoint: Uint8Array;
-    nextCommitmentNonce: Uint8Array;
-    nextRevocationNonce: Uint8Array;
+    /**
+     * At least one fresh nonce, at most `RPC_MAX_V2_NONCE_BATCH`.
+     */
+    v2Nonces: Uint8Array[];
+    /**
+     * At most `RPC_MAX_V2_COMMITMENT_POINT_BATCH`; empty where the transition installs none.
+     */
+    commitmentPoints: RpcCommitmentPoint[];
 };
 
 export type SubmitChannelSignatureParams = {
@@ -441,6 +469,10 @@ export type SubmitWatchtowerSignatureParams = {
      * Recoverable ECDSA, 65 bytes.
      */
     signature: Uint8Array;
+    /**
+     * The funded transaction, exactly as signed: a retry must send the same one to read `AlreadyApplied`.
+     */
+    signedTransaction: Transaction;
 };
 
 export type RegisterTenantParams = {
@@ -481,7 +513,29 @@ export type LspTenantChannel = {
     online: boolean;
 };
 
-export type RegisterTenantResult = { tenant: LspTenantStatus; accessToken: string };
+export type RegisterTenantResult = {
+    tenant: LspTenantStatus;
+    accessToken: string;
+    /**
+     * Unix milliseconds, exclusive: the token is refused from then on.
+     */
+    expiresAtMs: bigint;
+};
+
+export type RevokeTenantTokensParams = {
+    /**
+     * Bare hex of the 32-byte digest of the root signer's key.
+     */
+    tenantId: string;
+};
+
+export type RevokeTenantTokensResult = {
+    tenantId: string;
+    /**
+     * The tenant's new minimum token epoch: every token issued before it is refused.
+     */
+    tokenEpoch: bigint;
+};
 
 export type LspNodeStatus = {
     publicNodeId: Uint8Array;

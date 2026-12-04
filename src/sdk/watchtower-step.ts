@@ -12,6 +12,7 @@ import {
     encodeSdkRequestId,
     isFiberRefusal,
     misansweredStatusRefusal,
+    readSdkClock,
     reportStepFailure,
 } from "./utils";
 
@@ -22,10 +23,13 @@ export type WatchtowerSigningStepOptions = {
     dispatch: SignerDispatch;
     activity: ActivityTracker;
     channels: DeviceChannelList;
+    now: () => number;
     emit: (event: SdkEvent) => void;
 };
 
 type SignedWatchtowerOutcome = Extract<WatchtowerDispatchOutcome, { kind: "signed" }>;
+
+type BackoffWatchtowerOutcome = Extract<WatchtowerDispatchOutcome, { kind: "backoff" }>;
 
 const POLL = "watchtower signing";
 
@@ -46,11 +50,13 @@ async function readWatchtowerStatus(rpc: FiberRpcClient, channelId: string): Pro
 
 /**
  * Builds the poll step that answers the watchtower's signing requests of every channel the device opened, dropping one it is done with.
- * @param options The node's client, the store, the policy gate, the dispatch, the activity list, the device's channels and the emitter.
+ * @param options What the step reads and writes.
  * @returns The step; it rejects only when the activity list or the device's channels cannot be read.
  */
 export function buildWatchtowerSigningStep(options: WatchtowerSigningStepOptions): PollStep {
-    const { rpc, store, policy, dispatch, activity, channels, emit } = options;
+    const { rpc, store, policy, dispatch, activity, channels, now, emit } = options;
+    // Fiber serves a backoff on every read until it ends: each channel's is told once per change, in this instance.
+    const backoffs = new Map<string, string>();
 
     /**
      * Submits a signature, marks its spend applied, then announces it.
@@ -60,9 +66,9 @@ export function buildWatchtowerSigningStep(options: WatchtowerSigningStepOptions
      */
     const submit = async (run: PollRun, channelId: string, outcome: SignedWatchtowerOutcome): Promise<void> => {
         if (run.abandoned) return;
-        const { requestId, purpose, signature } = outcome;
-        // Both answers are success: `AlreadyApplied` is the node holding this very signature.
-        await rpc.submitWatchtowerSignature({ channelId, requestId, signature });
+        const { requestId, purpose, signature, transaction } = outcome;
+        // Both answers are success: `AlreadyApplied` is the node holding this very signature over this very funding.
+        await rpc.submitWatchtowerSignature({ channelId, requestId, signature, signedTransaction: transaction });
         // Even once abandoned: fiber never serves an applied request again, so a mark skipped here would never come.
         if (outcome.claimed) await policy.markWatchtowerSpendApplied(channelId, requestId);
         deliverStepEvent(run, emit, {
@@ -71,6 +77,25 @@ export function buildWatchtowerSigningStep(options: WatchtowerSigningStepOptions
             requestId: encodeSdkRequestId(requestId),
             purpose,
             outcome: "signed",
+        });
+    };
+
+    /**
+     * Tells fiber's backoff on a channel, once for each change of its end or its count.
+     * @param run The run.
+     * @param channelId The channel.
+     * @param outcome The backoff.
+     */
+    const reportBackoff = (run: PollRun, channelId: string, outcome: BackoffWatchtowerOutcome): void => {
+        const backoffKey = `${outcome.retryAfterMs}:${outcome.consecutiveExpiredRequests}`;
+        // An abandoned run delivers nothing, so it must leave the backoff to the next one.
+        if (run.abandoned || backoffs.get(channelId) === backoffKey) return;
+        backoffs.set(channelId, backoffKey);
+        deliverStepEvent(run, emit, {
+            type: "WATCHTOWER_BACKOFF",
+            channelId,
+            retryAfterMs: outcome.retryAfterMs,
+            consecutiveExpiredRequests: outcome.consecutiveExpiredRequests,
         });
     };
 
@@ -85,7 +110,10 @@ export function buildWatchtowerSigningStep(options: WatchtowerSigningStepOptions
         const result = await readWatchtowerStatus(rpc, channelId);
         if (result === null) {
             // An open channel's row may come yet; a closed one's never comes back once deleted, nor comes at all after.
-            if (!open && !run.abandoned) await channels.remove(channelId);
+            if (!open && !run.abandoned) {
+                await channels.remove(channelId);
+                backoffs.delete(channelId);
+            }
             return;
         }
         if (result.channelId !== channelId) {
@@ -100,7 +128,9 @@ export function buildWatchtowerSigningStep(options: WatchtowerSigningStepOptions
             return;
         }
         if (run.abandoned) return;
-        const outcome = await dispatch.handleWatchtower(channelId, result.status);
+        const outcome = await dispatch.handleWatchtower(channelId, result.status, readSdkClock(now));
+        // Any other status ends the backoff, so the next one is told again.
+        if (outcome.kind !== "backoff") backoffs.delete(channelId);
         if (outcome.kind === "signed") {
             await submit(run, channelId, outcome);
         } else if (outcome.kind === "refused") {
@@ -112,13 +142,16 @@ export function buildWatchtowerSigningStep(options: WatchtowerSigningStepOptions
                 outcome: "refused",
                 error: { code: outcome.error.code, message: outcome.error.message },
             });
+        } else if (outcome.kind === "backoff") {
+            // Fiber's own pause after expired or failed requests: the device has nothing to answer until it ends.
+            reportBackoff(run, channelId, outcome);
         } else if (outcome.kind === "fault") {
             reportStepFailure(run, emit, POLL, channelId, outcome.cause);
         }
     };
 
     return async (run) => {
-        // Never `list_channels`: fiber wakes an evicted tenant for it, and not for a watchtower status (`rpc/watchtower.rs:388-409`).
+        // Never `list_channels`: fiber wakes an evicted tenant for it, and not for a watchtower status (`rpc/watchtower.rs:510-534`).
         // The list before the activity: an opening is watched before it is listed, so one listed and unwatched was seen closed.
         const listed = await channels.read();
         const open = (await activity.read()).channels;

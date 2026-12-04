@@ -1,7 +1,8 @@
 import { inspect } from "node:util";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { FetchInit, IFetchLike, RegisterTenantParams } from "../../../src/rpc";
-import { RpcError, RpcResponseError, RpcTransportError } from "../../../src/rpc";
+import { RpcError, RpcResponseError, RpcTransportError, RpcUnauthorizedError } from "../../../src/rpc";
+import type { RpcMethod } from "../../../src/rpc";
 import { LspOperatorClient, SdkError } from "../../../src/sdk";
 import type { LspOperatorClientOptions, SdkTenantRegistration } from "../../../src/sdk";
 import { WireError } from "../../../src/wire";
@@ -14,7 +15,7 @@ import { toLspNodeStatus, toRegisterTenantParams } from "../../utils/rpc-typed";
 import { loadRpcVectors } from "../../utils/rpc-vectors";
 import { withRuntime } from "../../utils/with-runtime";
 
-const { lsp_register_tenant: register, lsp_get_status: lspStatus } = loadRpcVectors().methods;
+const { lsp_register_tenant: register, lsp_get_status: lspStatus, lsp_revoke_tenant_tokens: revoke } = loadRpcVectors().methods;
 const registry = loadInteropVectors().tenant_registry;
 
 const RPC_URL = "http://lsp.example:8227";
@@ -33,6 +34,12 @@ const SIGNED_BODY =
 
 const STATUS_BODY = '{"jsonrpc":"2.0","id":1,"method":"lsp_get_status","params":[]}';
 
+const REVOKE_BODY =
+    '{"jsonrpc":"2.0","id":1,"method":"lsp_revoke_tenant_tokens","params":[{"tenant_id":"dce4e62aaaca7309671a17463fc7972b3ac4f1a0532c1eae094346b432553c81"}]}';
+
+// The cold result's `expires_at_ms`, 0x191e2c44800: a day past its tenant's creation.
+const COLD_EXPIRES_AT_MS = 1_726_086_400_000n;
+
 const SIGNED = caseOf(register.params, "signed payload");
 const COLD = caseOf(register.results, "cold tenant without a channel").json as { tenant: Record<string, unknown>; access_token: string };
 
@@ -42,6 +49,14 @@ function signedRegistration(): RegisterTenantParams {
 
 function coldNaming(tenantId: string): unknown {
     return { ...COLD, tenant: { ...COLD.tenant, tenant_id: tenantId } };
+}
+
+function expectUnauthorized(error: unknown, method: RpcMethod): void {
+    expect(error).toBeInstanceOf(SdkError);
+    expect(error).toMatchObject({ name: "SdkError", code: "unauthorized", message: "the node refuses the token: Unauthorized" });
+    const cause = (error as SdkError).cause;
+    expect(cause).toBeInstanceOf(RpcUnauthorizedError);
+    expect(cause).toMatchObject({ method, code: -32999, message: "Unauthorized" });
 }
 
 function clientOf(mock: FetchMock): LspOperatorClient {
@@ -170,13 +185,27 @@ describe("LspOperatorClient", () => {
         });
 
         it.each([
-            ["cold tenant without a channel", "tenant-access-token-cold"],
-            ["active tenant with a ckb and a udt channel", "tenant-access-token-active"],
-        ])("answers the %s result with the tenant id and the access token alone", async (name, accessToken) => {
+            ["cold tenant without a channel", "tenant-access-token-cold", COLD_EXPIRES_AT_MS],
+            [
+                "active tenant with a ckb and a udt channel, its token expiring at the largest timestamp",
+                "tenant-access-token-active",
+                2n ** 64n - 1n,
+            ],
+        ])("answers the %s result with the tenant id, the access token and its expiry alone", async (name, accessToken, expiresAtMs) => {
             const mock = answering(caseOf(register.results, name).json);
             const registered = await clientOf(mock).registerTenant(signedRegistration());
-            expect(registered).toStrictEqual({ tenantId: TENANT_ID, accessToken });
-            expect(Object.keys(registered)).toEqual(["tenantId", "accessToken"]);
+            expect(registered).toStrictEqual({ tenantId: TENANT_ID, accessToken, expiresAtMs });
+            expect(Object.keys(registered)).toEqual(["tenantId", "accessToken", "expiresAtMs"]);
+        });
+
+        it.each<[string, unknown, string]>([
+            ["no expiry", undefined, "response.result.expires_at_ms"],
+            ["an expiry that is not hex", 1_726_086_400_000, "response.result.expires_at_ms"],
+            ["an expiry past a u64", "0x10000000000000000", "response.result.expires_at_ms"],
+        ])("refuses an answer with %s as an RpcResponseError", async (_, expiresAt, path) => {
+            const error = await rejection(clientOf(answering({ ...COLD, expires_at_ms: expiresAt })).registerTenant(signedRegistration()));
+            expect(error).toBeInstanceOf(RpcResponseError);
+            expect(error).toMatchObject({ method: "lsp_register_tenant", path });
         });
 
         it("registers the vector's signed registration of the device's root signer", async () => {
@@ -190,6 +219,7 @@ describe("LspOperatorClient", () => {
             await expect(clientOf(mock).registerTenant(registration)).resolves.toStrictEqual({
                 tenantId: "a42a2ad2f6b771aceed7f964eb25469a8cd292d7f430a918745d7a5a7822fd8f",
                 accessToken: "tenant-access-token-cold",
+                expiresAtMs: COLD_EXPIRES_AT_MS,
             });
         });
 
@@ -199,6 +229,7 @@ describe("LspOperatorClient", () => {
             await expect(clientOf(mock).registerTenant(registration)).resolves.toStrictEqual({
                 tenantId: TENANT_ID,
                 accessToken: "tenant-access-token-cold",
+                expiresAtMs: COLD_EXPIRES_AT_MS,
             });
             expect(mock.last.init.body).toBe(SIGNED_BODY);
         });
@@ -238,6 +269,7 @@ describe("LspOperatorClient", () => {
             await expect(client.registerTenant(registration)).resolves.toStrictEqual({
                 tenantId: TENANT_ID,
                 accessToken: "tenant-access-token-cold",
+                expiresAtMs: COLD_EXPIRES_AT_MS,
             });
         });
 
@@ -249,6 +281,7 @@ describe("LspOperatorClient", () => {
             await expect(client.registerTenant(registration)).resolves.toStrictEqual({
                 tenantId: TENANT_ID,
                 accessToken: "tenant-access-token-cold",
+                expiresAtMs: COLD_EXPIRES_AT_MS,
             });
         });
 
@@ -321,12 +354,17 @@ describe("LspOperatorClient", () => {
             ["the invalid-proof prefix with another reason", -32000, "invalid RootSigner registration proof: unknown reason"],
             ["a timestamp reason without the prefix", -32000, "tenant registration signed_at is too old"],
             ["the proof targeting another node", -32000, "tenant registration proof targets another LSP node"],
-            ["a refused token", -32999, "Unauthorized"],
+            ["the refused-token text under another code", -32000, "Unauthorized"],
         ])("passes %s through as an unclassified RpcError", async (_, code, message) => {
             const error = await rejection(clientOf(refusing(code, message)).registerTenant(signedRegistration()));
             expect(error).toBeInstanceOf(RpcError);
             expect(error).not.toBeInstanceOf(SdkError);
             expect(error).toMatchObject({ method: "lsp_register_tenant", code, message });
+        });
+
+        it("surfaces the node's refusal of the operator's token as unauthorized, the RpcUnauthorizedError its cause", async () => {
+            const error = await rejection(clientOf(refusing(-32999, "Unauthorized")).registerTenant(signedRegistration()));
+            expectUnauthorized(error, "lsp_register_tenant");
         });
 
         it("surfaces a fetch that throws as an RpcTransportError carrying the cause", async () => {
@@ -475,14 +513,16 @@ describe("LspOperatorClient", () => {
             expect(error).toMatchObject({ method: "lsp_get_status", path: "response.result", reason: "must be an object" });
         });
 
-        it.each<[number, string]>([
-            [-32999, "Unauthorized"],
-            [-32000, "tenant registration request was already consumed"],
-        ])("surfaces the node's refusal %s as an RpcError, never classified", async (code, message) => {
-            const error = await rejection(clientOf(refusing(code, message)).getStatus());
+        it("surfaces the node's refusal as an RpcError, never classified as a registration's", async () => {
+            const message = "tenant registration request was already consumed";
+            const error = await rejection(clientOf(refusing(-32000, message)).getStatus());
             expect(error).toBeInstanceOf(RpcError);
             expect(error).not.toBeInstanceOf(SdkError);
-            expect(error).toMatchObject({ method: "lsp_get_status", code, message });
+            expect(error).toMatchObject({ method: "lsp_get_status", code: -32000, message });
+        });
+
+        it("surfaces the node's refusal of the operator's token as unauthorized, the RpcUnauthorizedError its cause", async () => {
+            expectUnauthorized(await rejection(clientOf(refusing(-32999, "Unauthorized")).getStatus()), "lsp_get_status");
         });
 
         it("surfaces a fetch that throws as an RpcTransportError carrying the cause", async () => {
@@ -497,6 +537,83 @@ describe("LspOperatorClient", () => {
             const error = await rejection(clientOf(new FetchMock().answer({ status: 503, body: "" })).getStatus());
             expect(error).toBeInstanceOf(RpcTransportError);
             expect(error).toMatchObject({ method: "lsp_get_status", message: "lsp_get_status: HTTP status 503", status: 503 });
+        });
+    });
+    describe("revokeTenantTokens", () => {
+        it.each([
+            ["first revocation", 1n],
+            ["the largest epoch", 2n ** 64n - 1n],
+        ])("posts lsp_revoke_tenant_tokens once with the operator's token, and reads the %s", async (name, tokenEpoch) => {
+            const mock = answering(caseOf(revoke.results, name).json);
+            await expect(clientOf(mock).revokeTenantTokens(TENANT_ID)).resolves.toStrictEqual({ tenantId: TENANT_ID, tokenEpoch });
+            expect(mock.requests).toHaveLength(1);
+            expect(mock.last.url).toBe(RPC_URL);
+            expect(mock.last.init).toEqual({
+                method: "POST",
+                headers: { "content-type": "application/json", authorization: `Bearer ${OPERATOR_TOKEN}` },
+                body: REVOKE_BODY,
+            });
+        });
+
+        it.each([
+            ["of another root signer", "a42a2ad2f6b771aceed7f964eb25469a8cd292d7f430a918745d7a5a7822fd8f"],
+            ["differing in its last byte", "dce4e62aaaca7309671a17463fc7972b3ac4f1a0532c1eae094346b432553c80"],
+        ])("refuses an answer naming a tenant %s", async (_, tenantId) => {
+            const json = caseOf(revoke.results, "first revocation").json as object;
+            const error = await rejection(clientOf(answering({ ...json, tenant_id: tenantId })).revokeTenantTokens(TENANT_ID));
+            expect(error).toBeInstanceOf(RpcResponseError);
+            expect(error).toMatchObject({
+                name: "RpcResponseError",
+                method: "lsp_revoke_tenant_tokens",
+                path: "response.result.tenant_id",
+                reason: "is not the tenant revoked",
+                message: "lsp_revoke_tenant_tokens: response.result.tenant_id is not the tenant revoked",
+            });
+            expect((error as RpcResponseError).cause).toBeInstanceOf(WireError);
+        });
+
+        it.each<[string, Record<string, unknown>, string]>([
+            ["no tenant id", { tenant_id: undefined }, "response.result.tenant_id"],
+            ["no epoch", { token_epoch: undefined }, "response.result.token_epoch"],
+            ["an epoch past a u64", { token_epoch: "0x10000000000000000" }, "response.result.token_epoch"],
+        ])("refuses an answer with %s as an RpcResponseError", async (_, change, path) => {
+            const json = caseOf(revoke.results, "first revocation").json as object;
+            const error = await rejection(clientOf(answering({ ...json, ...change })).revokeTenantTokens(TENANT_ID));
+            expect(error).toBeInstanceOf(RpcResponseError);
+            expect(error).toMatchObject({ method: "lsp_revoke_tenant_tokens", path });
+        });
+
+        it.each<[string, unknown]>([
+            ["a 0x-prefixed id", `0x${TENANT_ID}`],
+            ["an uppercase id", TENANT_ID.toUpperCase()],
+            ["an id a byte short", TENANT_ID.slice(2)],
+            ["an id a byte long", `${TENANT_ID}00`],
+            ["no id", undefined],
+        ])("refuses %s before anything is sent", async (_, tenantId) => {
+            const mock = answering(caseOf(revoke.results, "first revocation").json);
+            const error = await rejection(clientOf(mock).revokeTenantTokens(tenantId as string));
+            expect(error).toBeInstanceOf(TypeError);
+            expect(error).toHaveProperty("message", "tenantId must be 32 bytes of lowercase hex without a 0x prefix");
+            expect(mock.requests).toHaveLength(0);
+        });
+
+        it("surfaces the node's refusal of the operator's token as unauthorized, the RpcUnauthorizedError its cause", async () => {
+            const error = await rejection(clientOf(refusing(-32999, "Unauthorized")).revokeTenantTokens(TENANT_ID));
+            expectUnauthorized(error, "lsp_revoke_tenant_tokens");
+        });
+
+        it("surfaces any other refusal as the RpcError itself", async () => {
+            const error = await rejection(clientOf(refusing(-32000, "tenant not found")).revokeTenantTokens(TENANT_ID));
+            expect(error).toBeInstanceOf(RpcError);
+            expect(error).not.toBeInstanceOf(SdkError);
+            expect(error).toMatchObject({ method: "lsp_revoke_tenant_tokens", code: -32000, message: "tenant not found" });
+        });
+
+        it("surfaces a fetch that throws as an RpcTransportError carrying the cause", async () => {
+            const cause = new Error("connection refused");
+            const error = await rejection(clientOf(new FetchMock().answer({ rejection: cause })).revokeTenantTokens(TENANT_ID));
+            expect(error).toBeInstanceOf(RpcTransportError);
+            expect((error as RpcTransportError).cause).toBe(cause);
         });
     });
 });

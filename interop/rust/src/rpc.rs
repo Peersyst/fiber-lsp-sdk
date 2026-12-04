@@ -10,16 +10,17 @@ use ckb_types::H256;
 use fiber_types::{FeatureVector, InvoiceSignature, TenantId};
 use fiber_json_types::{
     AbandonChannelParams, Attribute, AwaitingChannelReadyFlags, AwaitingTxSignaturesFlags, Channel,
-    ChannelBasePublicKeys, ChannelOpenSignerMaterial, ChannelSigningStatus, ChannelState, CkbInvoice,
+    ChannelBasePublicKeys, ChannelFeatures, ChannelOpenSignerMaterial, ChannelSigningStatus, ChannelState, CkbInvoice,
     CkbInvoiceStatus, CloseFlags, CollaboratingFundingTxFlags, Currency, GetChannelSigningStatusParams,
     GetChannelSigningStatusResult, GetInvoiceParams, GetInvoiceResult, GetPaymentCommandParams,
     GetPaymentCommandResult, GetWatchtowerSigningStatusParams, GetWatchtowerSigningStatusResult, Hash256,
     HashAlgorithm, Htlc, InboundTlcStatus, InvoiceData, InvoiceParams, InvoiceResult, ListChannelsParams,
-    ListChannelsResult, LspServiceStatus, LspTenantChannel, LspTenantRuntimeStatus, LspTenantStatus, NegotiatingFundingFlags,
+    ListChannelsResult, LspServiceStatus, LspTenantChannel, LspTenantParams, LspTenantRuntimeStatus, LspTenantStatus,
+    NegotiatingFundingFlags,
     NewInvoiceParams, NextChannelSignerMaterial, OnchainKeyPurpose, OnchainSigningContent,
     OpenChannelWithExternalFundingParams, OpenChannelWithExternalFundingResult, OutboundTlcStatus,
     PaymentCustomRecords, PaymentStatus, Pubkey, RegisterLspTenantParams,
-    RegisterLspTenantResult, SendPaymentCommandParams, SettleInvoiceParams, SettleInvoiceResult,
+    RegisterLspTenantResult, RevokeLspTenantTokensResult, SendPaymentCommandParams, SettleInvoiceParams, SettleInvoiceResult,
     ShutdownChannelParams, ShuttingDownFlags, SigningCommitmentFlags, SubmitChannelSignatureParams,
     SubmitChannelSignatureResult, SubmitSignedFundingTxParams, SubmitSignedFundingTxResult,
     SubmitWatchtowerSignatureParams, SubmitWatchtowerSignatureResult, TenantChannelOpeningContext, TlcStatus,
@@ -38,7 +39,7 @@ use serde_json::{json, Value};
 use crate::{blake160, blake2b_256, packed_out_point, packed_script, pubkey_of, OutPointVector, ScriptVector, FIBER_REF};
 
 const JSONRPSEE_VERSION: &str = "0.25.1";
-// Literals at crates/fiber-lib/src/rpc/middleware.rs:256-296; the message suffix names the Biscuit limit hit.
+// Literals at crates/fiber-lib/src/rpc/middleware.rs:265-305; the message suffix names the Biscuit limit hit.
 const UNAUTHORIZED_CODE: i32 = -32999;
 const UNAUTHORIZED_MESSAGE: &str = "Unauthorized";
 const UNAUTHORIZED_TIMEOUT_MESSAGE: &str = "Unauthorized: Biscuit authorization timed out";
@@ -106,6 +107,7 @@ struct MethodVectors {
     get_watchtower_signing_status: MethodCases,
     submit_watchtower_signature: MethodCases,
     lsp_register_tenant: MethodCases,
+    lsp_revoke_tenant_tokens: MethodCases,
     lsp_get_status: MethodCases,
 }
 
@@ -193,6 +195,7 @@ struct ChannelValues {
     channel_outpoint: Option<OutPointVector>,
     pubkey: String,
     funding_udt_type_script: Option<ScriptVector>,
+    channel_features: String,
     state: StateValues,
     local_balance: String,
     offered_tlc_balance: String,
@@ -336,6 +339,7 @@ struct GetInvoiceResultValues {
 
 #[derive(Serialize)]
 struct SignerMaterialValues {
+    v2_nonces: Vec<String>,
     funding_pubkey: String,
     tlc_base_key: String,
     first_commitment_point: String,
@@ -393,19 +397,34 @@ struct KeyPurposeValues {
 }
 
 #[derive(Serialize)]
-struct WatchtowerSignatureRequiredValues {
+struct ExternalFundingRequiredValues {
     channel_id: String,
     status: String,
     request_id: String,
     key_purpose: KeyPurposeValues,
     transaction: TransactionValues,
+    expires_at_ms: String,
+    required_expiry_since: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BackoffValues {
+    channel_id: String,
+    status: String,
+    retry_after_ms: String,
+    consecutive_expired_requests: String,
+}
+
+#[derive(Serialize)]
+struct CommitmentPointValues {
+    commitment_number: u64,
+    point: String,
 }
 
 #[derive(Serialize)]
 struct NextMaterialValues {
-    next_commitment_point: String,
-    next_commitment_nonce: String,
-    next_revocation_nonce: String,
+    v2_nonces: Vec<String>,
+    commitment_points: Vec<CommitmentPointValues>,
 }
 
 #[derive(Serialize)]
@@ -421,6 +440,7 @@ struct SubmitWatchtowerSignatureParamsValues {
     channel_id: String,
     request_id: String,
     signature: String,
+    signed_transaction: TransactionValues,
 }
 
 #[derive(Serialize)]
@@ -457,6 +477,18 @@ struct TenantStatusValues {
 struct RegisterTenantResultValues {
     tenant: TenantStatusValues,
     access_token: String,
+    expires_at_ms: String,
+}
+
+#[derive(Serialize)]
+struct TenantParamsValues {
+    tenant_id: String,
+}
+
+#[derive(Serialize)]
+struct RevokeTenantTokensResultValues {
+    tenant_id: String,
+    token_epoch: String,
 }
 
 #[derive(Serialize)]
@@ -620,10 +652,19 @@ fn channel_submission_results() -> Vec<SubmitChannelSignatureResult> {
 fn watchtower_signing_statuses() -> Vec<WatchtowerSigningStatus> {
     use WatchtowerSigningStatus::*;
     let content = OnchainSigningContent { key_purpose: OnchainKeyPurpose::Settlement, transaction: Transaction::default() };
-    let all = vec![NoSignatureRequired, SignatureRequired { request_id: hash256(&hash_hex("any request")), content }];
+    let all = vec![
+        NoSignatureRequired,
+        ExternalFundingRequired {
+            request_id: hash256(&hash_hex("any request")),
+            content,
+            expires_at_ms: 0,
+            required_expiry_since: None,
+        },
+        Backoff { retry_after_ms: 0, consecutive_expired_requests: 0 },
+    ];
     for status in &all {
         match status {
-            NoSignatureRequired | SignatureRequired { .. } => {}
+            NoSignatureRequired | ExternalFundingRequired { .. } | Backoff { .. } => {}
         }
     }
     all
@@ -887,6 +928,7 @@ fn json_channel(values: &ChannelValues, state: ChannelState) -> Channel {
         channel_outpoint: values.channel_outpoint.as_ref().map(packed_out_point),
         pubkey: pubkey(&values.pubkey),
         funding_udt_type_script: values.funding_udt_type_script.as_ref().map(json_script),
+        channel_features: ChannelFeatures(u8::try_from(u64_of(&values.channel_features)).unwrap()),
         state,
         local_balance: u128_of(&values.local_balance),
         offered_tlc_balance: u128_of(&values.offered_tlc_balance),
@@ -945,7 +987,7 @@ fn witness_args(lock: [u8; SECP256K1_SIGNATURE_LEN]) -> String {
     hex::encode(WitnessArgs::new_builder().lock(lock).build().as_bytes())
 }
 
-/// As crates/fiber-lib/src/ckb/funding/funding_tx.rs:533-575 builds it; `signed` only fills the first witness.
+/// As crates/fiber-lib/src/ckb/funding/funding_tx.rs:556-598 builds it; `signed` only fills the first witness.
 fn funding_tx(udt: bool, signed: bool) -> TransactionValues {
     let user_lock = sighash_script("user lock args");
     let funding_lock = ScriptVector {
@@ -986,9 +1028,15 @@ fn funding_tx(udt: bool, signed: bool) -> TransactionValues {
     tx
 }
 
-/// A watchtower spend as crates/fiber-lib/src/watchtower/actor.rs:1733-1921 builds it, its signature zeroed: `purpose` picks a
-/// TLC timeout or the last party's settlement. In the device's own view its balance comes first and 0xfe settles it.
-fn watchtower_spend(purpose: &OnchainKeyPurpose) -> TransactionValues {
+/// The TLC a timeout template claims, and the timestamp since its funding must carry.
+const TEMPLATE_TLC_AMOUNT: u128 = 7_000_000_000;
+const TEMPLATE_TLC_EXPIRY_SINCE: u64 = 0x4000_0000_0000_0000 | 1_760_590_800;
+
+/// A template as crates/fiber-lib/src/watchtower/actor.rs:3160-3242 issues it to an external signer, its signature zeroed:
+/// the commitment lock's two deps, the cell, the remainder unless the last party settles, and the payout under the
+/// placeholder lock. `purpose` picks a TLC timeout or the last party's settlement; in the device's own view its balance
+/// comes first and 0xfe settles it.
+fn watchtower_template(purpose: &OnchainKeyPurpose) -> TransactionValues {
     let commitment_lock = |args: &[u8]| ScriptVector {
         code_hash: hash_hex("commitment lock code hash"),
         hash_type: "type".to_string(),
@@ -1010,16 +1058,12 @@ fn watchtower_spend(purpose: &OnchainKeyPurpose) -> TransactionValues {
     // What the watchtower writes for a balance it settled: the peer's, when the device settles last.
     let settled_balance = [0u8; 36];
     let unlock = |unlock_type: u8| [&[unlock_type, 0x00][..], &[0u8; SECP256K1_SIGNATURE_LEN]].concat();
-    let dep = |label: &str, index: u32, dep_type: &str| CellDepValues {
-        out_point: out_point(label, index),
-        dep_type: dep_type.to_string(),
-    };
+    let placeholder = ScriptVector { code_hash: "00".repeat(32), hash_type: "data".to_string(), args: String::new() };
     let mut tx = TransactionValues {
         version: 0,
         cell_deps: vec![
-            dep("devnet genesis tx", 7, "code"),
-            dep("devnet genesis tx", 5, "code"),
-            dep("devnet genesis dep group tx", 0, "dep_group"),
+            CellDepValues { out_point: out_point("devnet genesis tx", 7), dep_type: "code".to_string() },
+            CellDepValues { out_point: out_point("devnet genesis tx", 5), dep_type: "code".to_string() },
         ],
         header_deps: vec![],
         inputs: vec![],
@@ -1031,55 +1075,45 @@ fn watchtower_spend(purpose: &OnchainKeyPurpose) -> TransactionValues {
         OnchainKeyPurpose::Tlc { .. } => {
             let tlc = [
                 &[0x00][..],
-                &1_500_000_000u128.to_le_bytes(),
+                &TEMPLATE_TLC_AMOUNT.to_le_bytes(),
                 &blake2b_256(b"watchtower payment"),
                 &blake160(b"peer tlc key"),
                 &blake160(b"device tlc key"),
-                &(0x4000_0000_0000_0000u64 | 1_760_590_800).to_le_bytes(),
+                &TEMPLATE_TLC_EXPIRY_SINCE.to_le_bytes(),
             ]
             .concat();
-            tx.inputs = vec![
-                CellInputValues {
-                    since: (0xa000_0000_0000_0000u64 | (3 << 40) | (2 << 24)).to_string(),
-                    previous_output: out_point("commitment tx", 0),
-                },
-                CellInputValues {
-                    since: (0x4000_0000_0000_0000u64 | 1_760_590_800).to_string(),
-                    previous_output: out_point("watchtower sponsor", 1),
-                },
-            ];
+            tx.inputs = vec![CellInputValues {
+                since: (0xa000_0000_0000_0000u64 | (3 << 40) | (2 << 24)).to_string(),
+                previous_output: out_point("commitment tx", 0),
+            }];
             tx.outputs = vec![
                 CellOutputValues {
                     capacity: "95299999543".to_string(),
                     lock: commitment_lock(&lock_args(&[&[0x00][..], &device_balance, &peer_balance].concat(), 0x01)),
                     type_: None,
                 },
-                CellOutputValues {
-                    capacity: "11499999118".to_string(),
-                    lock: sighash_script("watchtower lock args"),
-                    type_: None,
-                },
+                CellOutputValues { capacity: TEMPLATE_TLC_AMOUNT.to_string(), lock: placeholder, type_: None },
             ];
             [&[0x01, 0x01][..], &tlc, &device_balance, &peer_balance, &unlock(0)].concat()
         }
         OnchainKeyPurpose::Settlement => {
-            tx.inputs = vec![
-                CellInputValues { since: "0".to_string(), previous_output: out_point("settlement tx", 0) },
-                CellInputValues { since: "0".to_string(), previous_output: out_point("watchtower sponsor", 2) },
-            ];
-            tx.outputs = vec![CellOutputValues {
-                capacity: "32549998674".to_string(),
-                lock: sighash_script("watchtower lock args"),
-                type_: None,
-            }];
+            tx.inputs = vec![CellInputValues { since: "0".to_string(), previous_output: out_point("settlement tx", 0) }];
+            tx.outputs = vec![CellOutputValues { capacity: "32549998674".to_string(), lock: placeholder, type_: None }];
             [&[0x01, 0x00][..], &device_balance, &settled_balance, &unlock(0xfe)].concat()
         }
     };
     tx.outputs_data = vec![String::new(); tx.outputs.len()];
-    tx.witnesses = vec![
-        hex::encode([&[16u8, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0][..], &settlement_witness].concat()),
-        witness_args([0; SECP256K1_SIGNATURE_LEN]),
-    ];
+    tx.witnesses =
+        vec![hex::encode([&[16u8, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0][..], &settlement_witness].concat())];
+    tx
+}
+
+/// The settlement template as a wallet funds it: the payout to its lock, the fee out of it.
+fn funded_watchtower_template() -> TransactionValues {
+    let mut tx = watchtower_template(&OnchainKeyPurpose::Settlement);
+    let payout = &mut tx.outputs[0];
+    payout.lock = sighash_script("tenant watchtower destination args");
+    payout.capacity = (u64_of(&payout.capacity) - 1000).to_string();
     tx
 }
 
@@ -1092,6 +1126,8 @@ fn base_channel(label: &str) -> ChannelValues {
         channel_outpoint: Some(out_point(&format!("funding tx {label}"), 0)),
         pubkey: pubkey_hex("peer node"),
         funding_udt_type_script: None,
+        // Fiber's one feature set: V2 with full payment hashes.
+        channel_features: "1".to_string(),
         state: StateValues { name: String::new(), flags: vec![] },
         local_balance: "5000000000".to_string(),
         offered_tlc_balance: "0".to_string(),
@@ -1108,7 +1144,7 @@ fn base_channel(label: &str) -> ChannelValues {
     }
 }
 
-/// What `only_pending` synthesizes for an unstored opening (crates/fiber-lib/src/rpc/channel.rs:358-439).
+/// What `only_pending` synthesizes for an unstored opening (crates/fiber-lib/src/rpc/channel.rs:752-823).
 fn synthetic_channel(label: &str) -> ChannelValues {
     let mut channel = base_channel(label);
     channel.is_public = false;
@@ -1180,7 +1216,7 @@ fn open_channels() -> Vec<(ChannelValues, Channel)> {
 fn pending_channels() -> Vec<(ChannelValues, Channel)> {
     let mut aborted = synthetic_channel("funding aborted");
     aborted.failure_detail = Some("funding transaction not submitted within the timeout".to_string());
-    // A settled abandon fails the open record with this message (crates/fiber-lib/src/fiber/network.rs:2682-2684).
+    // A settled abandon fails the open record with this message (crates/fiber-lib/src/fiber/network.rs:2521-2523).
     let mut abandoned = synthetic_channel("abandoned");
     let abandoned_id = fiber_types::Hash256::from(bytes_of::<32>(&abandoned.channel_id));
     abandoned.failure_detail = Some(format!("[Channel {abandoned_id}] Channel was abandoned"));
@@ -1321,6 +1357,7 @@ fn pubnonce_hex(label: &str) -> String {
 
 fn signer_material(label: &str, announced: bool) -> SignerMaterialValues {
     SignerMaterialValues {
+        v2_nonces: (0..2).map(|index| pubnonce_hex(&format!("{label} pool nonce {index}"))).collect(),
         funding_pubkey: pubkey_hex(&format!("{label} funding")),
         tlc_base_key: pubkey_hex(&format!("{label} tlc base")),
         first_commitment_point: pubkey_hex(&format!("{label} commitment point 1")),
@@ -1334,6 +1371,7 @@ fn signer_material(label: &str, announced: bool) -> SignerMaterialValues {
 
 fn json_signer_material(material: &SignerMaterialValues) -> ChannelOpenSignerMaterial {
     ChannelOpenSignerMaterial {
+        v2_nonces: material.v2_nonces.iter().map(|nonce| vec_of(nonce)).collect(),
         base_public_keys: ChannelBasePublicKeys {
             funding_pubkey: pubkey(&material.funding_pubkey),
             tlc_base_key: pubkey(&material.tlc_base_key),
@@ -1628,18 +1666,35 @@ fn methods() -> MethodVectors {
             channel_id: hash256(&values.channel_id),
             request_id: hash256(&values.request_id),
             partial_signature: bytes_of(&values.partial_signature),
+            // The V2 node reads its three legacy members and never uses them.
             next_material: values.next_material.as_ref().map(|material| NextChannelSignerMaterial {
-                next_commitment_point: Some(pubkey(&material.next_commitment_point)),
-                next_commitment_nonce: Some(vec_of(&material.next_commitment_nonce)),
-                next_revocation_nonce: Some(vec_of(&material.next_revocation_nonce)),
+                v2_nonces: material.v2_nonces.iter().map(|nonce| vec_of(nonce)).collect(),
+                commitment_points: material
+                    .commitment_points
+                    .iter()
+                    .map(|entry| (entry.commitment_number, pubkey(&entry.point)))
+                    .collect(),
+                next_commitment_point: None,
+                next_commitment_nonce: None,
+                next_revocation_nonce: None,
             }),
         };
+        case(name, &values, &json)
+    };
+    let revoked_tenant = TenantParamsValues { tenant_id: tenant_id(&pubkey_hex("root signer")) };
+    let revoke_tenant_tokens_result = |name: &str, token_epoch: &str| {
+        let values = RevokeTenantTokensResultValues {
+            tenant_id: revoked_tenant.tenant_id.clone(),
+            token_epoch: token_epoch.to_string(),
+        };
+        let json = RevokeLspTenantTokensResult { tenant_id: values.tenant_id.clone(), token_epoch: u64_of(&values.token_epoch) };
         case(name, &values, &json)
     };
     let register_tenant_result = |name: &str, values: RegisterTenantResultValues| {
         let json = RegisterLspTenantResult {
             tenant: json_tenant_status(&values.tenant),
             access_token: values.access_token.clone(),
+            expires_at_ms: u64_of(&values.expires_at_ms),
         };
         case(name, &values, &json)
     };
@@ -1714,14 +1769,13 @@ fn methods() -> MethodVectors {
         )
     };
     let (channel_status_result, watchtower_status_result) = signing_status("no signature required");
-    let watchtower_signature_required = |name: &str, purpose: OnchainKeyPurpose| {
-        let transaction = watchtower_spend(&purpose);
-        // fiber's request id: the hash of the molecule transaction it hands over (crates/fiber-lib/src/watchtower/signer.rs:102).
-        let packed: ckb_types::packed::Transaction = json_transaction(&transaction).into();
-        let values = WatchtowerSignatureRequiredValues {
+    let external_funding_required = |name: &str, purpose: OnchainKeyPurpose, expires_at_ms: u64, expiry_since: Option<u64>| {
+        let transaction = watchtower_template(&purpose);
+        let values = ExternalFundingRequiredValues {
             channel_id: tenant_channel_id.clone(),
             status: tag_of(&watchtower_signing_statuses()[1]),
-            request_id: hex::encode(blake2b_256(packed.as_slice())),
+            // fiber draws it at random (crates/fiber-lib/src/watchtower/actor.rs:3999).
+            request_id: hash_hex(&format!("watchtower request {name}")),
             key_purpose: KeyPurposeValues {
                 name: tag_of(&purpose),
                 commitment_number: match purpose {
@@ -1730,13 +1784,30 @@ fn methods() -> MethodVectors {
                 },
             },
             transaction,
+            expires_at_ms: expires_at_ms.to_string(),
+            required_expiry_since: expiry_since.map(|since| since.to_string()),
         };
         let json = GetWatchtowerSigningStatusResult {
             channel_id: hash256(&values.channel_id),
-            status: WatchtowerSigningStatus::SignatureRequired {
+            status: WatchtowerSigningStatus::ExternalFundingRequired {
                 request_id: hash256(&values.request_id),
                 content: OnchainSigningContent { key_purpose: purpose, transaction: json_transaction(&values.transaction) },
+                expires_at_ms,
+                required_expiry_since: expiry_since,
             },
+        };
+        case(name, &values, &json)
+    };
+    let backoff = |name: &str, retry_after_ms: u64, consecutive_expired_requests: u32| {
+        let values = BackoffValues {
+            channel_id: tenant_channel_id.clone(),
+            status: tag_of(&watchtower_signing_statuses()[2]),
+            retry_after_ms: retry_after_ms.to_string(),
+            consecutive_expired_requests: consecutive_expired_requests.to_string(),
+        };
+        let json = GetWatchtowerSigningStatusResult {
+            channel_id: hash256(&values.channel_id),
+            status: WatchtowerSigningStatus::Backoff { retry_after_ms, consecutive_expired_requests },
         };
         case(name, &values, &json)
     };
@@ -1752,6 +1823,7 @@ fn methods() -> MethodVectors {
         channel_id: tenant_channel_id.clone(),
         request_id: hash_hex("watchtower request"),
         signature: recoverable_signature_hex("tenant settlement", "watchtower request"),
+        signed_transaction: funded_watchtower_template(),
     };
     let root_signer = pubkey_hex("root signer");
     let register = |signed_at: &str| RegisterTenantParamsValues {
@@ -2088,9 +2160,20 @@ fn methods() -> MethodVectors {
                 submit_channel_signature(
                     "with next material",
                     submit_signature(Some(NextMaterialValues {
-                        next_commitment_point: pubkey_hex("tenant commitment point 3"),
-                        next_commitment_nonce: pubnonce_hex("tenant commitment nonce 3"),
-                        next_revocation_nonce: pubnonce_hex("tenant revocation nonce 3"),
+                        v2_nonces: vec![pubnonce_hex("tenant pool nonce 3")],
+                        commitment_points: [4, 5]
+                            .map(|number| CommitmentPointValues {
+                                commitment_number: number,
+                                point: pubkey_hex(&format!("tenant commitment point {number}")),
+                            })
+                            .into(),
+                    })),
+                ),
+                submit_channel_signature(
+                    "with next material and no commitment point",
+                    submit_signature(Some(NextMaterialValues {
+                        v2_nonces: vec![pubnonce_hex("tenant pool nonce 4"), pubnonce_hex("tenant pool nonce 5")],
+                        commitment_points: vec![],
                     })),
                 ),
                 submit_channel_signature("without next material", submit_signature(None)),
@@ -2108,11 +2191,20 @@ fn methods() -> MethodVectors {
             )],
             results: vec![
                 watchtower_status_result,
-                watchtower_signature_required(
-                    "signature required by a TLC key",
+                external_funding_required(
+                    "external funding required by a TLC key, with an expiry since",
                     OnchainKeyPurpose::Tlc { commitment_number: 5 },
+                    1_760_602_200_000,
+                    Some(TEMPLATE_TLC_EXPIRY_SINCE),
                 ),
-                watchtower_signature_required("signature required by the settlement key", OnchainKeyPurpose::Settlement),
+                external_funding_required(
+                    "external funding required by the settlement key, expiring at the largest timestamp",
+                    OnchainKeyPurpose::Settlement,
+                    u64::MAX,
+                    None,
+                ),
+                backoff("backoff", 1_760_602_200_000, 3),
+                backoff("backoff at the largest values", u64::MAX, u32::MAX),
             ],
         },
         submit_watchtower_signature: MethodCases {
@@ -2123,6 +2215,7 @@ fn methods() -> MethodVectors {
                     channel_id: hash256(&watchtower_signature.channel_id),
                     request_id: hash256(&watchtower_signature.request_id),
                     signature: vec_of(&watchtower_signature.signature),
+                    signed_transaction: json_transaction(&watchtower_signature.signed_transaction),
                 },
             )],
             results: vec![
@@ -2141,12 +2234,28 @@ fn methods() -> MethodVectors {
                     RegisterTenantResultValues {
                         tenant: tenant("cold tenant"),
                         access_token: "tenant-access-token-cold".to_string(),
+                        expires_at_ms: "1726086400000".to_string(),
                     },
                 ),
                 register_tenant_result(
-                    "active tenant with a ckb and a udt channel",
-                    RegisterTenantResultValues { tenant: active_tenant, access_token: "tenant-access-token-active".to_string() },
+                    "active tenant with a ckb and a udt channel, its token expiring at the largest timestamp",
+                    RegisterTenantResultValues {
+                        tenant: active_tenant,
+                        access_token: "tenant-access-token-active".to_string(),
+                        expires_at_ms: u64::MAX.to_string(),
+                    },
                 ),
+            ],
+        },
+        lsp_revoke_tenant_tokens: MethodCases {
+            params: vec![case(
+                "tenant id",
+                &revoked_tenant,
+                &LspTenantParams { tenant_id: revoked_tenant.tenant_id.clone() },
+            )],
+            results: vec![
+                revoke_tenant_tokens_result("first revocation", "1"),
+                revoke_tenant_tokens_result("the largest epoch", &u64::MAX.to_string()),
             ],
         },
         // Fiber's method takes no params.
@@ -2296,6 +2405,7 @@ fn method_params<'a>(methods: &'a MethodVectors, method: &str) -> Option<(&'a Me
             (&methods.submit_watchtower_signature, round_trip::<SubmitWatchtowerSignatureParams>)
         }
         "lsp_register_tenant" => (&methods.lsp_register_tenant, round_trip::<RegisterLspTenantParams>),
+        "lsp_revoke_tenant_tokens" => (&methods.lsp_revoke_tenant_tokens, round_trip::<LspTenantParams>),
         "lsp_get_status" => (&methods.lsp_get_status, no_params),
         _ => return None,
     })
@@ -2378,7 +2488,7 @@ fn check_rpc_params(methods: &MethodVectors, written: &BTreeMap<String, Vec<TsPa
 mod tests {
     use super::*;
 
-    const CASES: usize = 32;
+    const CASES: usize = 34;
 
     /// What a correct TS writer emits.
     fn identity() -> Value {
@@ -2443,7 +2553,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_method_outside_the_seventeen() {
+    fn refuses_a_method_outside_the_eighteen() {
         let mut written = identity();
         written.as_object_mut().unwrap().insert("connect_peer".to_string(), json!([]));
         assert_refused(written, "connect_peer: not a method of the vectors");

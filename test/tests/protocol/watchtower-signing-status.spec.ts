@@ -1,23 +1,16 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { Transaction } from "../../../src/common";
-import type { WatchtowerKeyPurpose } from "../../../src/policy";
-import type { WatchtowerSigningRequest, WatchtowerSigningStatus } from "../../../src/protocol";
+import type { WatchtowerSigningStatus } from "../../../src/protocol";
 import { ProtocolError, decodeWatchtowerSigningStatus } from "../../../src/protocol";
 import type { TransactionWire } from "../../../src/wire";
-import { encodeTransaction } from "../../../src/wire";
 import { refusal } from "../../utils/refusal";
 import { toTransaction } from "../../utils/rpc-typed";
-import type { WatchtowerSignatureRequiredVector } from "../../utils/rpc-vectors";
 import { loadRpcVectors } from "../../utils/rpc-vectors";
 import { loadSigningVectors, toWatchtowerKeyPurpose, watchtowerStatusField } from "../../utils/signing-vectors";
 import { ABOVE_U64, U64_MAX_HEX } from "../../utils/uint-hex";
 import { withField } from "../../utils/with-field";
 
 const STATUS_PATH = "response.result.status";
-
-const RPC_RESULTS = loadRpcVectors().methods.get_watchtower_signing_status.results;
-
-const SPENDS = loadSigningVectors().watchtower.views.flatMap((view) => view.spends);
 
 const MAX_COMMITMENT_HEX = "0xffffffffffff";
 const ABOVE_MAX_COMMITMENT_HEX = "0x1000000000000";
@@ -28,10 +21,16 @@ const ARRAY = "must be an array";
 const HEX_32 = "must be 32 bytes of 0x-prefixed lowercase hex";
 const ANY_HEX = "must be whole bytes of 0x-prefixed lowercase hex";
 const UINT_HEX = "must be an unsigned integer in 0x hex without leading zeros";
-const STATUS_TYPES = "must be one of NoSignatureRequired, SignatureRequired";
+const STATUS_TYPES = "must be one of NoSignatureRequired, ExternalFundingRequired, Backoff";
+const ABOVE_U64_REASON = "must be at most 18446744073709551615";
+const U32_MAX_HEX = "0xffffffff";
+const ABOVE_U32_HEX = "0x100000000";
 const PURPOSE_TYPES = "must be one of Settlement, Tlc";
 
 const REQUEST_ID_HEX = "0x8d53c4b7abb91a47e4fd07954fa7599c4291ba51fa4af5683bfdc0c7f21f974a";
+const EXPIRES_AT_HEX = "0x19a8f6b5c00";
+const EXPIRES_AT_MS = 0x19a8f6b5c00n;
+const EXPIRY_SINCE_HEX = "0x4000000068f0c3a0";
 
 const SPEND_WIRE: TransactionWire = {
     version: "0x0",
@@ -134,16 +133,20 @@ const SPEND: Transaction = {
 };
 
 const TLC_STATUS = {
-    type: "SignatureRequired",
+    type: "ExternalFundingRequired",
     request_id: REQUEST_ID_HEX,
     content: { key_purpose: { type: "Tlc", commitment_number: "0x4" }, transaction: SPEND_WIRE },
+    expires_at_ms: EXPIRES_AT_HEX,
 };
 
 const SETTLEMENT_STATUS = {
-    type: "SignatureRequired",
+    type: "ExternalFundingRequired",
     request_id: REQUEST_ID_HEX,
     content: { key_purpose: { type: "Settlement" }, transaction: SPEND_WIRE },
+    expires_at_ms: EXPIRES_AT_HEX,
 };
+
+const BACKOFF_STATUS = { type: "Backoff", retry_after_ms: "0x19a8f6c4660", consecutive_expired_requests: "0x3" };
 
 function decode(value: unknown): WatchtowerSigningStatus {
     return decodeWatchtowerSigningStatus({ value, path: STATUS_PATH });
@@ -166,14 +169,8 @@ function commitmentNumberOf(value: string): number {
     return status.purpose.commitmentNumber;
 }
 
-function requestOf(status: WatchtowerSigningStatus): WatchtowerSigningRequest {
-    if (status.kind !== "required") throw new Error("the status carries no request");
-    return status;
-}
-
-function rpcPurposeOf(vector: WatchtowerSignatureRequiredVector): WatchtowerKeyPurpose {
-    const purpose = vector.key_purpose;
-    return purpose.name === "Settlement" ? { kind: "settlement" } : { kind: "tlc", commitmentNumber: Number(purpose.commitment_number) };
+function decodeWith(status: object, path: string, value: unknown): WatchtowerSigningStatus {
+    return decode(withField(status, path, value));
 }
 
 describe("decodeWatchtowerSigningStatus", () => {
@@ -187,6 +184,8 @@ describe("decodeWatchtowerSigningStatus", () => {
             requestId: bytes(REQUEST_ID_HEX),
             purpose: { kind: "tlc", commitmentNumber: 4 },
             transaction: SPEND,
+            expiresAtMs: EXPIRES_AT_MS,
+            requiredExpirySince: null,
         });
     });
 
@@ -196,41 +195,13 @@ describe("decodeWatchtowerSigningStatus", () => {
             requestId: bytes(REQUEST_ID_HEX),
             purpose: { kind: "settlement" },
             transaction: SPEND,
+            expiresAtMs: EXPIRES_AT_MS,
+            requiredExpirySince: null,
         });
     });
 
-    describe("the vectors", () => {
-        it("carry both purposes in the rpc results and in the spends", () => {
-            const rpcPurposes = RPC_RESULTS.flatMap(({ values }) => ("request_id" in values ? [values.key_purpose.name] : []));
-            expect(new Set(rpcPurposes)).toEqual(new Set(["Settlement", "Tlc"]));
-            expect(new Set(SPENDS.map((spend) => spend.key_purpose.type))).toEqual(new Set(["Settlement", "Tlc"]));
-        });
-
-        it.each(RPC_RESULTS.map((entry) => [entry.name, entry] as const))("reads the rpc case %s", (_name, { values, json }) => {
-            const status = decode((json as { status: unknown }).status);
-            if (!("request_id" in values)) {
-                expect(status).toEqual({ kind: "none" });
-                return;
-            }
-            const request = requestOf(status);
-            expect(request).toEqual({
-                kind: "required",
-                requestId: hexToBytes(values.request_id),
-                purpose: rpcPurposeOf(values),
-                transaction: toTransaction(values.transaction),
-            });
-            const wire = (json as { status: { content: { transaction: unknown } } }).status.content.transaction;
-            expect(encodeTransaction("transaction", request.transaction)).toEqual(wire);
-        });
-
-        it.each(SPENDS.map((spend) => [spend.name, spend] as const))("reads the status of the spend %s", (_name, spend) => {
-            const request = requestOf(decodeWatchtowerSigningStatus(watchtowerStatusField(spend)));
-            expect({ requestId: request.requestId, purpose: request.purpose }).toEqual({
-                requestId: bytes(spend.request_id),
-                purpose: toWatchtowerKeyPurpose(spend.key_purpose),
-            });
-            expect(encodeTransaction("transaction", request.transaction)).toEqual(spend.transaction);
-        });
+    it("reads the watchtower's backoff", () => {
+        expect(decode(BACKOFF_STATUS)).toEqual({ kind: "backoff", retryAfterMs: 0x19a8f6c4660n, consecutiveExpiredRequests: 3 });
     });
 
     it.each([
@@ -238,12 +209,31 @@ describe("decodeWatchtowerSigningStatus", () => {
         [
             "a stray commitment_number on Settlement",
             withField(SETTLEMENT_STATUS, "content.key_purpose.commitment_number", "0x4"),
-            { kind: "required", requestId: bytes(REQUEST_ID_HEX), purpose: { kind: "settlement" }, transaction: SPEND },
+            {
+                kind: "required",
+                requestId: bytes(REQUEST_ID_HEX),
+                purpose: { kind: "settlement" },
+                transaction: SPEND,
+                expiresAtMs: EXPIRES_AT_MS,
+                requiredExpirySince: null,
+            },
         ],
         [
             "an unknown member of the request",
             withField(TLC_STATUS, "transition", "SendCommitmentSigned"),
-            { kind: "required", requestId: bytes(REQUEST_ID_HEX), purpose: { kind: "tlc", commitmentNumber: 4 }, transaction: SPEND },
+            {
+                kind: "required",
+                requestId: bytes(REQUEST_ID_HEX),
+                purpose: { kind: "tlc", commitmentNumber: 4 },
+                transaction: SPEND,
+                expiresAtMs: EXPIRES_AT_MS,
+                requiredExpirySince: null,
+            },
+        ],
+        [
+            "a stray request_id on Backoff",
+            { ...BACKOFF_STATUS, request_id: REQUEST_ID_HEX },
+            { kind: "backoff", retryAfterMs: 0x19a8f6c4660n, consecutiveExpiredRequests: 3 },
         ],
     ])("ignores %s, as serde does without deny_unknown_fields", (_name, value, expected) => {
         expect(decode(value)).toEqual(expected);
@@ -252,7 +242,7 @@ describe("decodeWatchtowerSigningStatus", () => {
     it.each([
         ["null", null],
         ["an array", []],
-        ["a string", "SignatureRequired"],
+        ["a string", "ExternalFundingRequired"],
     ])("refuses a status that is %s", (_name, value) => {
         expect(refusalOf(value)).toMatchObject({ path: STATUS_PATH, reason: OBJECT });
     });
@@ -262,6 +252,8 @@ describe("decodeWatchtowerSigningStatus", () => {
             ["request_id", undefined, HEX_32],
             ["content.key_purpose.type", "Revocation", PURPOSE_TYPES],
             ["content.transaction", undefined, OBJECT],
+            ["expires_at_ms", undefined, UINT_HEX],
+            ["required_expiry_since", null, UINT_HEX],
         ];
         for (const [index, [path, , reason]] of broken.entries()) {
             const status = broken.slice(index).reduce((value, [at, replacement]) => withField(value, at, replacement), TLC_STATUS);
@@ -280,8 +272,9 @@ describe("decodeWatchtowerSigningStatus", () => {
             ["type", undefined, STATUS_TYPES],
             ["type", null, STATUS_TYPES],
             ["type", 1, STATUS_TYPES],
-            ["type", "signature_required", STATUS_TYPES],
-            ["type", "SignatureNeeded", STATUS_TYPES],
+            ["type", "external_funding_required", STATUS_TYPES],
+            ["type", "SignatureRequired", STATUS_TYPES],
+            ["type", "backoff", STATUS_TYPES],
             ["request_id", undefined, HEX_32],
             ["request_id", null, HEX_32],
             ["request_id", 1, HEX_32],
@@ -362,5 +355,113 @@ describe("decodeWatchtowerSigningStatus", () => {
             const deps = [`0x${"ab".repeat(31)}`];
             expectRefused(TLC_STATUS, "content.transaction.header_deps", deps, HEX_32, "content.transaction.header_deps[0]");
         });
+    });
+
+    describe("the expiry", () => {
+        it.each([SETTLEMENT_STATUS, TLC_STATUS])("reads expires_at_ms from 0 up to the U64 bound", (status) => {
+            expect(decodeWith(status, "expires_at_ms", "0x0")).toMatchObject({ expiresAtMs: 0n });
+            expect(decodeWith(status, "expires_at_ms", U64_MAX_HEX)).toMatchObject({ expiresAtMs: 2n ** 64n - 1n });
+            expectRefused(status, "expires_at_ms", ABOVE_U64, ABOVE_U64_REASON);
+        });
+
+        it.each([undefined, null, 1, "1", "0x01", "0xA", "0X1", "0x"])("refuses expires_at_ms = %p, out of fiber's U64Hex", (value) => {
+            expectRefused(TLC_STATUS, "expires_at_ms", value, UINT_HEX);
+        });
+
+        it("reads a required expiry since, the absolute since a TLC timeout carries, up to the U64 bound", () => {
+            expect(decodeWith(TLC_STATUS, "required_expiry_since", EXPIRY_SINCE_HEX)).toMatchObject({
+                requiredExpirySince: 0x4000000068f0c3a0n,
+            });
+            expect(decodeWith(TLC_STATUS, "required_expiry_since", "0x0")).toMatchObject({ requiredExpirySince: 0n });
+            expect(decodeWith(TLC_STATUS, "required_expiry_since", U64_MAX_HEX)).toMatchObject({ requiredExpirySince: 2n ** 64n - 1n });
+            expectRefused(TLC_STATUS, "required_expiry_since", ABOVE_U64, ABOVE_U64_REASON);
+        });
+
+        it.each([null, 1, "1", "0x01", "0xA", ""])(
+            "refuses required_expiry_since = %p: fiber leaves it out when it has none, and writes it in U64Hex",
+            (value) => {
+                expectRefused(TLC_STATUS, "required_expiry_since", value, UINT_HEX);
+            },
+        );
+    });
+
+    describe("the backoff", () => {
+        it("reads retry_after_ms from 0 up to the U64 bound", () => {
+            expect(decodeWith(BACKOFF_STATUS, "retry_after_ms", "0x0")).toMatchObject({ retryAfterMs: 0n });
+            expect(decodeWith(BACKOFF_STATUS, "retry_after_ms", U64_MAX_HEX)).toMatchObject({ retryAfterMs: 2n ** 64n - 1n });
+            expectRefused(BACKOFF_STATUS, "retry_after_ms", ABOVE_U64, ABOVE_U64_REASON);
+        });
+
+        it("reads consecutive_expired_requests from 0 up to the U32 bound", () => {
+            expect(decodeWith(BACKOFF_STATUS, "consecutive_expired_requests", "0x0")).toMatchObject({ consecutiveExpiredRequests: 0 });
+            expect(decodeWith(BACKOFF_STATUS, "consecutive_expired_requests", U32_MAX_HEX)).toMatchObject({
+                consecutiveExpiredRequests: 2 ** 32 - 1,
+            });
+            expectRefused(BACKOFF_STATUS, "consecutive_expired_requests", ABOVE_U32_HEX, "must be at most 4294967295");
+        });
+
+        it.each(["retry_after_ms", "consecutive_expired_requests"])("refuses %s absent or out of fiber's hex form", (path) => {
+            for (const value of [undefined, null, 3, "3", "0x03", "0xA"]) expectRefused(BACKOFF_STATUS, path, value, UINT_HEX);
+        });
+
+        it("refuses at the first field that fails, in the order of the wire", () => {
+            const error = refusalOf({ type: "Backoff" });
+            expect({ path: error.path, reason: error.reason }).toEqual({ path: `${STATUS_PATH}.retry_after_ms`, reason: UINT_HEX });
+        });
+    });
+
+    describe("fiber's own JSON (rpc.json)", () => {
+        const results = loadRpcVectors().methods.get_watchtower_signing_status.results;
+
+        it.each(results.flatMap((entry) => (entry.values.status === "ExternalFundingRequired" ? [[entry.name, entry] as const] : [])))(
+            "reads the request %s with the values fiber wrote",
+            (_name, entry) => {
+                if (entry.values.status !== "ExternalFundingRequired") throw new Error("not a request");
+                const { values } = entry;
+                const status = decode((entry.json as { status: unknown }).status);
+                if (status.kind !== "required") throw new Error(`read as ${status.kind}`);
+                expect(status.requestId).toEqual(hexToBytes(values.request_id));
+                expect(status.purpose).toEqual(
+                    values.key_purpose.name === "Settlement"
+                        ? { kind: "settlement" }
+                        : { kind: "tlc", commitmentNumber: Number(values.key_purpose.commitment_number) },
+                );
+                expect(status.transaction).toEqual(toTransaction(values.transaction));
+                expect(status.expiresAtMs).toBe(BigInt(values.expires_at_ms));
+                expect(status.requiredExpirySince).toBe(
+                    values.required_expiry_since === null ? null : BigInt(values.required_expiry_since),
+                );
+            },
+        );
+
+        it.each(results.flatMap((entry) => (entry.values.status === "Backoff" ? [[entry.name, entry] as const] : [])))(
+            "reads the %s with the values fiber wrote",
+            (_name, entry) => {
+                if (entry.values.status !== "Backoff") throw new Error("not a backoff");
+                const { values } = entry;
+                const status = decode((entry.json as { status: unknown }).status);
+                if (status.kind !== "backoff") throw new Error(`read as ${status.kind}`);
+                expect(status.retryAfterMs).toBe(BigInt(values.retry_after_ms));
+                expect(status.consecutiveExpiredRequests).toBe(Number(values.consecutive_expired_requests));
+            },
+        );
+    });
+
+    describe("fiber's own spends (signing.json)", () => {
+        const spends = loadSigningVectors().watchtower.views.flatMap((view) => view.spends);
+
+        it.each(spends.map((spend) => [spend.name, spend] as const))(
+            "reads %s, with a required since exactly when it spends a TLC by timeout",
+            (name, spend) => {
+                const status = decodeWatchtowerSigningStatus(watchtowerStatusField(spend));
+                if (status.kind !== "required") throw new Error(`read as ${status.kind}`);
+                const since = spend.required_expiry_since;
+                expect(status.requestId).toEqual(bytes(spend.request_id));
+                expect(status.purpose).toEqual(toWatchtowerKeyPurpose(spend.key_purpose));
+                expect(status.expiresAtMs).toBe(BigInt(spend.expires_at_ms));
+                expect(since !== null).toBe(name.includes("by timeout"));
+                expect(status.requiredExpirySince).toBe(since === null ? null : BigInt(since));
+            },
+        );
     });
 });

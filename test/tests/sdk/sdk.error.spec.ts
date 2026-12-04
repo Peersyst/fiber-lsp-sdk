@@ -23,6 +23,8 @@ describe("SdkError", () => {
 
     it("pins the codes", () => {
         expect(SDK_ERROR_CODES).toEqual([
+            "randomness_unavailable",
+            "unauthorized",
             "poll_failed",
             "clock_before_floor",
             "unknown_channel",
@@ -33,6 +35,7 @@ describe("SdkError", () => {
             "opening_not_accepted",
             "opening_key_conflict",
             "opening_in_flight",
+            "initial_commitments_pending",
             "invoice_rejected",
             "invoice_unpayable",
             "payment_in_flight",

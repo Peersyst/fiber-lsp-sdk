@@ -1,5 +1,3 @@
-import type { NONCE_CONTEXTS } from "./derivation.constants";
-
 /**
  * The four secrets fiber's `InMemorySigner` holds for one channel.
  */
@@ -12,8 +10,6 @@ export type FiberChannelKeys = {
      */
     commitmentSeed: Uint8Array;
 };
-
-export type NonceContext = (typeof NONCE_CONTEXTS)[number];
 
 /**
  * The public halves of the channel's base keys, registered with the node at channel open.

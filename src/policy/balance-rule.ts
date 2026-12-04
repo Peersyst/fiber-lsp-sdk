@@ -1,6 +1,6 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { MILLISECONDS_PER_SECOND, truncatePaymentHash } from "../common";
-import type { CommitmentLockLayout, SettlementTlc } from "../digest";
+import type { SettlementTlc } from "../digest";
 import { MAX_EXACT_CHARGE_TLCS, MAX_SHUTDOWN_FEE_SHANNONS, POLICY_VIEWS } from "./policy.constants";
 import { refusePolicyRequest } from "./policy.error";
 import type {
@@ -17,16 +17,15 @@ import { isTlcOfPaymentRecord } from "./utils";
 /**
  * Reduces a commitment's TLCs to what its settlement witness binds.
  * @param tlcs The TLCs the node attached to the commitment.
- * @param lockLayout The witness's layout, which decides how much of each payment hash it binds.
  * @returns One entry per TLC, sorted.
  */
-export function toPolicyViewTlcs(tlcs: readonly SettlementTlc[], lockLayout: CommitmentLockLayout): PolicyViewTlc[] {
+export function toPolicyViewTlcs(tlcs: readonly SettlementTlc[]): PolicyViewTlc[] {
     return tlcs
         .map((tlc) => ({
             direction: tlc.direction,
             hashAlgorithm: tlc.hashAlgorithm,
             boundPaymentHash: bytesToHex(truncatePaymentHash(tlc.paymentHash)),
-            fullPaymentHash: lockLayout === "fullPaymentHash" ? bytesToHex(tlc.paymentHash) : null,
+            fullPaymentHash: bytesToHex(tlc.paymentHash),
             amountShannons: tlc.amountShannons.toString(),
             expirySeconds: (tlc.expiryMs / MILLISECONDS_PER_SECOND).toString(),
         }))
@@ -47,7 +46,7 @@ export function judgeCommitment(
     next: BalanceRuleCommitment,
     context: BalanceRuleContext,
 ): PolicyViewSnapshot {
-    // Under the full-hash layout an offered TLC is the intent's only when the whole hash agrees: a twin draws on no budget.
+    // An offered TLC is the intent's only when the whole hash agrees: a twin draws on no budget.
     for (const tlc of next.tlcs) {
         const intent = context.intents.get(tlc.boundPaymentHash);
         if (tlc.direction === "offered" && intent !== undefined && intentOf(context, tlc) === undefined) {
@@ -343,8 +342,7 @@ function multisetDifference(from: readonly PolicyViewTlc[], remove: readonly Pol
  * @returns A key two TLCs share when the witness cannot tell them apart.
  */
 function tlcKey(tlc: PolicyViewTlc): string {
-    const hashes = `${tlc.boundPaymentHash}:${tlc.fullPaymentHash ?? ""}`;
-    return `${tlc.direction}:${tlc.hashAlgorithm}:${hashes}:${tlc.amountShannons}:${tlc.expirySeconds}`;
+    return `${tlc.direction}:${tlc.hashAlgorithm}:${tlc.fullPaymentHash}:${tlc.amountShannons}:${tlc.expirySeconds}`;
 }
 
 /**

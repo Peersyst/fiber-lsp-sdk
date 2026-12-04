@@ -3,6 +3,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import type { CellOutput, OutPoint, Script, TlcHashAlgorithm } from "../common";
 import {
     HASH256_LENGTH,
+    PUBLIC_NONCE_LENGTH,
     PAYMENT_HASH_LENGTH,
     RECOVERABLE_ECDSA_SIGNATURE_LENGTH,
     SCHNORR_SIGNATURE_LENGTH,
@@ -21,7 +22,9 @@ import {
     assertString,
     assertUnsignedBigInt,
     assertUnsignedInteger,
+    ckbBlake2b,
     copyScript,
+    isHexBytes,
     isPlainObject,
 } from "../common";
 import type { FiberChannelKeys } from "../derivation";
@@ -44,8 +47,9 @@ import {
     CHANNEL_TERMS_PINS,
     FIRST_SIGHT_CHANNEL_PINS,
     HOST_TERMS_PINS,
+    MAX_POLICY_NONCE_ROTATIONS,
     MAX_REVOKED_VERSION,
-    NONCE_REUSE_MODES,
+    NONCE_SEED_LENGTH,
     PAYMENT_RECORD_VERSION,
     POLICY_VIEWS,
 } from "./policy.constants";
@@ -59,6 +63,7 @@ import {
 } from "./policy.error";
 import type {
     BalanceRuleContext,
+    ChannelNonceRecord,
     ChannelPins,
     ChannelPolicyRecord,
     ChannelTermsPin,
@@ -66,7 +71,7 @@ import type {
     FirstSightChannelPin,
     HoldInvoicePolicyRecord,
     HoldInvoiceReleaseTiming,
-    NonceReuseMode,
+    PolicyChannelOpening,
     PolicyChannelTerms,
     PolicyEngineOptions,
     PolicySignRequest,
@@ -86,28 +91,22 @@ import type {
     WatchtowerSpendVerdict,
 } from "./policy.types";
 import type { SignerStore } from "./signer-store";
-import { assertSignSession, boundPaymentHashOf, buildSessionCommitment, resolveSignSlot, signSlotKey } from "./utils";
+import { assertSignSession, boundPaymentHashOf, canonicalChannelContent, computeChannelContentHash, resolveSignSlot } from "./utils";
 import { decideWatchtowerSpend } from "./watchtower-spend";
 
 export class PolicyEngine {
     private readonly store: SignerStore;
 
-    private readonly nonceReuse: NonceReuseMode;
-
     private watchtower: WatchtowerApproval | null;
 
     /**
      * Creates the gate over a store.
-     * @param store Typed persistence the checks read and claim slots in.
-     * @param options The nonce reuse mode, and what the host approved watchtower spends for.
+     * @param store Typed persistence the checks read and bind nonces in.
+     * @param options What the host approved watchtower spends for.
      */
     constructor(store: SignerStore, options: PolicyEngineOptions = {}) {
         if (!isPlainObject(options)) throw new TypeError("options must be an object");
-        // Not `??`: a `null` is refused below.
-        const nonceReuse = options.nonceReuse === undefined ? "refuse" : options.nonceReuse;
-        assertOneOf("options.nonceReuse", nonceReuse, NONCE_REUSE_MODES);
         this.store = store;
-        this.nonceReuse = nonceReuse;
         this.watchtower = options.watchtower === undefined ? null : readWatchtowerApproval(options.watchtower, "options.watchtower");
     }
 
@@ -145,26 +144,8 @@ export class PolicyEngine {
             );
         }
         const record = await this.store.updateChannelRecord(channelIndex, (current) => {
-            if (current === null) {
-                return {
-                    version: CHANNEL_POLICY_RECORD_VERSION,
-                    channelId,
-                    lastSignedCommitmentNumbers: {},
-                    signedSessions: {},
-                    nonceReuse: {},
-                    commitmentHashes: {},
-                    revocations: [],
-                    pins,
-                    views: { remote: openingSnapshot(fundedShannons), local: openingSnapshot(fundedShannons) },
-                };
-            }
-            if (current.pins.fundedShannons !== pins.fundedShannons || current.pins.localCloseScript !== pins.localCloseScript) {
-                throw new ChannelRegistrationError(
-                    channelId,
-                    channelIndex,
-                    `channel index ${channelIndex} is already registered with another funded amount or close script`,
-                );
-            }
+            if (current === null) return newChannelRecord(channelId, pins, []);
+            assertSameOpening(channelId, channelIndex, current, pins);
             if (current.channelId !== channelId) {
                 assertUnservedRecord(channelId, channelIndex, current);
                 return { ...current, channelId };
@@ -174,6 +155,45 @@ export class PolicyEngine {
         // Written after the record: the reverse order could leave a name resolving to an index that holds nothing.
         await this.store.claimChannelAlias(channelId, channelIndex);
         return record;
+    }
+
+    /**
+     * Stores the nonces a channel's opening material publishes, creating its record under fiber's temporary id.
+     * @param channelIndex Index the channel seed derives from.
+     * @param temporaryChannelId Fiber's name for the channel until the open handshake fixes it.
+     * @param opening What the user pays in and the open's shutdown script, which the record pins.
+     * @param minted The nonces drawn for the material, bound to nothing and published with no request.
+     * @returns The opening's nonces as stored, in the material's order: on a retry, the first call's.
+     */
+    async recordOpeningNonces(
+        channelIndex: number,
+        temporaryChannelId: string,
+        opening: PolicyChannelOpening,
+        minted: ChannelNonceRecord[],
+    ): Promise<ChannelNonceRecord[]> {
+        assertUnsignedInteger("channelIndex", channelIndex, MAX_CHANNEL_INDEX);
+        assertNonEmptyString("temporaryChannelId", temporaryChannelId);
+        if (!isPlainObject(opening)) throw new TypeError("opening must be an object");
+        const pins = openingChannelPins(opening.fundedShannons, opening.localCloseScript);
+        const nonces = readMintedNonces("minted", minted, null);
+        if (nonces.length === 0) throw new TypeError("minted must hold at least one nonce");
+        const aliased = await this.store.resolveChannelIndex(temporaryChannelId);
+        if (aliased !== null && aliased !== channelIndex) {
+            throw new ChannelRegistrationError(
+                temporaryChannelId,
+                channelIndex,
+                `channel ${temporaryChannelId} is already registered under a different channel index`,
+            );
+        }
+        const record = await this.store.updateChannelRecord(channelIndex, (current) => {
+            if (current === null) return newChannelRecord(temporaryChannelId, pins, nonces);
+            assertSameOpening(temporaryChannelId, channelIndex, current, pins);
+            if (current.nonces.some(({ publishedWith }) => publishedWith === null)) return current;
+            assertUnpublishedNonces(current, nonces);
+            return { ...current, nonces: [...current.nonces, ...nonces] };
+        });
+        await this.store.claimChannelAlias(temporaryChannelId, channelIndex);
+        return record.nonces.filter(({ publishedWith }) => publishedWith === null);
     }
 
     /**
@@ -220,9 +240,12 @@ export class PolicyEngine {
         const channelIndex = await this.requireRegisteredIndex(channelId);
         // Outside the balance lane: a claim only checks the evidence is there, which nothing here undoes, so the record's lane is enough.
         await this.updateRegisteredRecord(channelId, channelIndex, (current) => {
-            const slot = signSlotKey({ context: "REVOKE", commitmentNumber: version + 1 });
-            if (current.signedSessions[slot] === undefined) {
-                throw new TypeError(`channel ${channelId} never signed the revocation of version ${version}, at slot ${slot}`);
+            // The lane takes every version: the peer's next commitment waits on the previous one's revocation.
+            const revoked = current.lastSignedCommitmentNumbers["revocation:remote"];
+            if (revoked === undefined || revoked < version + 1) {
+                throw new TypeError(
+                    `channel ${channelId} never signed the revocation of version ${version}, at Revocation@${version + 1} for the peer's commitment`,
+                );
             }
             // Rewritten on every delivery of the signature, so a crash between signing and recording heals itself.
             const recorded = current.revocations.find((revocation) => revocation.version === version);
@@ -233,11 +256,11 @@ export class PolicyEngine {
     }
 
     /**
-     * Runs the watchtower rules on a spend and claims it.
+     * Runs the watchtower rules on a spend's template, funds it, and claims it.
      * @param keys The channel's four secrets.
      * @param channelId Channel identifier, any name the channel was registered under.
-     * @param request The spend as fiber's watchtower asks for it.
-     * @returns Fresh, a repeat, or unclaimed.
+     * @param request The template as fiber's watchtower issues it.
+     * @returns Fresh, a repeat, or unclaimed, each with the funded transaction.
      */
     async checkWatchtowerSpend(
         keys: FiberChannelKeys,
@@ -247,15 +270,17 @@ export class PolicyEngine {
         this.requireWatchtowerApproval();
         withPolicyRefusal("malformed", () => assertNonEmptyString("channelId", channelId));
         const channelIndex = await this.requireChannelIndex(channelId);
-        let verdict: WatchtowerSpendVerdict = { status: "fresh" };
+        const decided: { verdict?: WatchtowerSpendVerdict } = {};
         // Outside the balance lane: the rules read the channel's record alone.
         await this.updateRegisteredRecord(channelId, channelIndex, (current) => {
             // Read past every wait, so a `setWatchtowerApproval` landing during them governs this spend.
             const decision = decideWatchtowerSpend(keys, current, this.requireWatchtowerApproval(), request);
-            verdict = decision.verdict;
+            decided.verdict = decision.verdict;
             return decision.record;
         });
-        return verdict;
+        // The store runs the updater before it resolves.
+        if (decided.verdict === undefined) throw new TypeError(`channel ${channelId} decided no watchtower spend`);
+        return decided.verdict;
     }
 
     /**
@@ -414,7 +439,7 @@ export class PolicyEngine {
     async readChannelPins(channelId: string): Promise<ChannelPins> {
         const channelIndex = await this.requireChannelIndex(channelId);
         const record = await this.readRegisteredRecord(channelId, channelIndex);
-        return { ...record.pins, localReservedCkbShannons: { ...record.pins.localReservedCkbShannons } };
+        return { ...record.pins };
     }
 
     /**
@@ -646,18 +671,26 @@ export class PolicyEngine {
     }
 
     /**
-     * Runs the six checks and claims the request's slot for its session, so the engine may sign it exactly once.
+     * Runs the six checks and binds the request's nonce to its content, so the engine signs under it exactly once.
      * @param keys The channel's four secrets.
-     * @param request The signing request as the node sent it.
-     * @returns The claimed slot and its status.
+     * @param request The signing request as the node sent it, and the nonces drawn for its answer.
+     * @returns The pool entry to sign from and the nonces the answer publishes, the stored ones on a repeat.
      */
     async checkAndClaim(keys: FiberChannelKeys, request: PolicySignRequest): Promise<PolicyVerdict> {
-        const { channelId, session, operation, slot } = request;
-        const claimed = withPolicyRefusal("malformed", () => {
+        const { channelId, binding, slot, session, content, operation, responseNonces } = request;
+        const { claimed, contentHash } = withPolicyRefusal("malformed", () => {
             assertNonEmptyString("channelId", channelId);
-            assertSignSession(keys, session);
-            return resolveSignSlot(operation, slot);
+            const keyAggregation = assertSignSession(keys, session);
+            const resolved = resolveSignSlot(operation, slot);
+            const hash = computeChannelContentHash({ binding, slot, keyAggregation, aggNonce: session.aggregatedNonce, content });
+            // The content hashed is the content signed.
+            if (!equalBytes(ckbBlake2b(canonicalChannelContent(content)), session.message)) {
+                throw new TypeError("the message is not the blake2b of the plaintext the request carries");
+            }
+            return { claimed: resolved, contentHash: bytesToHex(hash) };
         });
+        // The device's own draw, never the node's: a bad one is a bug to surface, not a request to refuse.
+        const minted = readMintedNonces("responseNonces", responseNonces, contentHash);
         const channelIndex = await this.requireChannelIndex(channelId);
 
         const rebuilt = withPolicyRefusal("malformed", () => rebuildOperation(keys, operation));
@@ -669,12 +702,12 @@ export class PolicyEngine {
             channelId,
             channelIndex,
             slot: claimed,
-            sessionCommitment: buildSessionCommitment(session),
-            message: bytesToHex(session.message),
-            nonceReuse: this.nonceReuse,
+            publicNonce: bytesToHex(binding.publicNonce),
+            contentHash,
+            responseNonces: minted,
             operation,
             commitment: rebuilt.commitment,
-            tlcs: operation.kind === "commitment_tx" ? toPolicyViewTlcs(operation.input.tlcs, operation.input.lockLayout) : [],
+            tlcs: operation.kind === "commitment_tx" ? toPolicyViewTlcs(operation.input.tlcs) : [],
         };
         // Serialized: channels share budgets, and nothing may move the record between deciding and claiming.
         return this.store.withBalanceLock(async () => {
@@ -692,16 +725,17 @@ export class PolicyEngine {
      * Decides a claim on the channel's record and writes it, as one step on the record.
      * @param claim The checked request.
      * @param context What the balance rule reads beyond the record, empty for an operation that reads nothing.
-     * @returns The verdict.
+     * @returns The verdict, once the record holding it is stored.
      */
     private async claim(claim: Claim, context: BalanceRuleContext): Promise<PolicyVerdict> {
-        let verdict: PolicyVerdict = { context: claim.slot.context, commitmentNumber: claim.slot.commitmentNumber, status: "fresh" };
+        const decided: { verdict: PolicyVerdict | null } = { verdict: null };
         await this.updateRegisteredRecord(claim.channelId, claim.channelIndex, (current) => {
             const decision = decideClaim(claim, current, context);
-            verdict = decision.verdict;
+            decided.verdict = decision.verdict;
             return decision.record;
         });
-        return verdict;
+        if (decided.verdict === null) throw new TypeError("the claim's update decided nothing");
+        return decided.verdict;
     }
 
     /**
@@ -763,13 +797,51 @@ export class PolicyEngine {
 }
 
 /**
- * Asserts that a record may still take a new channel name, which only one that has never served a slot may do.
+ * Builds the record of a channel before anything is signed in it.
+ * @param channelId The channel's name.
+ * @param pins What the opening pins.
+ * @param nonces The opening's nonces, `[]` for a channel registered without them.
+ * @returns The record.
+ */
+function newChannelRecord(channelId: string, pins: ChannelPins, nonces: ChannelNonceRecord[]): ChannelPolicyRecord {
+    return {
+        version: CHANNEL_POLICY_RECORD_VERSION,
+        channelId,
+        lastSignedCommitmentNumbers: {},
+        nonces,
+        commitmentHashes: {},
+        revocations: [],
+        pins,
+        views: { remote: openingSnapshot(pins.fundedShannons), local: openingSnapshot(pins.fundedShannons) },
+    };
+}
+
+/**
+ * Asserts that a record was created for the same opening: the funded amount and the close script.
+ * @param channelId The name the host registers.
+ * @param channelIndex Index the record is keyed by.
+ * @param record The record found at that index.
+ * @param pins What the opening the host states pins.
+ */
+function assertSameOpening(channelId: string, channelIndex: number, record: ChannelPolicyRecord, pins: ChannelPins): void {
+    if (record.pins.fundedShannons !== pins.fundedShannons || record.pins.localCloseScript !== pins.localCloseScript) {
+        throw new ChannelRegistrationError(
+            channelId,
+            channelIndex,
+            `channel index ${channelIndex} is already registered with another funded amount or close script`,
+        );
+    }
+}
+
+/**
+ * Asserts that a record may still take a new channel name, which only one that has never signed anything may do.
  * @param channelId The new name.
  * @param channelIndex Index the record is keyed by.
  * @param record The record found at that index.
  */
 function assertUnservedRecord(channelId: string, channelIndex: number, record: ChannelPolicyRecord): void {
-    const served = Object.keys(record.signedSessions).length > 0 || Object.keys(record.lastSignedCommitmentNumbers).length > 0;
+    const served =
+        record.nonces.some(({ boundContent }) => boundContent !== null) || Object.keys(record.lastSignedCommitmentNumbers).length > 0;
     if (served) {
         throw new ChannelRegistrationError(
             channelId,
@@ -856,10 +928,10 @@ type Claim = {
     channelId: string;
     channelIndex: number;
     slot: SignSlotClaim;
-    sessionCommitment: string;
-    // Lowercase hex.
-    message: string;
-    nonceReuse: NonceReuseMode;
+    // Lowercase hex, as the pool keeps it.
+    publicNonce: string;
+    contentHash: string;
+    responseNonces: ChannelNonceRecord[];
     operation: SignOperation;
     // `null` for any operation but a commitment.
     commitment: SignedCommitment | null;
@@ -879,66 +951,68 @@ function decideClaim(
     current: ChannelPolicyRecord,
     context: BalanceRuleContext,
 ): { verdict: PolicyVerdict; record: ChannelPolicyRecord } {
-    const { slot, sessionCommitment, operation } = claim;
-    const slotKey = signSlotKey(slot);
-    const ref = { context: slot.context, commitmentNumber: slot.commitmentNumber };
-    const served = current.signedSessions[slotKey];
-    const reused = current.nonceReuse[slotKey];
-    // Both repeats leave here, before the counters and views they would trip, whatever the mode.
-    if (served === sessionCommitment) return { verdict: { ...ref, status: "already-signed" }, record: current };
-    if (reused?.sessionCommitment === sessionCommitment) return { verdict: { ...ref, status: "reused" }, record: current };
-
-    if (served !== undefined) {
-        // Three sessions under one deterministic nonce are three equations that solve for the funding key.
-        if (reused !== undefined) {
-            refusePolicyRequest("policy_refusal", `slot ${slotKey} has already served two signing sessions, the most one nonce can`);
-        }
-        if (claim.nonceReuse === "refuse") {
-            refusePolicyRequest("policy_refusal", `slot ${slotKey} has already served a different signing session`);
-        }
+    const { slot, contentHash, operation } = claim;
+    const index = current.nonces.findIndex(({ publicNonce }) => publicNonce === claim.publicNonce);
+    const nonce = current.nonces[index];
+    if (nonce === undefined) {
+        refusePolicyRequest("policy_refusal", `the nonce ${claim.publicNonce} is not one this device published for the channel`);
     }
-    const lastSigned = current.lastSignedCommitmentNumbers[slot.lane];
-    if (lastSigned !== undefined) {
-        // A fresh slot must be above its lane's last; a reused one may be that last, never below it.
-        const fresh = served === undefined;
-        if (fresh ? slot.commitmentNumber <= lastSigned : slot.commitmentNumber < lastSigned) {
-            refusePolicyRequest(
-                "stale_state",
-                `commitment number ${slot.commitmentNumber} is ${fresh ? "not above" : "below"} the last ${slot.lane} signed, ${lastSigned}`,
-            );
-        }
+    // A repeat leaves before the views and versions it would trip, publishing what the first claim stored.
+    if (nonce.boundContent === contentHash) {
+        const responseNonces = current.nonces.filter(({ publishedWith }) => publishedWith === contentHash);
+        return { verdict: { status: "already-signed", nonce, responseNonces, contentHash }, record: current };
     }
+    // BIP-327: a secret nonce signs one content; three solve for the funding key.
+    if (nonce.boundContent !== null) {
+        refusePolicyRequest("policy_refusal", `the nonce ${claim.publicNonce} already signs another content`);
+    }
+    assertUnpublishedNonces(current, claim.responseNonces);
+    const bound: ChannelNonceRecord = { ...nonce, boundContent: contentHash };
+    const nonces = current.nonces.map((entry, position) => (position === index ? bound : entry)).concat(claim.responseNonces);
+    const verdict: PolicyVerdict = { status: "fresh", nonce: bound, responseNonces: claim.responseNonces, contentHash };
+    // Another nonce over the tx last signed in its view adds nothing but the count: fiber re-asks it after rotating the peer's nonce.
+    const rotated = rotateSignedCommitment(current, claim.commitment);
+    if (rotated !== null) return { verdict, record: { ...current, nonces, commitmentHashes: rotated } };
 
+    const { lane } = slot;
+    const lastSigned = lane === null ? undefined : current.lastSignedCommitmentNumbers[lane];
+    if (lastSigned !== undefined && slot.commitmentNumber <= lastSigned) {
+        refusePolicyRequest(
+            "stale_state",
+            `commitment number ${slot.commitmentNumber} is not above the last ${lane} signed, ${lastSigned}`,
+        );
+    }
     assertReplacementSigned(current, operation, slot.commitmentNumber);
     const commitments = nextCommitments(current, claim.commitment);
     const pins = pinClaim(current.pins, operation);
     const views = applyBalanceRule(current, claim, context);
-    // A reused slot moves its lane too: a revocation round's second side is that lane's claim, and the remote view reads it.
-    const lastSignedCommitmentNumbers = { ...current.lastSignedCommitmentNumbers, [slot.lane]: slot.commitmentNumber };
-    if (served !== undefined) {
-        return {
-            verdict: { ...ref, status: "reused" },
-            record: {
-                ...current,
-                lastSignedCommitmentNumbers,
-                nonceReuse: { ...current.nonceReuse, [slotKey]: { sessionCommitment, message: claim.message } },
-                ...commitments,
-                pins,
-                views,
-            },
-        };
+    const lastSignedCommitmentNumbers =
+        lane === null ? current.lastSignedCommitmentNumbers : { ...current.lastSignedCommitmentNumbers, [lane]: slot.commitmentNumber };
+    return { verdict, record: { ...current, lastSignedCommitmentNumbers, nonces, ...commitments, pins, views } };
+}
+
+/**
+ * Counts one more signature of the commitment its view last signed, the same version and the same tx, under another nonce.
+ * @param current The channel's record.
+ * @param commitment The commitment the operation signs, `null` for any other operation.
+ * @returns The commitments with the count raised, or `null` when the operation signs no such commitment.
+ */
+function rotateSignedCommitment(
+    current: ChannelPolicyRecord,
+    commitment: SignedCommitment | null,
+): ChannelPolicyRecord["commitmentHashes"] | null {
+    if (commitment === null) return null;
+    const { view, record } = commitment;
+    const last = current.commitmentHashes[view];
+    if (last?.commitmentNumber !== record.commitmentNumber || last.txHash !== record.txHash) return null;
+    const rotations = last.rotations ?? 0;
+    if (rotations >= MAX_POLICY_NONCE_ROTATIONS) {
+        refusePolicyRequest(
+            "policy_refusal",
+            `the ${view} commitment at version ${record.commitmentNumber} has been signed again under ${rotations} other nonces, the most one version takes`,
+        );
     }
-    return {
-        verdict: { ...ref, status: "fresh" },
-        record: {
-            ...current,
-            lastSignedCommitmentNumbers,
-            signedSessions: { ...current.signedSessions, [slotKey]: sessionCommitment },
-            ...commitments,
-            pins,
-            views,
-        },
-    };
+    return { ...current.commitmentHashes, [view]: { ...last, rotations: rotations + 1 } };
 }
 
 /**
@@ -970,13 +1044,9 @@ function nextCommitments(
     assertRemoteSuccessor(current, commitmentNumber, last.commitmentNumber);
     // Until the peer revokes it, the peer may broadcast the last one instead, and fiber's watchtower settles either.
     const { source, settlementWitness } = last;
-    return {
-        commitmentHashes: next,
-        previousRemoteCommitment:
-            source === undefined || settlementWitness === undefined
-                ? undefined
-                : { commitmentNumber: last.commitmentNumber, source, settlementWitness },
-    };
+    // The view still lists the last one's TLCs: the claim's own are applied after.
+    const previous = { commitmentNumber: last.commitmentNumber, source, settlementWitness, tlcs: current.views.remote.tlcs };
+    return { commitmentHashes: next, previousRemoteCommitment: previous };
 }
 
 /**
@@ -992,20 +1062,20 @@ function assertRemoteSuccessor(current: ChannelPolicyRecord, version: number, la
             `the remote commitment's version ${version} is not one above the last one signed in its view, ${last}`,
         );
     }
-    // The dispatch ties a commitment's version to its slot, so no session below the last means the last followed none.
-    if (current.signedSessions[signSlotKey({ context: "COMMITMENT", commitmentNumber: last - 1 })] === undefined) return;
-    // The lane, not the slot, says the peer's revocation took it; the evidence, that the device holds the complete signature,
-    // which the claim alone does not once a delivery failed.
-    const revoked = current.lastSignedCommitmentNumbers["REVOKE:local"];
+    // The view's first commitment has nothing before it to revoke.
+    if (current.previousRemoteCommitment === undefined) return;
+    // The lane says the peer's revocation took it; the evidence, that the device holds the complete signature, which the
+    // claim alone does not once a delivery failed.
+    const revoked = current.lastSignedCommitmentNumbers["revocation:remote"];
     const recorded = current.revocations.some((revocation) => revocation.version === last - 1);
     let missing: string | null = null;
-    if (revoked === undefined) missing = "nothing has been signed on REVOKE:local";
-    else if (revoked !== last) missing = `the last REVOKE:local signed is ${revoked}`;
+    if (revoked === undefined) missing = "nothing has been signed on revocation:remote";
+    else if (revoked !== last) missing = `the last revocation:remote signed is ${revoked}`;
     else if (!recorded) missing = "its complete signature has not been recorded";
     if (missing === null) return;
     refusePolicyRequest(
         "stale_state",
-        `the remote commitment's version ${version} must follow the revocation of version ${last - 1}, at slot REVOKE:${last}, and ${missing}`,
+        `the remote commitment's version ${version} must follow the revocation of version ${last - 1}, at Revocation@${last}, and ${missing}`,
     );
 }
 
@@ -1017,7 +1087,7 @@ function assertRemoteSuccessor(current: ChannelPolicyRecord, version: number, la
  */
 function assertReplacementSigned(current: ChannelPolicyRecord, operation: SignOperation, slotNumber: number): void {
     if (operation.kind !== "revocation") return;
-    // Fiber's device SDK refuses the same way (`fiber-lsp-sdk/src/commitment.rs:671-689`).
+    // Fiber's device SDK refuses the same way (`fiber-lsp-sdk/src/commitment.rs:760-778`).
     const view = viewOf(operation.input.forRemote);
     const replacement = current.commitmentHashes[view];
     if (replacement?.commitmentNumber !== slotNumber) {
@@ -1072,8 +1142,8 @@ function applyBalanceRule(record: ChannelPolicyRecord, claim: Claim, context: Ba
             const view = viewOf(input.forRemote);
             // What the witness pays the device, reserve included.
             const next = { exposureShannons: input.settlementLocalShannons + input.localReservedCkbShannons, tlcs: claim.tlcs };
-            // A close claims the same lane: after one, the views alone judge.
-            if (record.lastSignedCommitmentNumbers["COMMITMENT:local"] === undefined) {
+            // The channel's first commitment, in either view, is held to what the user funded.
+            if (record.commitmentHashes.local === undefined && record.commitmentHashes.remote === undefined) {
                 judgeOpeningCommitment(record.pins.fundedShannons, next);
             }
             return { ...views, [view]: judgeCommitment(view, views, next, context) };
@@ -1171,4 +1241,52 @@ function readWatchtowerApproval(value: unknown, label: string): WatchtowerApprov
         destination: copyScript(destination),
         maxFeeShannons,
     };
+}
+
+/**
+ * Reads the nonces the device drew for a material into copies, each bound to nothing and published with the request named.
+ * @param name Name of the list, used in the error messages.
+ * @param value The list, as the caller gave it.
+ * @param publishedWith The content hash of the request whose answer publishes them, `null` for the opening's.
+ * @returns The copies.
+ */
+function readMintedNonces(name: string, value: unknown, publishedWith: string | null): ChannelNonceRecord[] {
+    if (!Array.isArray(value)) throw new TypeError(`${name} must be an array`);
+    const nonces = value.map((entry: unknown, position): ChannelNonceRecord => {
+        const at = `${name}[${position}]`;
+        if (!isPlainObject(entry)) throw new TypeError(`${at} must be an object`);
+        if (!isHexBytes(entry.publicNonce, PUBLIC_NONCE_LENGTH)) {
+            throw new TypeError(`${at}.publicNonce must be ${PUBLIC_NONCE_LENGTH} bytes of lowercase hex`);
+        }
+        if (!isHexBytes(entry.seed, NONCE_SEED_LENGTH)) {
+            throw new TypeError(`${at}.seed must be ${NONCE_SEED_LENGTH} bytes of lowercase hex`);
+        }
+        if (entry.boundContent !== null) throw new TypeError(`${at}.boundContent must be null: a fresh nonce signs nothing yet`);
+        if (entry.publishedWith !== publishedWith) throw new TypeError(`${at}.publishedWith must be ${publishedWith ?? "null"}`);
+        return { publicNonce: entry.publicNonce, seed: entry.seed, boundContent: null, publishedWith };
+    });
+    assertDistinctNonces(name, nonces);
+    return nonces;
+}
+
+/**
+ * Asserts that no nonce drawn for a material is one the pool already holds, by its public half or its seed.
+ * @param current The channel's record.
+ * @param minted The nonces drawn.
+ */
+function assertUnpublishedNonces(current: ChannelPolicyRecord, minted: readonly ChannelNonceRecord[]): void {
+    assertDistinctNonces("the pool with the nonces drawn", [...current.nonces, ...minted]);
+}
+
+/**
+ * Asserts that a list of nonces repeats no public nonce and no seed: one seed signs one content.
+ * @param name Name of the list, used in the error message.
+ * @param nonces The nonces.
+ */
+function assertDistinctNonces(name: string, nonces: readonly ChannelNonceRecord[]): void {
+    const publicNonces = new Set(nonces.map(({ publicNonce }) => publicNonce));
+    const seeds = new Set(nonces.map(({ seed }) => seed));
+    if (publicNonces.size !== nonces.length || seeds.size !== nonces.length) {
+        throw new TypeError(`${name} repeats a nonce or a seed`);
+    }
 }

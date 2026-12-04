@@ -1,15 +1,18 @@
 import { bytesToHex, concatBytes, hexToBytes } from "@noble/hashes/utils.js";
-import type { CellInput, CellOutput, Transaction } from "../../../src/common";
+import type { CellDep, CellInput, CellOutput, Script, Transaction } from "../../../src/common";
 import { blake160, uint128Le } from "../../../src/common";
 import {
     buildCommitmentSettlementWitness,
     buildCommitmentTx,
     buildRemainderLockArgs,
     computeTxHash,
+    computeTxMessage,
     moleculeCellOutput,
     nextSettlementWitness,
     readSettlementUnlock,
+    serializeRawTransaction,
 } from "../../../src/digest";
+import { moleculeTransaction } from "../../../src/digest/utils/molecule.utils";
 import type {
     ChannelPolicyRecord,
     SignedCommitmentRecord,
@@ -42,23 +45,32 @@ const APPROVAL = watchtowerApprovalOf(vectors);
 const INBOUND_TLC = "peer's commitment: inbound TLC by preimage";
 const OUTBOUND_TLC = "peer's commitment: outbound TLC by timeout";
 const SETTLEMENT = "peer's commitment: settlement";
-const PEER_FIRST_OUTBOUND_TLC = "peer's commitment, peer first: outbound TLC by timeout";
 const LAST_PARTY = "peer's commitment, peer first: settlement as the last party";
 const OWN_INBOUND_TLC = "own commitment: inbound TLC by preimage";
 const OWN_SETTLEMENT = "own commitment: settlement";
-const OWN_PEER_FIRST_OUTBOUND_TLC = "own commitment, peer first: outbound TLC by timeout";
 const OWN_LAST_PARTY = "own commitment, peer first: settlement as the last party";
+
+const DEVICE_SPENDS = watchtower.views.flatMap((view) => view.spends);
+const FUNDED_SPENDS = DEVICE_SPENDS.filter((spend) => spend.required_expiry_since === null);
+const TIMEOUT_SPENDS = DEVICE_SPENDS.filter((spend) => spend.required_expiry_since !== null);
 
 const WITNESS_PREFIX = hexToBytes("10000000100000001000000010000000");
 const UNSIGNED = new Uint8Array(65);
 const PREIMAGE = new Uint8Array(32).fill(0x5a);
 const SIGNATURE = "ab".repeat(65);
+// Fiber's `Script::default()`.
+const PLACEHOLDER: Script = { codeHash: new Uint8Array(32), hashType: "data", args: new Uint8Array(0) };
 const NOT_THE_REMAINDER = "watchtower remainder: output 0 is not the remainder fiber's watchtower leaves";
 const COMMITMENT_SOURCE =
     "watchtower source: input 0, spent with a since, must be the cell of the last local or remote commitment signed, or of the " +
     "remote one before it, and the settlement body is none of theirs";
 const DESCENDANT_SOURCE = "watchtower source: input 0, spent with a zero since, is no cell descending from a signed commitment: ";
 const MAX_FEE = BigInt(APPROVAL.maxFeeShannons);
+// A secp256k1 lock's cell: capacity, code hash, hash type and 20 bytes of args, at a CKB a byte.
+const DESTINATION_OCCUPIED = 6100000000n;
+// The commitment lock's cell, its args 58 bytes.
+const REMAINDER_OCCUPIED = 9900000000n;
+const TIMESTAMP_SINCE = 0x4000000068f07bd0n;
 
 const OPENING_VIEW = { exposureShannons: "72000000000", tlcs: [], chargedShannons: {}, creditedShannons: {} };
 
@@ -72,17 +84,16 @@ const LOCAL_COMMITMENT = watchtowerSignedCommitmentOf(vectors, false);
 const [REMOTE_CELL] = toTransaction(watchtowerViewOf(vectors, true).commitment.transaction).outputs as [CellOutput];
 
 const RECORD: ChannelPolicyRecord = {
-    version: 1,
+    version: 2,
     channelId: vectors.channel.channel_id,
-    lastSignedCommitmentNumbers: { "COMMITMENT:local": 7 },
-    signedSessions: { "COMMITMENT:7": "cd".repeat(32) },
-    nonceReuse: {},
+    lastSignedCommitmentNumbers: {},
+    nonces: [],
     commitmentHashes: { remote: REMOTE_COMMITMENT, local: LOCAL_COMMITMENT },
     revocations: [],
     pins: {
         fundedShannons: "72000000000",
         localCloseScript: "ab".repeat(53),
-        localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: "10000000000" },
+        localReservedCkbShannons: "10000000000",
         udtTypeScript: null,
     },
     views: { remote: OPENING_VIEW, local: OPENING_VIEW },
@@ -91,13 +102,24 @@ const RECORD: ChannelPolicyRecord = {
 // The peer's view alone, so a descendant's refusal names one view's fault.
 const REMOTE_RECORD: ChannelPolicyRecord = { ...RECORD, commitmentHashes: { remote: REMOTE_COMMITMENT } };
 
+// The template fiber issued, as the protocol decodes it.
 function requestOf(name: string): WatchtowerSpendRequest {
     const spend = watchtowerSpendOf(vectors, name);
     return {
         requestId: hexToBytes(spend.request_id.slice(2)),
         purpose: toWatchtowerKeyPurpose(spend.key_purpose),
-        transaction: toTransaction(spend.transaction),
+        transaction: toTransaction(spend.template),
+        requiredExpirySince: spend.required_expiry_since === null ? null : BigInt(spend.required_expiry_since),
     };
+}
+
+// A timeout's template without the since only a wallet cell carries, to reach the rules past it.
+function untimed(name: string): WatchtowerSpendRequest {
+    return { ...requestOf(name), requiredExpirySince: null };
+}
+
+function fundedOf(name: string): Transaction {
+    return toTransaction(watchtowerSpendOf(vectors, name).transaction);
 }
 
 function withTransaction(request: WatchtowerSpendRequest, change: (tx: Transaction) => Partial<Transaction>): WatchtowerSpendRequest {
@@ -108,8 +130,16 @@ function withOutput(request: WatchtowerSpendRequest, index: number, change: (out
     return withTransaction(request, (tx) => ({ outputs: tx.outputs.map((output, at) => (at === index ? change(output) : output)) }));
 }
 
+function withPayout(request: WatchtowerSpendRequest, capacityShannons: bigint): WatchtowerSpendRequest {
+    return withOutput(request, request.transaction.outputs.length - 1, (output) => ({ ...output, capacityShannons }));
+}
+
+function withInput0(request: WatchtowerSpendRequest, change: (input: CellInput) => CellInput): WatchtowerSpendRequest {
+    return withTransaction(request, (tx) => ({ inputs: tx.inputs.map((input, index) => (index === 0 ? change(input) : input)) }));
+}
+
 function withWitness(request: WatchtowerSpendRequest, witness: Uint8Array): WatchtowerSpendRequest {
-    return withTransaction(request, (tx) => ({ witnesses: [witness, ...tx.witnesses.slice(1)] }));
+    return withTransaction(request, () => ({ witnesses: [witness] }));
 }
 
 function witnessOf(request: WatchtowerSpendRequest): Uint8Array {
@@ -120,6 +150,19 @@ function witnessOf(request: WatchtowerSpendRequest): Uint8Array {
 
 function decide(request: WatchtowerSpendRequest, record: ChannelPolicyRecord = RECORD, approval: WatchtowerApproval = APPROVAL) {
     return decideWatchtowerSpend(KEYS, record, approval, request);
+}
+
+function payoutOf(transaction: Transaction): CellOutput {
+    const payout = transaction.outputs.at(-1);
+    if (payout === undefined) throw new Error("the spend pays nothing");
+    return payout;
+}
+
+// CKB's `serialized_size_in_block`, measured apart from the policy: at fiber's 1000 shannons per 1000 bytes, the fee.
+function feeOf(request: WatchtowerSpendRequest, destination: Script = APPROVAL.destination): bigint {
+    const { transaction } = request;
+    const funded = { ...transaction, outputs: [...transaction.outputs.slice(0, -1), { ...payoutOf(transaction), lock: destination }] };
+    return BigInt(moleculeTransaction(serializeRawTransaction(funded, true), funded.witnesses).length + 4);
 }
 
 function bodyOf(entries: Uint8Array[], balances: [Uint8Array, bigint][]): Uint8Array {
@@ -135,11 +178,12 @@ function unlockWitness(body: Uint8Array, unlockType: number): Uint8Array {
 }
 
 // The peer's commitment's settlement body.
-const COMMITTED = readSettlementUnlock(witnessOf(requestOf(INBOUND_TLC)), "fullPaymentHash");
+const COMMITTED = readSettlementUnlock(witnessOf(requestOf(INBOUND_TLC)));
 const [INBOUND_ENTRY, OUTBOUND_ENTRY] = COMMITTED.tlcEntries as [Uint8Array, Uint8Array];
 const [PEER_BALANCE, DEVICE_BALANCE] = COMMITTED.balances;
 const INBOUND_SHANNONS = BigInt(watchtowerSpendOf(vectors, INBOUND_TLC).released_shannons);
 const OUTBOUND_SHANNONS = BigInt(watchtowerSpendOf(vectors, OUTBOUND_TLC).released_shannons);
+const INBOUND_FEE = BigInt(watchtowerSpendOf(vectors, INBOUND_TLC).fee);
 const ZERO_HASH = new Uint8Array(20);
 const KEPT_BALANCES: [Uint8Array, bigint][] = [
     [PEER_BALANCE.pubkeyHash, PEER_BALANCE.amountShannons],
@@ -156,18 +200,17 @@ function descendantRequest(body: Uint8Array, unlockType: number, purpose: Watcht
 }
 
 function withOwnRemainder(request: WatchtowerSpendRequest): WatchtowerSpendRequest {
-    const next = nextSettlementWitness(readSettlementUnlock(witnessOf(request), "fullPaymentHash"), true);
+    const next = nextSettlementWitness(readSettlementUnlock(witnessOf(request)), true);
     return withOutput(request, 0, (output) => ({
         ...output,
         lock: { ...output.lock, args: buildRemainderLockArgs(REMOTE_CELL.lock.args, next) },
     }));
 }
 
-// The last party's unlock leaves no remainder.
+// The last party's unlock leaves no remainder: the template's payout alone.
 function paidOut(request: WatchtowerSpendRequest, shannons: bigint): WatchtowerSpendRequest {
-    const destination = requestOf(SETTLEMENT).transaction.outputs[1] as CellOutput;
     return withTransaction(request, () => ({
-        outputs: [{ ...destination, capacityShannons: shannons }],
+        outputs: [{ capacityShannons: shannons, lock: PLACEHOLDER, type: null }],
         outputsData: [new Uint8Array(0)],
     }));
 }
@@ -181,10 +224,7 @@ function committing(body: Uint8Array, commitmentNumber = 7): SignedCommitmentRec
     return {
         ...REMOTE_COMMITMENT,
         commitmentNumber,
-        source: {
-            ...(REMOTE_COMMITMENT.source as NonNullable<SignedCommitmentRecord["source"]>),
-            output: cellHex({ ...REMOTE_CELL, lock: { ...REMOTE_CELL.lock, args } }),
-        },
+        source: { ...REMOTE_COMMITMENT.source, output: cellHex({ ...REMOTE_CELL, lock: { ...REMOTE_CELL.lock, args } }) },
         settlementWitness: bytesToHex(body),
     };
 }
@@ -196,18 +236,25 @@ function withUnlockType(request: WatchtowerSpendRequest, unlockType: number): Wa
     return withWitness(request, witness);
 }
 
-function splitDestination(request: WatchtowerSpendRequest, parts: number): WatchtowerSpendRequest {
-    const { outputs, outputsData } = request.transaction;
-    const [remainder, paid] = outputs as [CellOutput, CellOutput];
-    const share = paid.capacityShannons / BigInt(parts);
-    const split = Array.from({ length: parts }, (_, index) => ({
-        ...paid,
-        capacityShannons: index === 0 ? paid.capacityShannons - share * BigInt(parts - 1) : share,
-    }));
-    return withTransaction(request, () => ({
-        outputs: [remainder, ...split],
-        outputsData: [...outputsData.slice(0, 1), ...split.map(() => new Uint8Array(0))],
-    }));
+// The device's balance settled straight from the peer's commitment cell, at its delay, the TLCs left in the remainder.
+function balanceAtCell(): WatchtowerSpendRequest {
+    const request = withWitness({ ...requestOf(INBOUND_TLC), purpose: { kind: "settlement" } }, unlockWitness(COMMITTED.body, 0xff));
+    const remainder = REMOTE_CELL.capacityShannons - DEVICE_BALANCE.amountShannons;
+    return withPayout(
+        withOutput(withOwnRemainder(request), 0, (output) => ({ ...output, capacityShannons: remainder })),
+        DEVICE_BALANCE.amountShannons,
+    );
+}
+
+function timeoutMessage(since: bigint): string {
+    return (
+        `watchtower timeout: the spend needs an input whose since is the absolute timestamp 0x${since.toString(16)} or later, which ` +
+        "only a wallet cell carries, and the device funds a spend from its payout alone"
+    );
+}
+
+function payoutMessage(index: number): string {
+    return `watchtower payout: output ${index} must be the template's payout, under the placeholder lock, with no type and no data`;
 }
 
 describe("decideWatchtowerSpend", () => {
@@ -227,39 +274,68 @@ describe("decideWatchtowerSpend", () => {
 
         function recordedSpend(name: string, forRemote: boolean): WatchtowerSpendRecord {
             const spend = watchtowerSpendOf(vectors, name);
-            const tx = toTransaction(spend.transaction);
-            const unlock = readSettlementUnlock(tx.witnesses[0] as Uint8Array, "fullPaymentHash");
+            const template = toTransaction(spend.template);
+            const unlock = readSettlementUnlock(template.witnesses[0] as Uint8Array);
             // The last party's spend pays its one output out: it leaves no remainder.
-            const [remainder] = tx.outputs.length === 1 ? [] : tx.outputs;
+            const [remainder] = template.outputs.length === 1 ? [] : template.outputs;
             return {
                 requestId: spend.request_id.slice(2),
                 purpose: toWatchtowerKeyPurpose(spend.key_purpose),
                 view: forRemote ? "remote" : "local",
                 commitmentNumber: forRemote ? 7 : 6,
                 tlcEntry: unlock.target.kind === "tlc" ? bytesToHex(unlock.tlcEntries[unlock.target.index] as Uint8Array) : null,
-                txHash: spend.tx_hash.slice(2),
+                templateHash: bytesToHex(computeTxHash(template)),
                 remainder: remainder === undefined ? null : { output: cellHex(remainder), outputData: "" },
+                payout: { output: cellHex(payoutOf(toTransaction(spend.transaction))), outputData: "" },
                 signature: null,
                 applied: false,
             };
         }
 
-        // The peer first takes back its own TLC by timeout, so the device's spends after it are the same unlocks rebuilt.
+        // The peer first takes back its own TLC by timeout, so the device's settlement after it is the same unlock rebuilt.
         it.each<[string, boolean, string[]]>([
-            ["peer's", true, [INBOUND_TLC, PEER_FIRST_OUTBOUND_TLC, LAST_PARTY]],
-            ["device's own", false, [OWN_INBOUND_TLC, OWN_PEER_FIRST_OUTBOUND_TLC, OWN_LAST_PARTY]],
+            ["peer's", true, [INBOUND_TLC, LAST_PARTY]],
+            ["device's own", false, [OWN_INBOUND_TLC, OWN_LAST_PARTY]],
         ])(
-            "claims every spend of the %s commitment in the watchtower's order, each replacing the one of its unlock",
+            "funds and claims every spend of the %s commitment but the timeouts, in the watchtower's order, each replacing the one of its unlock",
             async (_, forRemote, kept) => {
                 const { engine, store } = await engineOverVectors();
                 const { spends } = watchtowerViewOf(vectors, forRemote);
                 for (const spend of spends) {
-                    await expect(engine.checkWatchtowerSpend(KEYS, vectors.channel.channel_id, requestOf(spend.name))).resolves.toEqual({
-                        status: "fresh",
-                    });
+                    const checked = engine.checkWatchtowerSpend(KEYS, vectors.channel.channel_id, requestOf(spend.name));
+                    if (spend.required_expiry_since === null) {
+                        await expect(checked).resolves.toEqual({ status: "fresh", transaction: fundedOf(spend.name) });
+                    } else {
+                        await expect(checked).rejects.toMatchObject({
+                            code: "policy_refusal",
+                            message: timeoutMessage(BigInt(spend.required_expiry_since)),
+                        });
+                    }
                 }
                 const record = await store.getChannelRecord(vectors.device.channel_index);
                 expect(record?.watchtowerSpends).toEqual(kept.map((name) => recordedSpend(name, forRemote)));
+            },
+        );
+
+        it.each(FUNDED_SPENDS.map((spend) => [spend.name, spend] as const))(
+            "funds %s to fiber's transaction, its hash, its message and its fee",
+            (_, spend) => {
+                const request = requestOf(spend.name);
+                const { transaction } = decide(request).verdict;
+                expect(transaction).toEqual(toTransaction(spend.transaction));
+                expect(`0x${bytesToHex(computeTxHash(transaction))}`).toBe(spend.tx_hash);
+                expect(`0x${bytesToHex(computeTxMessage(transaction))}`).toBe(spend.message);
+                expect(payoutOf(request.transaction).capacityShannons - payoutOf(transaction).capacityShannons).toBe(BigInt(spend.fee));
+                expect(feeOf(request)).toBe(BigInt(spend.fee));
+            },
+        );
+
+        it.each(TIMEOUT_SPENDS.map((spend) => [spend.name, spend] as const))(
+            "refuses %s, whose since only a wallet cell carries",
+            (_, spend) => {
+                const refusal = policyRefusal(() => decide(requestOf(spend.name)));
+                expect(refusal.code).toBe("policy_refusal");
+                expect(refusal.message).toBe(timeoutMessage(BigInt(spend.required_expiry_since ?? "")));
             },
         );
 
@@ -269,12 +345,36 @@ describe("decideWatchtowerSpend", () => {
             const request: WatchtowerSpendRequest = {
                 requestId: hexToBytes(variant.request_id.slice(2)),
                 purpose: toWatchtowerKeyPurpose(variant.key_purpose),
-                transaction: toTransaction(variant.transaction),
+                transaction: toTransaction(variant.template),
+                requiredExpirySince: variant.required_expiry_since === null ? null : BigInt(variant.required_expiry_since),
             };
             const refused = engine.checkWatchtowerSpend(KEYS, vectors.channel.channel_id, request);
             await expect(refused).rejects.toBeInstanceOf(PolicyRefusalError);
             await expect(refused).rejects.toMatchObject({ code: "policy_refusal", message: WATCHTOWER_VARIANT_REFUSALS[variant.name] });
             await expect(store.getChannelRecord(vectors.device.channel_index)).resolves.toEqual(before);
+        });
+
+        // Past the timeout rule, the rule that names fiber's own fault refuses them still.
+        it.each([
+            [
+                "foreign TLC",
+                "watchtower source: input 0, spent with a since, must be the cell of the last local or remote commitment signed, or of the " +
+                    "remote one before it, and the settlement body is none of theirs",
+            ],
+            // A descendant's body is the lock's to hold against its args: the remainder, which commits the next body, is the device's.
+            ["uncommitted witness", NOT_THE_REMAINDER],
+        ])("refuses %s without its since", (name, message) => {
+            const variant = watchtower.variants.find((candidate) => candidate.name === name);
+            if (variant?.required_expiry_since == null) throw new Error(`variant ${name} requires no since`);
+            const request: WatchtowerSpendRequest = {
+                requestId: hexToBytes(variant.request_id.slice(2)),
+                purpose: toWatchtowerKeyPurpose(variant.key_purpose),
+                transaction: toTransaction(variant.template),
+                requiredExpirySince: null,
+            };
+            const refusal = policyRefusal(() => decide(request));
+            expect(refusal.code).toBe("policy_refusal");
+            expect(refusal.message).toBe(message);
         });
     });
 
@@ -294,6 +394,15 @@ describe("decideWatchtowerSpend", () => {
             expect(decide(withOwnRemainder(request)).record.watchtowerSpends?.[0]?.tlcEntry).toBe(bytesToHex(OUTBOUND_ENTRY));
         });
 
+        it("records the template's hash and the payout as funded, unsigned", () => {
+            const request = requestOf(INBOUND_TLC);
+            const [spend] = decide(request).record.watchtowerSpends ?? [];
+            expect(spend?.templateHash).toBe(bytesToHex(computeTxHash(request.transaction)));
+            expect(spend?.payout).toEqual({ output: cellHex(payoutOf(fundedOf(INBOUND_TLC))), outputData: "" });
+            expect(spend?.signature).toBeNull();
+            expect(spend?.applied).toBe(false);
+        });
+
         it("leaves the record it was given untouched", () => {
             const before = structuredClone(RECORD);
             decide(requestOf(INBOUND_TLC));
@@ -302,6 +411,28 @@ describe("decideWatchtowerSpend", () => {
     });
 
     describe("the structure", () => {
+        function cellDeps(count: number): CellDep[] {
+            return Array.from({ length: count }, (_, index) => ({
+                outPoint: { txHash: new Uint8Array(32).fill(0x6d), index },
+                depType: "code",
+            }));
+        }
+
+        it("takes 64 cell deps", () => {
+            expect(decide(withTransaction(requestOf(INBOUND_TLC), () => ({ cellDeps: cellDeps(64) }))).verdict.status).toBe("fresh");
+        });
+
+        // Fiber tells cell deps apart whole, as CKB does: one out point under each dep type is two.
+        it("takes two cell deps that differ in their dep type alone", () => {
+            const outPoint = { txHash: new Uint8Array(32).fill(0x6d), index: 0 };
+            const twoDepTypes: CellDep[] = [
+                { outPoint, depType: "code" },
+                { outPoint, depType: "dep_group" },
+            ];
+            const request = withTransaction(requestOf(INBOUND_TLC), () => ({ cellDeps: twoDepTypes }));
+            expect(decide(request).verdict.status).toBe("fresh");
+        });
+
         it.each<[string, () => WatchtowerSpendRequest, string]>([
             ["a request that is no object", () => null as never, "TypeError: request must be an object"],
             [
@@ -335,34 +466,93 @@ describe("decideWatchtowerSpend", () => {
                 "RangeError: request.purpose.commitmentNumber must be an integer between 0 and 281474976710655, got 281474976710656",
             ],
             [
+                "no expiry since",
+                () => ({ ...requestOf(INBOUND_TLC), requiredExpirySince: undefined as never }),
+                "RangeError: request.requiredExpirySince must be a bigint between 0 and 18446744073709551615, got undefined",
+            ],
+            [
+                "an expiry since in a number",
+                () => ({ ...requestOf(INBOUND_TLC), requiredExpirySince: 1 as never }),
+                "RangeError: request.requiredExpirySince must be a bigint between 0 and 18446744073709551615, got 1",
+            ],
+            [
+                "an expiry since below zero",
+                () => ({ ...requestOf(INBOUND_TLC), requiredExpirySince: -1n }),
+                "RangeError: request.requiredExpirySince must be a bigint between 0 and 18446744073709551615, got -1",
+            ],
+            [
+                "an expiry since above u64",
+                () => ({ ...requestOf(INBOUND_TLC), requiredExpirySince: 2n ** 64n }),
+                "RangeError: request.requiredExpirySince must be a bigint between 0 and 18446744073709551615, got 18446744073709551616",
+            ],
+            [
                 "version 1",
                 () => withTransaction(requestOf(INBOUND_TLC), () => ({ version: 1 })),
-                "TypeError: watchtower structure: the spend must be version 0",
+                "TypeError: watchtower structure: the template must be version 0",
             ],
             [
                 "a header dep",
                 () => withTransaction(requestOf(INBOUND_TLC), () => ({ headerDeps: [new Uint8Array(32)] })),
-                "TypeError: watchtower structure: the spend must carry no header deps",
+                "TypeError: watchtower structure: the template must carry no header deps",
+            ],
+            [
+                "65 cell deps",
+                () => withTransaction(requestOf(INBOUND_TLC), () => ({ cellDeps: cellDeps(65) })),
+                "TypeError: watchtower structure: the template must carry at most 64 cell deps",
+            ],
+            [
+                "a cell dep twice",
+                () => withTransaction(requestOf(INBOUND_TLC), (tx) => ({ cellDeps: [...tx.cellDeps, ...tx.cellDeps.slice(1)] })),
+                "TypeError: watchtower structure: the template must carry no cell dep twice",
             ],
             [
                 "no input",
                 () => withTransaction(requestOf(INBOUND_TLC), () => ({ inputs: [] })),
-                "TypeError: watchtower structure: the spend must spend an input",
+                "TypeError: watchtower structure: the template must spend the commitment lock cell alone",
+            ],
+            [
+                "a second input",
+                () => withTransaction(requestOf(INBOUND_TLC), (tx) => ({ inputs: [...tx.inputs, ...tx.inputs] })),
+                "TypeError: watchtower structure: the template must spend the commitment lock cell alone",
+            ],
+            [
+                "no output",
+                () => withTransaction(requestOf(INBOUND_TLC), () => ({ outputs: [], outputsData: [] })),
+                "TypeError: watchtower structure: the template must leave 1 or 2 outputs, the payout last",
+            ],
+            [
+                "a third output",
+                () =>
+                    withTransaction(requestOf(INBOUND_TLC), (tx) => ({
+                        outputs: [...tx.outputs, payoutOf(tx)],
+                        outputsData: [...tx.outputsData, new Uint8Array(0)],
+                    })),
+                "TypeError: watchtower structure: the template must leave 1 or 2 outputs, the payout last",
             ],
             [
                 "a data missing for an output",
                 () => withTransaction(requestOf(INBOUND_TLC), (tx) => ({ outputsData: tx.outputsData.slice(1) })),
-                "TypeError: watchtower structure: the spend must carry one data per output",
+                "TypeError: watchtower structure: the template must carry one data per output",
             ],
             [
                 "a data more than its outputs",
                 () => withTransaction(requestOf(INBOUND_TLC), (tx) => ({ outputsData: [...tx.outputsData, new Uint8Array(0)] })),
-                "TypeError: watchtower structure: the spend must carry one data per output",
+                "TypeError: watchtower structure: the template must carry one data per output",
             ],
             [
                 "no witness list",
                 () => withTransaction(requestOf(INBOUND_TLC), () => ({ witnesses: null as never })),
-                "TypeError: watchtower structure: the spend must carry a witness list",
+                "TypeError: watchtower structure: the template must carry the commitment cell's witness alone",
+            ],
+            [
+                "no witness",
+                () => withTransaction(requestOf(INBOUND_TLC), () => ({ witnesses: [] })),
+                "TypeError: watchtower structure: the template must carry the commitment cell's witness alone",
+            ],
+            [
+                "a second witness",
+                () => withTransaction(requestOf(INBOUND_TLC), (tx) => ({ witnesses: [...tx.witnesses, new Uint8Array(0)] })),
+                "TypeError: watchtower structure: the template must carry the commitment cell's witness alone",
             ],
             [
                 "a field the tx hash covers malformed",
@@ -379,11 +569,33 @@ describe("decideWatchtowerSpend", () => {
         });
     });
 
+    // Fiber asks for it on every TLC timeout, whose expiry the commitment input cannot carry (`watchtower/actor.rs:3011-3041`).
+    describe("the timeout", () => {
+        it.each([
+            ["a timeout's", TIMESTAMP_SINCE],
+            ["zero", 0n],
+            ["u64's last", 2n ** 64n - 1n],
+        ])("refuses a template that requires an input at %s since, whatever its unlock", (_, since) => {
+            const refusal = policyRefusal(() => decide({ ...requestOf(INBOUND_TLC), requiredExpirySince: since }));
+            expect(refusal.code).toBe("policy_refusal");
+            expect(refusal.message).toBe(timeoutMessage(since));
+        });
+
+        it("refuses it ahead of every rule of the record", () => {
+            const refusal = policyRefusal(() => decide(requestOf(OUTBOUND_TLC), { ...RECORD, commitmentHashes: {} }));
+            expect(refusal.message).toBe(timeoutMessage(TIMESTAMP_SINCE));
+        });
+
+        it("funds the timeout's own template once it requires no since", () => {
+            expect(decide(untimed(OUTBOUND_TLC)).verdict.status).toBe("fresh");
+        });
+    });
+
     describe("a repeat", () => {
-        it("serves a request claimed already, changing nothing", () => {
+        it("serves a request claimed already with the transaction it funded, changing nothing", () => {
             const { record } = decide(requestOf(INBOUND_TLC));
             const repeat = decide(requestOf(INBOUND_TLC), record);
-            expect(repeat.verdict).toEqual({ status: "already-signed", signature: null });
+            expect(repeat.verdict).toEqual({ status: "already-signed", transaction: fundedOf(INBOUND_TLC), signature: null });
             expect(repeat.record).toBe(record);
         });
 
@@ -391,7 +603,23 @@ describe("decideWatchtowerSpend", () => {
             const { record } = decide(requestOf(INBOUND_TLC));
             const [spend] = record.watchtowerSpends ?? [];
             const signed = { ...record, watchtowerSpends: [{ ...(spend as WatchtowerSpendRecord), signature: SIGNATURE }] };
-            expect(decide(requestOf(INBOUND_TLC), signed).verdict).toEqual({ status: "already-signed", signature: hexToBytes(SIGNATURE) });
+            expect(decide(requestOf(INBOUND_TLC), signed).verdict).toEqual({
+                status: "already-signed",
+                transaction: fundedOf(INBOUND_TLC),
+                signature: hexToBytes(SIGNATURE),
+            });
+        });
+
+        // Fiber takes a resubmission as `AlreadyApplied` only over the transaction it applied, byte for byte.
+        it("resends the payout recorded rather than funding the template again", () => {
+            const { record } = decide(requestOf(INBOUND_TLC));
+            const [spend] = record.watchtowerSpends ?? [];
+            const recorded = { ...payoutOf(fundedOf(INBOUND_TLC)), capacityShannons: INBOUND_SHANNONS - INBOUND_FEE - 1n };
+            const stored = {
+                ...record,
+                watchtowerSpends: [{ ...(spend as WatchtowerSpendRecord), payout: { output: cellHex(recorded), outputData: "" } }],
+            };
+            expect(payoutOf(decide(requestOf(INBOUND_TLC), stored).verdict.transaction)).toEqual(recorded);
         });
 
         it.each<[string, string | null]>([
@@ -404,12 +632,22 @@ describe("decideWatchtowerSpend", () => {
             const moved = { ...APPROVAL, destination: { ...APPROVAL.destination, args: new Uint8Array(20) } };
             const refusal = policyRefusal(() => decide(requestOf(INBOUND_TLC), claimed, moved));
             expect(refusal.code).toBe("policy_refusal");
-            expect(refusal.message).toBe("watchtower destination: output 1 must pay the approved destination, with no type and no data");
+            expect(refusal.message).toBe("watchtower destination: output 1 must pay the approved destination, with no type");
         });
 
-        it("refuses the request again for another spend", () => {
+        it("refuses a repeat whose fee the host's bound no longer covers", () => {
             const { record } = decide(requestOf(INBOUND_TLC));
-            const another = withTransaction(requestOf(INBOUND_TLC), (tx) => ({ inputs: tx.inputs.slice(0, 2) }));
+            const refusal = policyRefusal(() =>
+                decide(requestOf(INBOUND_TLC), record, { ...APPROVAL, maxFeeShannons: (INBOUND_FEE - 1n).toString() }),
+            );
+            expect(refusal.message).toBe(
+                `watchtower fee: the funded spend's fee is ${INBOUND_FEE} shannons, above the ${INBOUND_FEE - 1n} approved`,
+            );
+        });
+
+        it("refuses the request again for another template", () => {
+            const { record } = decide(requestOf(INBOUND_TLC));
+            const another = withInput0(requestOf(INBOUND_TLC), (input) => ({ ...input, since: 1n }));
             const refusal = policyRefusal(() => decide(another, record));
             expect(refusal.code).toBe("policy_refusal");
             expect(refusal.message).toBe(
@@ -424,6 +662,19 @@ describe("decideWatchtowerSpend", () => {
             );
             expect(refusal.message).toBe("watchtower key: TLC 0 does not settle to the device's TLC key at commitment number 5");
         });
+
+        it("faults on a recorded payout above the template's, which no funding of it leaves", () => {
+            const { record } = decide(requestOf(INBOUND_TLC));
+            const [spend] = record.watchtowerSpends ?? [];
+            const above = { ...payoutOf(fundedOf(INBOUND_TLC)), capacityShannons: INBOUND_SHANNONS + 1n };
+            const corrupt = {
+                ...record,
+                watchtowerSpends: [{ ...(spend as WatchtowerSpendRecord), payout: { output: cellHex(above), outputData: "" } }],
+            };
+            expect(() => decide(requestOf(INBOUND_TLC), corrupt)).toThrow(
+                new TypeError(`the recorded payout of ${INBOUND_SHANNONS + 1n} shannons is above the template's`),
+            );
+        });
     });
 
     describe("the spends recorded", () => {
@@ -434,29 +685,31 @@ describe("decideWatchtowerSpend", () => {
                 view,
                 commitmentNumber,
                 tlcEntry,
-                txHash: "ef".repeat(32),
+                templateHash: "ef".repeat(32),
                 remainder: null,
+                payout: { output: cellHex({ capacityShannons: 6100000000n, lock: APPROVAL.destination, type: null }), outputData: "" },
                 signature: SIGNATURE,
                 applied: false,
             };
         }
 
-        // Fiber asks again under a new request each time the spend it rebuilds changes, the fee inputs it found among them.
+        // Fiber asks again under a new request each time the template it rebuilds changes.
         it("replaces a claim of the same commitment and unlock never signed, by the spend of another request", () => {
             const { record } = decide(requestOf(INBOUND_TLC));
-            const replacement = withTransaction({ ...requestOf(INBOUND_TLC), requestId: new Uint8Array(32).fill(0x77) }, (tx) => ({
-                inputs: tx.inputs.slice(0, 2),
+            const replacement = withInput0({ ...requestOf(INBOUND_TLC), requestId: new Uint8Array(32).fill(0x77) }, (input) => ({
+                ...input,
+                since: 1n,
             }));
             const decision = decide(replacement, record);
-            expect(decision.verdict).toEqual({ status: "fresh" });
-            expect(decision.record.watchtowerSpends?.map((spend) => [spend.requestId, spend.txHash])).toEqual([
+            expect(decision.verdict.status).toBe("fresh");
+            expect(decision.record.watchtowerSpends?.map((spend) => [spend.requestId, spend.templateHash])).toEqual([
                 ["77".repeat(32), bytesToHex(computeTxHash(replacement.transaction))],
             ]);
         });
 
         it("keeps the spends of the other unlocks, in the order claimed", () => {
             const { record } = decide(requestOf(INBOUND_TLC));
-            const decision = decide(requestOf(OUTBOUND_TLC), record);
+            const decision = decide(untimed(OUTBOUND_TLC), record);
             expect(decision.record.watchtowerSpends?.map((spend) => [spend.tlcEntry, spend.commitmentNumber])).toEqual([
                 [bytesToHex(INBOUND_ENTRY), 7],
                 [bytesToHex(OUTBOUND_ENTRY), 7],
@@ -476,10 +729,11 @@ describe("decideWatchtowerSpend", () => {
             ]);
         });
 
-        // Fiber keeps the requests a rebuild superseded and serves the lowest id first, and its answer or the mark may be lost.
+        // Fiber keeps the requests a rebuild superseded, and its answer or the mark may be lost.
         describe("of an unlock whose spend the record signed", () => {
-            const REBUILT = withTransaction({ ...requestOf(INBOUND_TLC), requestId: new Uint8Array(32).fill(0x77) }, (tx) => ({
-                inputs: tx.inputs.slice(0, 2),
+            const REBUILT = withInput0({ ...requestOf(INBOUND_TLC), requestId: new Uint8Array(32).fill(0x77) }, (input) => ({
+                ...input,
+                since: 1n,
             }));
 
             function signedRecord(applied: boolean): ChannelPolicyRecord {
@@ -491,31 +745,32 @@ describe("decideWatchtowerSpend", () => {
             it.each([
                 ["not yet confirmed by fiber", false],
                 ["fiber confirmed", true],
-            ])("signs another request for it unclaimed, keeping the spend %s", (_, applied) => {
+            ])("funds another request for it unclaimed, keeping the spend %s", (_, applied) => {
                 const record = signedRecord(applied);
                 const decision = decide(REBUILT, record);
-                expect(decision.verdict).toEqual({ status: "unclaimed" });
+                expect(decision.verdict).toEqual({
+                    status: "unclaimed",
+                    transaction: { ...REBUILT.transaction, outputs: [REBUILT.transaction.outputs[0], payoutOf(fundedOf(INBOUND_TLC))] },
+                });
                 expect(decision.record).toBe(record);
             });
 
             it("runs every rule on that request first", () => {
-                const moved = { ...APPROVAL, destination: { ...APPROVAL.destination, args: new Uint8Array(20) } };
-                const refusal = policyRefusal(() => decide(REBUILT, signedRecord(false), moved));
-                expect(refusal.message).toBe(
-                    "watchtower destination: output 1 must pay the approved destination, with no type and no data",
-                );
+                const refusal = policyRefusal(() => decide(REBUILT, signedRecord(false), { ...APPROVAL, maxFeeShannons: "0" }));
+                expect(refusal.message).toBe(`watchtower fee: the funded spend's fee is ${INBOUND_FEE} shannons, above the 0 approved`);
             });
 
             it("serves the signed request itself as a repeat, with its signature", () => {
                 expect(decide(requestOf(INBOUND_TLC), signedRecord(false)).verdict).toEqual({
                     status: "already-signed",
+                    transaction: fundedOf(INBOUND_TLC),
                     signature: hexToBytes(SIGNATURE),
                 });
             });
 
             it("claims the spend of another unlock beside it", () => {
-                const decision = decide(requestOf(OUTBOUND_TLC), signedRecord(true));
-                expect(decision.verdict).toEqual({ status: "fresh" });
+                const decision = decide(untimed(OUTBOUND_TLC), signedRecord(true));
+                expect(decision.verdict.status).toBe("fresh");
                 expect(decision.record.watchtowerSpends?.map((spend) => [spend.tlcEntry, spend.signature, spend.applied])).toEqual([
                     [bytesToHex(INBOUND_ENTRY), SIGNATURE, true],
                     [bytesToHex(OUTBOUND_ENTRY), null, false],
@@ -528,7 +783,7 @@ describe("decideWatchtowerSpend", () => {
                     commitmentHashes: { remote: REMOTE_COMMITMENT, local: { ...LOCAL_COMMITMENT, commitmentNumber: 7 } },
                     watchtowerSpends: [recorded("local", 7, null)],
                 };
-                expect(decide(requestOf(SETTLEMENT), atSeven).verdict).toEqual({ status: "fresh" });
+                expect(decide(requestOf(SETTLEMENT), atSeven).verdict.status).toBe("fresh");
             });
         });
 
@@ -546,20 +801,16 @@ describe("decideWatchtowerSpend", () => {
     });
 
     describe("the source", () => {
-        function withInput0(request: WatchtowerSpendRequest, change: (input: CellInput) => CellInput): WatchtowerSpendRequest {
-            return withTransaction(request, (tx) => ({ inputs: tx.inputs.map((input, index) => (index === 0 ? change(input) : input)) }));
-        }
-
         it("takes the commitment cell whatever tx hash names it", () => {
             const request = withInput0(requestOf(INBOUND_TLC), (input) => ({
                 ...input,
                 previousOutput: { ...input.previousOutput, txHash: new Uint8Array(32).fill(0x3c) },
             }));
-            expect(decide(request).verdict).toEqual({ status: "fresh" });
+            expect(decide(request).verdict.status).toBe("fresh");
         });
 
         it("takes the commitment cell at any since past zero, which its lock holds to the delay", () => {
-            expect(decide(withInput0(requestOf(INBOUND_TLC), (input) => ({ ...input, since: 1n }))).verdict).toEqual({ status: "fresh" });
+            expect(decide(withInput0(requestOf(INBOUND_TLC), (input) => ({ ...input, since: 1n }))).verdict.status).toBe("fresh");
         });
 
         // The lock refuses the commitment cell before its delay, so the chain holds its capacity to whatever it is.
@@ -569,7 +820,7 @@ describe("decideWatchtowerSpend", () => {
                 0,
                 (output) => ({ ...output, capacityShannons: output.capacityShannons + 1n }),
             );
-            expect(decide(request).verdict).toEqual({ status: "fresh" });
+            expect(decide(request).verdict.status).toBe("fresh");
         });
 
         it.each<[string, (request: WatchtowerSpendRequest) => WatchtowerSpendRequest, ChannelPolicyRecord]>([
@@ -594,16 +845,6 @@ describe("decideWatchtowerSpend", () => {
                 RECORD,
             ],
             ["a descendant's body", (request) => withWitness(request, witnessOf(requestOf(OUTBOUND_TLC))), RECORD],
-            [
-                "a commitment the record keeps no cell for",
-                (request) => request,
-                { ...RECORD, commitmentHashes: { remote: { commitmentNumber: 7, txHash: "34".repeat(32) } } },
-            ],
-            [
-                "a commitment the record keeps no settlement body for",
-                (request) => request,
-                { ...RECORD, commitmentHashes: { remote: { ...REMOTE_COMMITMENT, settlementWitness: undefined } } },
-            ],
             ["a channel that signed no commitment", (request) => request, { ...RECORD, commitmentHashes: {} }],
         ])("refuses, at a since, %s", (_, change, record) => {
             const refusal = policyRefusal(() => decide(change(requestOf(INBOUND_TLC)), record));
@@ -612,11 +853,11 @@ describe("decideWatchtowerSpend", () => {
         });
 
         it.each([
-            ["the commitment's", INBOUND_TLC],
-            ["a descendant's", OUTBOUND_TLC],
-        ])("refuses %s other output", (_, name) => {
-            const request = withInput0(requestOf(name), (input) => ({ ...input, previousOutput: { ...input.previousOutput, index: 1 } }));
-            const refusal = policyRefusal(() => decide(request));
+            ["the commitment's", requestOf(INBOUND_TLC)],
+            ["a descendant's", untimed(OUTBOUND_TLC)],
+        ])("refuses %s other output", (_, request) => {
+            const other = withInput0(request, (input) => ({ ...input, previousOutput: { ...input.previousOutput, index: 1 } }));
+            const refusal = policyRefusal(() => decide(other));
             expect(refusal.code).toBe("policy_refusal");
             expect(refusal.message).toBe(
                 "watchtower source: input 0 must spend output 0, which holds every commitment lock cell, not output 1",
@@ -624,7 +865,7 @@ describe("decideWatchtowerSpend", () => {
         });
 
         it("refuses a descendant on a channel that signed no commitment", () => {
-            const refusal = policyRefusal(() => decide(requestOf(OUTBOUND_TLC), { ...RECORD, commitmentHashes: {} }));
+            const refusal = policyRefusal(() => decide(untimed(OUTBOUND_TLC), { ...RECORD, commitmentHashes: {} }));
             expect(refusal.code).toBe("policy_refusal");
             expect(refusal.message).toBe(`${DESCENDANT_SOURCE}no commitment has been signed`);
         });
@@ -642,17 +883,18 @@ describe("decideWatchtowerSpend", () => {
             commitmentHashes: { remote: NEXT_REMOTE_COMMITMENT, local: LOCAL_COMMITMENT },
             previousRemoteCommitment: {
                 commitmentNumber: 7,
-                source: REMOTE_COMMITMENT.source as NonNullable<SignedCommitmentRecord["source"]>,
-                settlementWitness: REMOTE_COMMITMENT.settlementWitness as string,
+                source: REMOTE_COMMITMENT.source,
+                settlementWitness: REMOTE_COMMITMENT.settlementWitness,
+                tlcs: [],
             },
         };
 
         it.each([
-            ["its commitment cell", INBOUND_TLC],
-            ["a cell descending from it", OUTBOUND_TLC],
-        ])("spends %s, recording its version", (_, name) => {
-            const decision = decide(requestOf(name), PREVIOUS_RECORD);
-            expect(decision.verdict).toEqual({ status: "fresh" });
+            ["its commitment cell", requestOf(INBOUND_TLC)],
+            ["a cell descending from it", untimed(OUTBOUND_TLC)],
+        ])("spends %s, recording its version", (_, request) => {
+            const decision = decide(request, PREVIOUS_RECORD);
+            expect(decision.verdict.status).toBe("fresh");
             expect(decision.record.watchtowerSpends?.map((spend) => [spend.view, spend.commitmentNumber])).toEqual([["remote", 7]]);
         });
 
@@ -670,7 +912,7 @@ describe("decideWatchtowerSpend", () => {
             const released = DEVICE_BALANCE.amountShannons + INBOUND_SHANNONS + OUTBOUND_SHANNONS;
             const sweep = paidOut(
                 descendantRequest(bodyOf([INBOUND_ENTRY, OUTBOUND_ENTRY], PEER_SETTLED), 0xff, { kind: "settlement" }),
-                released - MAX_FEE,
+                released,
             );
             const recordedUnder = (remote: SignedCommitmentRecord) =>
                 decide(sweep, { ...PREVIOUS_RECORD, commitmentHashes: { remote, local: LOCAL_COMMITMENT } }).record.watchtowerSpends?.map(
@@ -689,15 +931,16 @@ describe("decideWatchtowerSpend", () => {
                     commitmentHashes: { remote: committing(body, 8), local: LOCAL_COMMITMENT },
                     previousRemoteCommitment: {
                         commitmentNumber: 7,
-                        source: previous.source as NonNullable<SignedCommitmentRecord["source"]>,
-                        settlementWitness: previous.settlementWitness as string,
+                        source: previous.source,
+                        settlementWitness: previous.settlementWitness,
+                        tlcs: [],
                     },
                 };
             }
 
             it("records the cell's spend under the commitment its remainder's args name", () => {
                 const decision = decide(requestOf(INBOUND_TLC), sameBody(COMMITTED.body));
-                expect(decision.verdict).toEqual({ status: "fresh" });
+                expect(decision.verdict.status).toBe("fresh");
                 expect(decision.record.watchtowerSpends?.map((spend) => [spend.view, spend.commitmentNumber])).toEqual([["remote", 7]]);
             });
 
@@ -706,10 +949,10 @@ describe("decideWatchtowerSpend", () => {
                 const released = DEVICE_BALANCE.amountShannons + INBOUND_SHANNONS + OUTBOUND_SHANNONS;
                 const sweep = paidOut(
                     withWitness({ ...requestOf(INBOUND_TLC), purpose: { kind: "settlement" } }, unlockWitness(body, 0xff)),
-                    released - MAX_FEE,
+                    released,
                 );
                 const decision = decide(sweep, sameBody(body));
-                expect(decision.verdict).toEqual({ status: "fresh" });
+                expect(decision.verdict.status).toBe("fresh");
                 expect(decision.record.watchtowerSpends?.map((spend) => [spend.view, spend.commitmentNumber])).toEqual([["remote", 8]]);
             });
         });
@@ -723,8 +966,8 @@ describe("decideWatchtowerSpend", () => {
                 commitmentHashes: { remote: committing(bodyOf([foreign, OUTBOUND_ENTRY], KEPT_BALANCES), 8), local: LOCAL_COMMITMENT },
             };
             const claimed = decide(requestOf(INBOUND_TLC), record);
-            const decision = decide(requestOf(OUTBOUND_TLC), claimed.record);
-            expect(decision.verdict).toEqual({ status: "fresh" });
+            const decision = decide(untimed(OUTBOUND_TLC), claimed.record);
+            expect(decision.verdict.status).toBe("fresh");
             expect(decision.record.watchtowerSpends?.map((spend) => [spend.commitmentNumber, spend.tlcEntry])).toEqual([
                 [7, bytesToHex(INBOUND_ENTRY)],
                 [7, bytesToHex(OUTBOUND_ENTRY)],
@@ -749,8 +992,9 @@ describe("decideWatchtowerSpend", () => {
                 view: "remote",
                 commitmentNumber: 8,
                 tlcEntry: null,
-                txHash: "ef".repeat(32),
+                templateHash: "ef".repeat(32),
                 remainder: null,
+                payout: { output: cellHex({ capacityShannons: 6100000000n, lock: APPROVAL.destination, type: null }), outputData: "" },
                 signature: SIGNATURE,
                 applied: false,
             };
@@ -763,21 +1007,20 @@ describe("decideWatchtowerSpend", () => {
     });
 
     describe("the witness", () => {
-        it.each([
-            ["the commitment cell", INBOUND_TLC],
-            ["a descendant", OUTBOUND_TLC],
-        ])("refuses a spend of %s without witness 0 as malformed", (_, name) => {
-            const refusal = policyRefusal(() => decide(withTransaction(requestOf(name), () => ({ witnesses: [] }))));
-            expect(refusal.code).toBe("malformed");
-            expect(refusal.message).toBe("watchtower witness: the spend carries no settlement witness at index 0");
-        });
-
         it("refuses a witness the unlock reader refuses as malformed", () => {
             const witness = witnessOf(requestOf(INBOUND_TLC)).slice();
             witness[16] = 2;
             const refusal = policyRefusal(() => decide(withWitness(requestOf(INBOUND_TLC), witness)));
             expect(refusal.code).toBe("malformed");
             expect(refusal.message).toBe("TypeError: settlement witness must count exactly 1 unlock at byte 16");
+        });
+
+        it("refuses an unlock already signed as malformed", () => {
+            const witness = witnessOf(requestOf(SETTLEMENT)).slice();
+            witness[witness.length - 1] = 1;
+            const refusal = policyRefusal(() => decide(withWitness(requestOf(SETTLEMENT), witness)));
+            expect(refusal.code).toBe("malformed");
+            expect(refusal.message).toBe("watchtower placeholder: the unlock's signature must be the 65 zero bytes of an unsigned spend");
         });
     });
 
@@ -808,6 +1051,17 @@ describe("decideWatchtowerSpend", () => {
                 "a balance whose amount alone is zeroed",
                 bodyOf([], [KEPT_BALANCES[0] as [Uint8Array, bigint], [DEVICE_BALANCE.pubkeyHash, 0n]]),
                 "commitment holds another balance 1 than the settlement body, which has not settled it",
+            ],
+            [
+                "a zero amount under a key with one zero byte",
+                bodyOf(
+                    [],
+                    [
+                        [Uint8Array.from(PEER_BALANCE.pubkeyHash, (byte, index) => (index === 0 ? 0 : byte)), 0n],
+                        KEPT_BALANCES[1] as [Uint8Array, bigint],
+                    ],
+                ),
+                "commitment holds another balance 0 than the settlement body, which has not settled it",
             ],
         ])("refuses a body listing %s", (_, body, fault) => {
             const refusal = policyRefusal(() => decide(descendantRequest(body, 0xff, { kind: "settlement" }), REMOTE_RECORD));
@@ -842,7 +1096,7 @@ describe("decideWatchtowerSpend", () => {
                     kind: "tlc",
                     commitmentNumber: 5,
                 });
-                expect(decide(withOwnRemainder(request), TWICE_RECORD).verdict).toEqual({ status: "fresh" });
+                expect(decide(withOwnRemainder(request), TWICE_RECORD).verdict.status).toBe("fresh");
             });
 
             it("refuses a body listing it three times", () => {
@@ -860,7 +1114,7 @@ describe("decideWatchtowerSpend", () => {
                 ...output,
                 capacityShannons: output.capacityShannons + 1n,
             }));
-            expect(decide(request).verdict).toEqual({ status: "fresh" });
+            expect(decide(request).verdict.status).toBe("fresh");
         });
     });
 
@@ -926,9 +1180,9 @@ describe("decideWatchtowerSpend", () => {
             [
                 "a TLC the device offered, unlocked with a preimage",
                 () => {
-                    const { body } = readSettlementUnlock(witnessOf(requestOf(OUTBOUND_TLC)), "fullPaymentHash");
+                    const { body } = readSettlementUnlock(witnessOf(requestOf(OUTBOUND_TLC)));
                     const witness = concatBytes(WITNESS_PREFIX, Uint8Array.of(1), body, Uint8Array.of(0, 1), UNSIGNED, PREIMAGE);
-                    return withWitness(requestOf(OUTBOUND_TLC), witness);
+                    return withWitness(untimed(OUTBOUND_TLC), witness);
                 },
                 "watchtower preimage: TLC 0 is one the device offered, which its timeout alone unlocks",
             ],
@@ -957,7 +1211,6 @@ describe("decideWatchtowerSpend", () => {
                 remoteReservedCkbShannons: 6300000000n,
                 tlcs: [],
                 commitmentLock: signingCommitmentLock(vectors),
-                lockLayout: "fullPaymentHash" as const,
             };
             const tx = buildCommitmentTx(KEYS, input);
             const [output] = tx.outputs as [CellOutput];
@@ -970,11 +1223,9 @@ describe("decideWatchtowerSpend", () => {
             };
             // Its cell, at its delay.
             const request = withWitness(
-                withTransaction(requestOf(SETTLEMENT), (spend) => ({
-                    inputs: [
-                        { since: 0xa000010000000001n, previousOutput: { txHash: computeTxHash(tx), index: 0 } },
-                        ...spend.inputs.slice(1),
-                    ],
+                withInput0(requestOf(SETTLEMENT), () => ({
+                    since: 0xa000010000000001n,
+                    previousOutput: { txHash: computeTxHash(tx), index: 0 },
                 })),
                 unlockWitness(body, 0xff),
             );
@@ -984,23 +1235,21 @@ describe("decideWatchtowerSpend", () => {
     });
 
     describe("the settlement", () => {
-        it("refuses the device's balance while the body still holds a TLC the device offered", () => {
+        // Fiber's watchtower serves a balance it can fund ahead of a timeout no wallet cell funds (`watchtower/actor.rs:2952-2966`).
+        it("settles the device's balance while the body still holds a TLC the device offered", () => {
             const request = descendantRequest(bodyOf([INBOUND_ENTRY, OUTBOUND_ENTRY], KEPT_BALANCES), 0xff, { kind: "settlement" });
-            const refusal = policyRefusal(() => decide(withOwnRemainder(request)));
-            expect(refusal.code).toBe("policy_refusal");
-            expect(refusal.message).toBe(
-                "watchtower settlement: the body still holds TLC 1, which the device offered and fiber's watchtower claims first",
-            );
+            const decision = decide(withOwnRemainder(request));
+            expect(decision.verdict.status).toBe("fresh");
+            expect(decision.record.watchtowerSpends?.[0]?.remainder).not.toBeNull();
         });
 
         // What it releases is its balance alone: the TLCs stay in the remainder.
         it("settles the device's balance while the body holds TLCs the device received alone", () => {
-            const request = descendantRequest(bodyOf([INBOUND_ENTRY], KEPT_BALANCES), 0xff, { kind: "settlement" });
-            const atBound = withOutput(withOwnRemainder(request), 1, (output) => ({
-                ...output,
-                capacityShannons: DEVICE_BALANCE.amountShannons - MAX_FEE,
-            }));
-            expect(decide(atBound).verdict).toEqual({ status: "fresh" });
+            const request = withOwnRemainder(descendantRequest(bodyOf([INBOUND_ENTRY], KEPT_BALANCES), 0xff, { kind: "settlement" }));
+            const atBound = withPayout(request, DEVICE_BALANCE.amountShannons - MAX_FEE + feeOf(request));
+            expect(decide(atBound).verdict.status).toBe("fresh");
+            const short = withPayout(request, DEVICE_BALANCE.amountShannons - MAX_FEE + feeOf(request) - 1n);
+            expect(policyRefusal(() => decide(short)).message).toMatch(/^watchtower payout: /);
         });
 
         describe("as the last party", () => {
@@ -1008,15 +1257,16 @@ describe("decideWatchtowerSpend", () => {
             const SWEEP = descendantRequest(bodyOf([INBOUND_ENTRY, OUTBOUND_ENTRY], PEER_SETTLED), 0xff, { kind: "settlement" });
 
             it("pays the destination its balance and every TLC left, less the fee approved", () => {
-                const decision = decide(paidOut(SWEEP, RELEASED - MAX_FEE));
-                expect(decision.verdict).toEqual({ status: "fresh" });
+                const decision = decide(paidOut(SWEEP, RELEASED - MAX_FEE + feeOf(paidOut(SWEEP, 0n))));
+                expect(decision.verdict.status).toBe("fresh");
                 expect(decision.record.watchtowerSpends?.[0]?.remainder).toBeNull();
             });
 
             it("refuses a shannon less", () => {
-                const refusal = policyRefusal(() => decide(paidOut(SWEEP, RELEASED - MAX_FEE - 1n)));
+                const fee = feeOf(paidOut(SWEEP, 0n));
+                const refusal = policyRefusal(() => decide(paidOut(SWEEP, RELEASED - MAX_FEE + fee - 1n)));
                 expect(refusal.message).toBe(
-                    `watchtower destination: the destination is paid ${RELEASED - MAX_FEE - 1n} shannons, below the ${RELEASED} released ` +
+                    `watchtower payout: the destination is paid ${RELEASED - MAX_FEE - 1n} shannons, below the ${RELEASED} released ` +
                         `less the ${MAX_FEE} fee approved`,
                 );
             });
@@ -1039,8 +1289,8 @@ describe("decideWatchtowerSpend", () => {
                             [DEVICE_BALANCE.pubkeyHash, 0n],
                         ],
                     );
-                    const request = paidOut(descendantRequest(body, 0xff, { kind: "settlement" }), INBOUND_SHANNONS - MAX_FEE);
-                    expect(decide(request, ZERO_BALANCE_RECORD).verdict).toEqual({ status: "fresh" });
+                    const request = paidOut(descendantRequest(body, 0xff, { kind: "settlement" }), INBOUND_SHANNONS);
+                    expect(decide(request, ZERO_BALANCE_RECORD).verdict.status).toBe("fresh");
                 });
 
                 it("refuses a body with no TLC left, which releases nothing", () => {
@@ -1059,12 +1309,31 @@ describe("decideWatchtowerSpend", () => {
         });
     });
 
-    it("refuses an unlock already signed as malformed", () => {
-        const witness = witnessOf(requestOf(SETTLEMENT)).slice();
-        witness[witness.length - 1] = 1;
-        const refusal = policyRefusal(() => decide(withWitness(requestOf(SETTLEMENT), witness)));
-        expect(refusal.code).toBe("malformed");
-        expect(refusal.message).toBe("watchtower placeholder: the unlock's signature must be the 65 zero bytes of an unsigned spend");
+    // Fiber's validator reads the first absolute timestamp since of the inputs as a TLC's expiry (`fiber-types/src/watchtower.rs:886-922`).
+    describe("the since", () => {
+        it.each([
+            ["an absolute timestamp", TIMESTAMP_SINCE],
+            ["the absolute timestamp flag alone", 0x4000000000000000n],
+        ])("refuses %s on a TLC's unlock", (_, since) => {
+            const refusal = policyRefusal(() => decide(withInput0(requestOf(INBOUND_TLC), (input) => ({ ...input, since }))));
+            expect(refusal.code).toBe("policy_refusal");
+            expect(refusal.message).toBe(
+                "watchtower since: input 0 carries an absolute timestamp since, which fiber lets a balance's unlock alone carry",
+            );
+        });
+
+        it.each([
+            ["flags 0x3f", 0x3fffffffffffffffn],
+            ["flags 0x41", 0x4100000068f07bd0n],
+            ["a relative epoch", 0xa000030001000000n],
+        ])("takes a since of %s, no absolute timestamp, on a TLC's unlock", (_, since) => {
+            expect(decide(withInput0(requestOf(INBOUND_TLC), (input) => ({ ...input, since }))).verdict.status).toBe("fresh");
+        });
+
+        it("takes an absolute timestamp on a balance's unlock, which reads no expiry", () => {
+            expect(decide(balanceAtCell()).verdict.status).toBe("fresh");
+            expect(decide(withInput0(balanceAtCell(), (input) => ({ ...input, since: TIMESTAMP_SINCE }))).verdict.status).toBe("fresh");
+        });
     });
 
     describe("the remainder", () => {
@@ -1094,7 +1363,7 @@ describe("decideWatchtowerSpend", () => {
                 "a shannon less than the commitment cell leaves",
                 withOutput(requestOf(INBOUND_TLC), 0, (output) => ({ ...output, capacityShannons: output.capacityShannons - 1n })),
             ],
-            ["no output at all", withTransaction(requestOf(INBOUND_TLC), () => ({ outputs: [], outputsData: [] }))],
+            ["the payout alone", paidOut(requestOf(INBOUND_TLC), INBOUND_SHANNONS)],
         ])("refuses output 0 with %s", (_, request) => {
             const refusal = policyRefusal(() => decide(request));
             expect(refusal.code).toBe("policy_refusal");
@@ -1113,106 +1382,168 @@ describe("decideWatchtowerSpend", () => {
                 outputs: [spend.transaction.outputs[0] as CellOutput, ...tx.outputs],
                 outputsData: [new Uint8Array(0), ...tx.outputsData],
             }));
-            expect(policyRefusal(() => decide(request)).message).toBe(
-                "watchtower destination: output 0 must pay the approved destination, with no type and no data",
-            );
+            const refusal = policyRefusal(() => decide(request));
+            expect(refusal.code).toBe("policy_refusal");
+            expect(refusal.message).toBe("watchtower remainder: the last party's unlock takes the whole cell, which leaves no remainder");
         });
     });
 
-    describe("the destination", () => {
-        const RELEASED = INBOUND_SHANNONS;
-
-        it.each([1, 2])("pays %s output to the destination", (parts) => {
-            expect(decide(splitDestination(requestOf(INBOUND_TLC), parts)).verdict).toEqual({ status: "fresh" });
-        });
-
-        it.each<[string, WatchtowerSpendRequest, number]>([
-            [
-                "none",
-                withTransaction(requestOf(INBOUND_TLC), (tx) => ({
-                    outputs: tx.outputs.slice(0, 1),
-                    outputsData: tx.outputsData.slice(0, 1),
-                })),
-                0,
-            ],
-            ["three", splitDestination(requestOf(INBOUND_TLC), 3), 3],
-        ])("refuses %s besides the remainder", (_, request, count) => {
-            const refusal = policyRefusal(() => decide(request));
+    describe("the template's payout", () => {
+        it.each<[string, (output: CellOutput) => CellOutput]>([
+            ["a lock's code hash", (output) => ({ ...output, lock: { ...output.lock, codeHash: new Uint8Array(32).fill(1) } })],
+            ["another hash type", (output) => ({ ...output, lock: { ...output.lock, hashType: "type" } })],
+            ["a byte of args", (output) => ({ ...output, lock: { ...output.lock, args: new Uint8Array(1) } })],
+            ["the destination already", (output) => ({ ...output, lock: APPROVAL.destination })],
+            // A UDT channel's payout, which the device never opens.
+            ["a type", (output) => ({ ...output, type: APPROVAL.destination })],
+        ])("refuses a payout with %s", (_, change) => {
+            const refusal = policyRefusal(() => decide(withOutput(requestOf(INBOUND_TLC), 1, change)));
             expect(refusal.code).toBe("policy_refusal");
-            expect(refusal.message).toBe(`watchtower destination: the spend pays ${count} outputs besides the remainder, not 1 to 2`);
+            expect(refusal.message).toBe(payoutMessage(1));
         });
 
-        it.each<[string, WatchtowerSpendRequest, number]>([
-            [
-                "another lock's args",
-                withOutput(requestOf(INBOUND_TLC), 1, (output) => ({ ...output, lock: { ...output.lock, args: new Uint8Array(20) } })),
-                1,
-            ],
-            [
-                "another lock's code hash",
-                withOutput(requestOf(INBOUND_TLC), 1, (output) => ({ ...output, lock: { ...output.lock, codeHash: new Uint8Array(32) } })),
-                1,
-            ],
-            [
-                "another lock's hash type",
-                withOutput(requestOf(INBOUND_TLC), 1, (output) => ({ ...output, lock: { ...output.lock, hashType: "data" } })),
-                1,
-            ],
-            ["a type", withOutput(requestOf(INBOUND_TLC), 1, (output) => ({ ...output, type: output.lock })), 1],
-            [
-                "data",
-                withTransaction(requestOf(INBOUND_TLC), (tx) => ({ outputsData: [...tx.outputsData.slice(0, 1), Uint8Array.of(0)] })),
-                1,
-            ],
-            [
-                "a second output elsewhere",
-                withOutput(splitDestination(requestOf(INBOUND_TLC), 2), 2, (output) => ({
-                    ...output,
-                    lock: { ...output.lock, args: new Uint8Array(20) },
-                })),
-                2,
-            ],
-        ])("refuses an output with %s", (_, request, index) => {
-            expect(policyRefusal(() => decide(request)).message).toBe(
-                `watchtower destination: output ${index} must pay the approved destination, with no type and no data`,
-            );
+        it("refuses a payout with data", () => {
+            const request = withTransaction(requestOf(INBOUND_TLC), (tx) => ({
+                outputsData: [...tx.outputsData.slice(0, 1), Uint8Array.of(0)],
+            }));
+            expect(policyRefusal(() => decide(request)).message).toBe(payoutMessage(1));
         });
 
-        it("pays exactly what the TLC releases less the fee approved", () => {
-            const request = withOutput(requestOf(INBOUND_TLC), 1, (output) => ({ ...output, capacityShannons: RELEASED - MAX_FEE }));
-            expect(decide(request).verdict).toEqual({ status: "fresh" });
+        it("refuses the last party's payout under another lock at output 0", () => {
+            const request = withOutput(requestOf(LAST_PARTY), 0, (output) => ({ ...output, lock: APPROVAL.destination }));
+            expect(policyRefusal(() => decide(request)).message).toBe(payoutMessage(0));
+        });
+    });
+
+    describe("the funding", () => {
+        it("pays the approved destination the payout less the fee its funded size takes at fiber's rate", () => {
+            const request = requestOf(INBOUND_TLC);
+            const { transaction } = decide(request).verdict;
+            expect(payoutOf(transaction)).toEqual({
+                capacityShannons: INBOUND_SHANNONS - INBOUND_FEE,
+                lock: APPROVAL.destination,
+                type: null,
+            });
+            expect(INBOUND_FEE).toBe(feeOf(request));
         });
 
-        it("sums the payment over both destination outputs", () => {
-            const atBound = withOutput(requestOf(INBOUND_TLC), 1, (output) => ({ ...output, capacityShannons: RELEASED - MAX_FEE }));
-            expect(decide(splitDestination(atBound, 2)).verdict).toEqual({ status: "fresh" });
+        it("keeps every other byte of the template: the deps, the input, the remainder, the data and the unsigned witness", () => {
+            const request = requestOf(INBOUND_TLC);
+            const { transaction } = decide(request).verdict;
+            expect({ ...transaction, outputs: transaction.outputs.slice(0, 1) }).toEqual({
+                ...request.transaction,
+                outputs: request.transaction.outputs.slice(0, 1),
+            });
         });
 
-        it("refuses a shannon less", () => {
-            const request = withOutput(requestOf(INBOUND_TLC), 1, (output) => ({ ...output, capacityShannons: RELEASED - MAX_FEE - 1n }));
-            const refusal = policyRefusal(() => decide(request));
+        it("sizes the fee over the destination it pays: a byte more of args, a shannon more of fee", () => {
+            const wider = { ...APPROVAL, destination: { ...APPROVAL.destination, args: new Uint8Array(21).fill(0x5b) } };
+            const { transaction } = decide(requestOf(INBOUND_TLC), RECORD, wider).verdict;
+            expect(payoutOf(transaction).capacityShannons).toBe(INBOUND_SHANNONS - INBOUND_FEE - 1n);
+        });
+
+        it("takes a fee at the host's bound, and refuses one a shannon above it", () => {
+            const at = { ...APPROVAL, maxFeeShannons: INBOUND_FEE.toString() };
+            expect(decide(requestOf(INBOUND_TLC), RECORD, at).verdict.status).toBe("fresh");
+            const below = { ...APPROVAL, maxFeeShannons: (INBOUND_FEE - 1n).toString() };
+            const refusal = policyRefusal(() => decide(requestOf(INBOUND_TLC), RECORD, below));
             expect(refusal.code).toBe("policy_refusal");
             expect(refusal.message).toBe(
-                `watchtower destination: the destination is paid ${RELEASED - MAX_FEE - 1n} shannons, below the ${RELEASED} released less the ${MAX_FEE} fee approved`,
+                `watchtower fee: the funded spend's fee is ${INBOUND_FEE} shannons, above the ${INBOUND_FEE - 1n} approved`,
             );
         });
 
-        it.each<[string, string, bigint]>([
-            ["the device's balance", SETTLEMENT, BigInt(watchtowerSpendOf(vectors, SETTLEMENT).released_shannons)],
-            // Its body holds no TLC left, so what it releases is the device's balance.
-            ["the device's balance, as the last party", LAST_PARTY, DEVICE_BALANCE.amountShannons],
-        ])("holds the payment of %s at the same bound", (_, name, released) => {
-            const last = requestOf(name).transaction.outputs.length - 1;
-            const at = (shannons: bigint) => withOutput(requestOf(name), last, (output) => ({ ...output, capacityShannons: shannons }));
-            expect(decide(at(released - MAX_FEE)).verdict).toEqual({ status: "fresh" });
-            expect(policyRefusal(() => decide(at(released - MAX_FEE - 1n))).message).toMatch(
-                /^watchtower destination: the destination is paid /,
+        it("pays the destination what the TLC releases less the fee approved, and refuses a shannon less", () => {
+            const bound = INBOUND_SHANNONS - MAX_FEE + INBOUND_FEE;
+            expect(decide(withPayout(requestOf(INBOUND_TLC), bound)).verdict.status).toBe("fresh");
+            const refusal = policyRefusal(() => decide(withPayout(requestOf(INBOUND_TLC), bound - 1n)));
+            expect(refusal.code).toBe("policy_refusal");
+            expect(refusal.message).toBe(
+                `watchtower payout: the destination is paid ${INBOUND_SHANNONS - MAX_FEE - 1n} shannons, below the ${INBOUND_SHANNONS} ` +
+                    `released less the ${MAX_FEE} fee approved`,
             );
         });
 
-        it("lets a fee approved above the release through any payment", () => {
-            const request = withOutput(requestOf(INBOUND_TLC), 1, (output) => ({ ...output, capacityShannons: 0n }));
-            expect(decide(request, RECORD, { ...APPROVAL, maxFeeShannons: RELEASED.toString() }).verdict).toEqual({ status: "fresh" });
+        it("takes a payout above what the unlock releases, which the chain holds to the cell", () => {
+            expect(decide(withPayout(requestOf(INBOUND_TLC), INBOUND_SHANNONS + 1n)).verdict.status).toBe("fresh");
+        });
+
+        describe("the capacity each output occupies", () => {
+            // A bound past the release, so the payout rule lets any payment through.
+            const LOOSE = { ...APPROVAL, maxFeeShannons: (2n * INBOUND_SHANNONS).toString() };
+
+            it("takes a payout that occupies its whole capacity once the fee is out, and refuses a shannon less", () => {
+                const funded = (shannons: bigint) => decide(withPayout(requestOf(INBOUND_TLC), shannons), RECORD, LOOSE);
+                expect(payoutOf(funded(DESTINATION_OCCUPIED + INBOUND_FEE).verdict.transaction).capacityShannons).toBe(
+                    DESTINATION_OCCUPIED,
+                );
+                const refusal = policyRefusal(() => funded(DESTINATION_OCCUPIED + INBOUND_FEE - 1n));
+                expect(refusal.code).toBe("policy_refusal");
+                expect(refusal.message).toBe(
+                    `watchtower capacity: output 1 holds ${DESTINATION_OCCUPIED - 1n} shannons, below the ${DESTINATION_OCCUPIED} it occupies`,
+                );
+            });
+
+            it("refuses a payout its fee leaves below nothing", () => {
+                const refusal = policyRefusal(() => decide(withPayout(requestOf(INBOUND_TLC), INBOUND_FEE - 1n), RECORD, LOOSE));
+                expect(refusal.message).toBe(
+                    `watchtower capacity: output 1 holds -1 shannons, below the ${DESTINATION_OCCUPIED} it occupies`,
+                );
+            });
+
+            it("counts the destination's args: a byte more, a CKB more", () => {
+                const wider = { ...LOOSE, destination: { ...APPROVAL.destination, args: new Uint8Array(21).fill(0x5b) } };
+                const refusal = policyRefusal(() =>
+                    decide(withPayout(requestOf(INBOUND_TLC), DESTINATION_OCCUPIED + INBOUND_FEE), RECORD, wider),
+                );
+                expect(refusal.message).toBe(
+                    `watchtower capacity: output 1 holds ${DESTINATION_OCCUPIED - 1n} shannons, below the ${DESTINATION_OCCUPIED + 100000000n} it occupies`,
+                );
+            });
+
+            // A descendant's remainder, whose capacity no record holds.
+            it("takes a remainder that occupies its whole capacity, and refuses a shannon less", () => {
+                const remainder = (shannons: bigint) =>
+                    withOutput(requestOf(SETTLEMENT), 0, (output) => ({ ...output, capacityShannons: shannons }));
+                expect(decide(remainder(REMAINDER_OCCUPIED)).verdict.status).toBe("fresh");
+                const refusal = policyRefusal(() => decide(remainder(REMAINDER_OCCUPIED - 1n)));
+                expect(refusal.message).toBe(
+                    `watchtower capacity: output 0 holds ${REMAINDER_OCCUPIED - 1n} shannons, below the ${REMAINDER_OCCUPIED} it occupies`,
+                );
+            });
+        });
+
+        it("refuses a destination that is the template's placeholder, which fiber requires the payout to replace", () => {
+            const refusal = policyRefusal(() => decide(requestOf(INBOUND_TLC), RECORD, { ...APPROVAL, destination: PLACEHOLDER }));
+            expect(refusal.code).toBe("policy_refusal");
+            expect(refusal.message).toBe(
+                "watchtower destination: the approved destination is the template's placeholder lock, which fiber requires the payout to replace",
+            );
+        });
+
+        // Its args grow the funded spend a byte each, from the vector's own size: its fee less the block's 4 bytes.
+        describe("fiber's bound on the funded size", () => {
+            const ARGS_AT_BOUND = 64 * 1024 - (Number(INBOUND_FEE) - 4 - APPROVAL.destination.args.length);
+            const WIDE_PAYOUT = 70_000n * 100_000_000n;
+
+            function wideApproval(argsLength: number): WatchtowerApproval {
+                return { ...APPROVAL, destination: { ...APPROVAL.destination, args: new Uint8Array(argsLength).fill(0x5b) } };
+            }
+
+            // The fee at fiber's 1000 shannons per 1000 bytes: one a byte of the 65536, and of the block's 4.
+            it("takes a funded spend of 65536 bytes, its fee 65540 shannons", () => {
+                const decision = decide(withPayout(requestOf(INBOUND_TLC), WIDE_PAYOUT), RECORD, wideApproval(ARGS_AT_BOUND));
+                expect(decision.verdict.status).toBe("fresh");
+                expect(payoutOf(decision.verdict.transaction).capacityShannons).toBe(WIDE_PAYOUT - 65_540n);
+            });
+
+            it("refuses one of 65537 bytes", () => {
+                const refusal = policyRefusal(() =>
+                    decide(withPayout(requestOf(INBOUND_TLC), WIDE_PAYOUT), RECORD, wideApproval(ARGS_AT_BOUND + 1)),
+                );
+                expect(refusal.code).toBe("policy_refusal");
+                expect(refusal.message).toBe("watchtower limits: the funded spend is 65537 bytes, above fiber's 65536");
+            });
         });
     });
 });
