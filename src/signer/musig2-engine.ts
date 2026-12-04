@@ -10,9 +10,10 @@ import {
     assertBytes,
     assertTwoDistinctKeys,
 } from "../common";
-import type { BasePublicKeys, FiberChannelKeys, NonceContext } from "../derivation";
-import { deriveNonceSeed, getCommitmentPoint, pubkeyOf } from "../derivation";
+import type { BasePublicKeys, FiberChannelKeys } from "../derivation";
+import { getCommitmentPoint, pubkeyOf } from "../derivation";
 import type { SignSession } from "../policy";
+import { NONCE_SEED_LENGTH } from "../policy";
 import type { CosignSession, PartialSignRequest } from "./signer.types";
 
 /**
@@ -35,14 +36,13 @@ export function getChannelCommitmentPoint(keys: FiberChannelKeys, commitmentNumb
 }
 
 /**
- * Derives the deterministic musig2 public nonce of one signing slot.
+ * Generates the public nonce of a pool seed, the one the device publishes and later signs under.
  * @param keys The channel's secrets.
- * @param commitmentNumber The commitment number.
- * @param context The signature the nonce is for.
+ * @param nonceSeed The nonce's 32-byte seed.
  * @returns The 66-byte public nonce.
  */
-export function getPublicNonce(keys: FiberChannelKeys, commitmentNumber: number, context: NonceContext): Uint8Array {
-    return generateNonces(keys, commitmentNumber, context).public;
+export function getPublicNonce(keys: FiberChannelKeys, nonceSeed: Uint8Array): Uint8Array {
+    return generateNonces(keys, nonceSeed).public;
 }
 
 /**
@@ -64,13 +64,17 @@ export function aggregatePublicNonces(devicePublicNonce: Uint8Array, peerPublicN
  * @returns The 32-byte partial signature.
  */
 export function partialSign(keys: FiberChannelKeys, request: PartialSignRequest): Uint8Array {
-    const { orderedPublicKeys, aggregatedNonce, message, commitmentNumber, context } = request;
+    const { orderedPublicKeys, aggregatedNonce, message, nonceSeed, publicNonce } = request;
     assertCosignerKeys(keys, request);
     assertBytes("aggregatedNonce", aggregatedNonce, PUBLIC_NONCE_LENGTH);
     assertBytes("message", message, MESSAGE_DIGEST_LENGTH);
+    assertBytes("publicNonce", publicNonce, PUBLIC_NONCE_LENGTH);
 
-    // Safe only once the policy has claimed the slot for this exact session: three over one slot recover the funding key.
-    const nonces = generateNonces(keys, commitmentNumber, context);
+    // Safe only once the policy has bound the nonce to this exact content (BIP-327): three signatures under one solve for the funding key.
+    const nonces = generateNonces(keys, nonceSeed);
+    if (!equalBytes(nonces.public, publicNonce)) {
+        throw new Error("the stored seed does not regenerate the public nonce the request names: nothing is signed under it");
+    }
     const session = new Session(aggregatedNonce, orderedPublicKeys, message);
     const partialSignature = session.sign(nonces.secret, keys.fundingKey);
     // The dependency floats on a caret range; the wire size is a protocol commitment.
@@ -124,14 +128,13 @@ export function aggregatePartialSignatures(session: SignSession, partialSignatur
 }
 
 /**
- * Regenerates the deterministic nonce pair of one signing slot.
+ * Generates a pool seed's nonce pair: BIP-327 `NonceGen` with the seed as `rand'`, hedged with the funding key.
  * @param keys The channel's secrets.
- * @param commitmentNumber The commitment number.
- * @param context The signature the nonce is for.
+ * @param nonceSeed The nonce's 32-byte seed.
  * @returns The BIP-327 nonce pair.
  */
-function generateNonces(keys: FiberChannelKeys, commitmentNumber: number, context: NonceContext) {
-    const nonceSeed = deriveNonceSeed(keys, commitmentNumber, context);
+function generateNonces(keys: FiberChannelKeys, nonceSeed: Uint8Array) {
+    assertBytes("nonceSeed", nonceSeed, NONCE_SEED_LENGTH);
     return nonceGen(pubkeyOf(keys.fundingKey), keys.fundingKey, undefined, undefined, undefined, nonceSeed);
 }
 

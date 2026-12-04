@@ -87,7 +87,7 @@ function readPaymentTerms(value: unknown): PaymentTerms {
 }
 
 /**
- * Refuses terms fiber's `CommitmentState::authorize` refuses, with its message (d8dd6d28 `fiber-lsp-sdk/src/commitment.rs:255-260`).
+ * Refuses terms fiber's `CommitmentState::authorize` refuses, with its message (b6f722f5 `fiber-lsp-sdk/src/commitment.rs:263-268`).
  * @param terms The terms.
  */
 function assertPaymentBounds(terms: PaymentTerms): void {
@@ -134,7 +134,7 @@ export function readAuthorization(body: unknown): AgentAuthorization {
         }
         case "Payment": {
             const terms = readPaymentTerms(fields.terms);
-            // As fiber's `authorize_payment` (d8dd6d28 `fiber-lsp-sdk/src/signer.rs:622-633`).
+            // As fiber's `authorize_payment` (b6f722f5 `fiber-lsp-sdk/src/signer.rs:709-720`).
             if (terms.inbound) throw new AgentRequestError("inbound authorization requires authorize_invoice and a matching preimage");
             assertPaymentBounds(terms);
             return { type: "Payment", channelId, ...termsRecord(terms) };
@@ -164,6 +164,9 @@ export function readAuthorization(body: unknown): AgentAuthorization {
                 remoteFeeRate: readJsonInteger(fields.remote_fee_rate, 0, "remote_fee_rate").toString(),
             };
         case "Watchtower":
+            if (fields.fee_sponsor_lock !== undefined && fields.fee_sponsor_lock !== null) {
+                throw new AgentRequestError("fee_sponsor_lock is not supported: the SDK pays the watchtower's fee from the payout");
+            }
             return {
                 type: "Watchtower",
                 channelId,

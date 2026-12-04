@@ -224,7 +224,6 @@ describe("startControlServer", () => {
                     lspNodeId: LSP_PUBKEY,
                     intervalMs: 60_000,
                     network: { name: "devnet", contractsDir },
-                    nonceCapBypass: false,
                 },
                 {
                     fetch: node.fetch,

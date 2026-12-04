@@ -10,6 +10,7 @@ export type ChannelStepOptions = {
     rpc: FiberRpcClient;
     activity: ActivityTracker;
     openings: PendingOpeningStore;
+    listedStates: Map<string, RpcListedChannelState>;
     emit: (event: SdkEvent) => void;
 };
 
@@ -19,20 +20,21 @@ const POLL = "channel";
 
 /**
  * Builds the poll step that announces when a watched channel turns ready or closed.
- * @param options The node's client, the activity list, the pending opening and the emitter.
+ * @param options What the step reads and writes.
  * @returns The step; it rejects only when the watched channels or the node's listing of them cannot be read.
  */
 export function buildChannelStep(options: ChannelStepOptions): PollStep {
-    const { rpc, activity, openings, emit } = options;
+    const { rpc, activity, openings, listedStates, emit } = options;
 
     /**
-     * Announces a watched channel's state if it is ready or closed and was not announced so, then records it.
+     * Keeps a watched channel's state, and announces it if it is ready or closed and was not announced so, then records it.
      * @param run The run.
      * @param channel The channel, as the node lists it.
      * @param entry What was last announced for it.
      */
     const settle = async (run: PollRun, channel: RpcListedChannelState, entry: ActivityEntry<"channel">): Promise<void> => {
         const { channelId, stateName } = channel;
+        listedStates.set(channelId, { channelId, stateName, stateFlags: channel.stateFlags });
         if (stateName === "ChannelReady" && entry.status !== "ChannelReady") {
             deliverStepEvent(run, emit, { type: "CHANNEL_READY", channelId });
             if (run.abandoned) return;
@@ -44,6 +46,7 @@ export function buildChannelStep(options: ChannelStepOptions): PollStep {
             if (run.abandoned) return;
             await openings.settle(channelId, { state: "closed", closure });
             await activity.forget("channel", channelId);
+            listedStates.delete(channelId);
         }
     };
 

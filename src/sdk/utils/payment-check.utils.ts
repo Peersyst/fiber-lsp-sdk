@@ -23,7 +23,7 @@ export function checkPayableInvoice(encodedInvoice: string, currency: InvoiceCur
     const payee = findInvoiceAttribute(invoice, "payeePublicKey");
     if (payee === undefined) refuseInvoice("payeePublicKey", "is missing");
     const expiresAtMs = computeSdkInvoiceExpiryMs(invoice);
-    // A millisecond stricter than fiber's `<` (`fiber-types/src/invoice.rs:865-878`), whose check runs after the device's.
+    // A millisecond stricter than fiber's `<` (`fiber-types/src/invoice.rs:880-893`), whose check runs after the device's.
     if (expiresAtMs !== null && expiresAtMs <= BigInt(nowMs)) {
         refuseInvoice("expiryTime", `ran out at ${expiresAtMs}, the device's clock reading ${nowMs}`);
     }

@@ -208,6 +208,7 @@ describe("agentOperatorClient", () => {
                 runtime_status: "active",
             },
             access_token: "tenant-token",
+            expires_at_ms: "0x1a3b2db1800",
         };
         const operator = agentOperatorClient(URL, fetch, "operator");
         const registration = {
@@ -216,7 +217,11 @@ describe("agentOperatorClient", () => {
             signedAtMs: 1n,
             signature: new Uint8Array(64).fill(2),
         };
-        assert.deepEqual(await operator.registerTenant(registration), { tenantId: DEVICE_TENANT_ID, accessToken: "tenant-token" });
+        assert.deepEqual(await operator.registerTenant(registration), {
+            tenantId: DEVICE_TENANT_ID,
+            accessToken: "tenant-token",
+            expiresAtMs: 1_802_592_000_000n,
+        });
         await operator.registerTenant(registration);
         assert.deepEqual(
             timeout.mock.calls.map((entry) => entry.arguments),

@@ -36,6 +36,10 @@ import type {
     RegisterTenantParamsWire,
     RegisterTenantResult,
     RegisterTenantResultWire,
+    RevokeTenantTokensParams,
+    RevokeTenantTokensParamsWire,
+    RevokeTenantTokensResult,
+    RevokeTenantTokensResultWire,
 } from "./rpc.types";
 
 /**
@@ -59,7 +63,33 @@ export function encodeRegisterTenantParams(params: RegisterTenantParams): Regist
  */
 export function decodeRegisterTenantResult(field: WireField): RegisterTenantResult {
     const at = readObject<RegisterTenantResultWire>(field);
-    return { tenant: decodeLspTenantStatus(at("tenant")), accessToken: decodeNonEmptyString(at("access_token")) };
+    return {
+        tenant: decodeLspTenantStatus(at("tenant")),
+        accessToken: decodeNonEmptyString(at("access_token")),
+        expiresAtMs: decodeUintHex(at("expires_at_ms"), UINT64_MAX),
+    };
+}
+
+/**
+ * Writes the params of `lsp_revoke_tenant_tokens`.
+ * @param params The tenant, by the id its registration returned.
+ * @returns The wire params.
+ */
+export function encodeRevokeTenantTokensParams(params: RevokeTenantTokensParams): RevokeTenantTokensParamsWire {
+    if (!isHexBytes(params.tenantId, HASH256_LENGTH)) {
+        throw new TypeError(`tenantId must be ${HASH256_LENGTH} bytes of lowercase hex without a 0x prefix`);
+    }
+    return { tenant_id: params.tenantId };
+}
+
+/**
+ * Reads the result of `lsp_revoke_tenant_tokens`.
+ * @param field The result field.
+ * @returns The tenant and its new minimum token epoch.
+ */
+export function decodeRevokeTenantTokensResult(field: WireField): RevokeTenantTokensResult {
+    const at = readObject<RevokeTenantTokensResultWire>(field);
+    return { tenantId: decodeTenantId(at("tenant_id")), tokenEpoch: decodeUintHex(at("token_epoch"), UINT64_MAX) };
 }
 
 /**

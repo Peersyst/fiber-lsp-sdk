@@ -10,7 +10,7 @@ type TenantInvoiceAttribute<Type extends InvoiceAttributeType> = Extract<Invoice
 
 const REFUSED = "the node's invoice is refused:";
 
-// What fiber's `new_invoice` writes for a tenant (`rpc/invoice.rs:184-197`, `290-399`); the description only when asked.
+// What fiber's `new_invoice` writes for a tenant (`rpc/invoice.rs:211-222`, `:256-268`, `:366-484`); the description only when asked.
 const TENANT_INVOICE_ATTRIBUTE_TYPES = [
     "description",
     "expiryTime",

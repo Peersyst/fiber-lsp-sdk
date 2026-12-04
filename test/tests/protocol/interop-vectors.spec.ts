@@ -19,6 +19,7 @@ const VARIANTS: [name: string, fiberAccepts: boolean, path: string, reason: stri
     ["key_agg_ctx with a count of 3 and two keys", false, "content.key_agg_ctx", "must count exactly 2 keys"],
     ["key_agg_ctx with an off-curve key", false, "content.key_agg_ctx", "must have a second key on the curve"],
     ["agg_nonce of 65 bytes", false, "content.agg_nonce", "must be 66 bytes of 0x-prefixed lowercase hex"],
+    ["v2 public_nonce of 65 bytes", false, "content.v2.public_nonce", "must be 66 bytes of 0x-prefixed lowercase hex"],
 ];
 
 describe("the signing vectors", () => {

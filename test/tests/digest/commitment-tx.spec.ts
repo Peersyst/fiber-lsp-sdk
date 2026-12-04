@@ -2,19 +2,19 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { deriveChannelSeed } from "../../../src/derivation/device-scheme";
 import { deriveChannelKeys, pubkeyOf } from "../../../src/derivation/fiber-scheme";
 import {
+    assertCommitmentLockArgs,
     buildCommitmentLockArgs,
     buildCommitmentSettlementWitness,
     buildCommitmentTx,
     buildCommitmentTxAndSettlement,
     computeCommitmentTxDigest,
     readCommitmentLockDelay,
-    readCommitmentLockLayout,
     readCommitmentLockSettled,
     readCommitmentLockSettlementHash,
     readCommitmentLockVersion,
 } from "../../../src/digest/commitment-tx";
 import { blake160 } from "../../../src/common/utils/ckb-hash.utils";
-import { COMMITMENT_LOCK_LAYOUTS, COMMITMENT_LOCK_TESTNET } from "../../../src/digest/digest.constants";
+import { COMMITMENT_LOCK_TESTNET } from "../../../src/digest/digest.constants";
 import type { CommitmentTxInput, SettlementTlc } from "../../../src/digest/digest.types";
 import { readSettlementBody } from "../../../src/digest/settlement-unlock";
 import { aggregateXOnlyPubkey } from "../../../src/digest/utils/digest.utils";
@@ -39,7 +39,7 @@ const TLC: SettlementTlc = {
     remoteTlcPubkey: pubkeyOf(new Uint8Array(32).fill(0x55)),
 };
 
-// The same TLC with its payment hash changed from byte 20 on: what a legacy record leaves out and a full one binds.
+// TLC with its payment hash changed past the 20-byte prefix payment records are filed under.
 const TLC_TAIL: SettlementTlc = { ...TLC, paymentHash: new Uint8Array(32).fill(0xa1).fill(0xa2, 20) };
 
 const BASE_INPUT: CommitmentTxInput = {
@@ -59,7 +59,6 @@ const BASE_INPUT: CommitmentTxInput = {
     remoteReservedCkbShannons: 6_300_000_000n,
     tlcs: [],
     commitmentLock: COMMITMENT_LOCK_TESTNET,
-    lockLayout: "legacy",
 };
 
 const UDT_INPUT: CommitmentTxInput = {
@@ -83,75 +82,60 @@ const DELAY = (1n << 40n) | 1n;
 const VERSION = 281474976710655;
 
 describe("buildCommitmentLockArgs", () => {
-    it("lays out the 57 legacy bytes: key hash, delay since, big-endian version, witness hash, trailing zero", () => {
-        const args = buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS, "legacy");
-        expect(args).toHaveLength(57);
+    it("lays out the 58 bytes: key hash, delay since, big-endian version, witness hash, settlement flag 0x00, feature byte 0x01", () => {
+        const args = buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS);
+        expect(args).toHaveLength(58);
         expect(bytesToHex(args.slice(0, 20))).toBe(bytesToHex(blake160(XONLY)));
         // 0xA000_0100_0000_0001 little-endian: the relative epoch flags land in the last byte.
         expect(bytesToHex(args.slice(20, 28))).toBe("01000000000100a0");
         expect(bytesToHex(args.slice(28, 36))).toBe("0000ffffffffffff");
         expect(bytesToHex(args.slice(36, 56))).toBe(bytesToHex(blake160(WITNESS)));
         expect(args[56]).toBe(0x00);
-    });
-
-    it("lays out the 58 fullPaymentHash bytes: the same 56, the trailing zero, then the feature byte 0x01", () => {
-        const args = buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS, "fullPaymentHash");
-        expect(args).toHaveLength(58);
-        expect(bytesToHex(args.slice(0, 57))).toBe(bytesToHex(buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS, "legacy")));
-        expect(args[56]).toBe(0x00);
         expect(args[57]).toBe(0x01);
     });
 
     it("refuses a delay or version out of range", () => {
-        expect(() => buildCommitmentLockArgs(XONLY, 1n << 56n, 0, WITNESS, "legacy")).toThrow(RangeError);
-        expect(() => buildCommitmentLockArgs(XONLY, 0n, 2 ** 48, WITNESS, "legacy")).toThrow(RangeError);
-    });
-
-    it.each([undefined, null, "full_payment_hash", "Legacy", "constructor"])("refuses the layout %p", (layout) => {
-        expect(() => buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS, layout as never)).toThrow(
-            new TypeError("lockLayout must be one of legacy, fullPaymentHash"),
-        );
+        expect(() => buildCommitmentLockArgs(XONLY, 1n << 56n, 0, WITNESS)).toThrow(RangeError);
+        expect(() => buildCommitmentLockArgs(XONLY, 0n, 2 ** 48, WITNESS)).toThrow(RangeError);
     });
 });
 
-describe("readCommitmentLockLayout", () => {
-    it("reads 57 bytes as legacy", () => {
-        expect(readCommitmentLockLayout(new Uint8Array(57).fill(0xab))).toBe("legacy");
-    });
-
-    it("reads 58 bytes ending in 0x01 as fullPaymentHash", () => {
+describe("assertCommitmentLockArgs", () => {
+    it("takes 58 bytes ending in 0x01, the args it builds among them", () => {
         const args = new Uint8Array(58).fill(0xab);
         args[57] = 0x01;
-        expect(readCommitmentLockLayout(args)).toBe("fullPaymentHash");
-    });
-
-    it.each(COMMITMENT_LOCK_LAYOUTS)("reads back the layout the args were built under: %s", (layout) => {
-        expect(readCommitmentLockLayout(buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS, layout))).toBe(layout);
+        expect(() => assertCommitmentLockArgs(args)).not.toThrow();
+        expect(() => assertCommitmentLockArgs(buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS))).not.toThrow();
     });
 
     it.each([
-        [0, "commitment lock args must be 57 or 58 bytes, got 0"],
-        [56, "commitment lock args must be 57 or 58 bytes, got 56"],
-        [59, "commitment lock args must be 57 or 58 bytes, got 59"],
-    ])("refuses %i bytes", (length, message) => {
-        expect(() => readCommitmentLockLayout(new Uint8Array(length).fill(0xab))).toThrow(new TypeError(message));
+        [0, "commitment lock args must be 58 bytes, got 0"],
+        [36, "commitment lock args must be 58 bytes, got 36"],
+        [57, "commitment lock args must be 58 bytes, got 57"],
+        [59, "commitment lock args must be 58 bytes, got 59"],
+    ])("refuses %i bytes, fiber's former 57 included", (length, message) => {
+        const args = new Uint8Array(length).fill(0xab);
+        if (length > 0) args[length - 1] = 0x01;
+        expect(() => assertCommitmentLockArgs(args)).toThrow(new TypeError(message));
     });
 
     it.each([
-        [0x00, "commitment lock args of 58 bytes must end in the feature byte 0x01, got 0x00"],
-        [0x02, "commitment lock args of 58 bytes must end in the feature byte 0x01, got 0x02"],
-        [0xff, "commitment lock args of 58 bytes must end in the feature byte 0x01, got 0xff"],
+        [0x00, "commitment lock args must end in the feature byte 0x01, got 0x00"],
+        [0x02, "commitment lock args must end in the feature byte 0x01, got 0x02"],
+        [0x03, "commitment lock args must end in the feature byte 0x01, got 0x03"],
+        [0xff, "commitment lock args must end in the feature byte 0x01, got 0xff"],
     ])("refuses 58 bytes ending in %i", (featureByte, message) => {
         const args = new Uint8Array(58).fill(0xab);
         args[57] = featureByte;
-        expect(() => readCommitmentLockLayout(args)).toThrow(new TypeError(message));
+        expect(() => assertCommitmentLockArgs(args)).toThrow(new TypeError(message));
     });
 
     it("refuses what is not bytes", () => {
-        expect(() => readCommitmentLockLayout("ab".repeat(57) as never)).toThrow(
+        expect(() => assertCommitmentLockArgs("ab".repeat(57) + "01")).toThrow(new TypeError("commitment lock args must be a Uint8Array"));
+        expect(() => assertCommitmentLockArgs(Array.from(new Uint8Array(58).fill(0x01)))).toThrow(
             new TypeError("commitment lock args must be a Uint8Array"),
         );
-        expect(() => readCommitmentLockLayout(Array.from(new Uint8Array(57)) as never)).toThrow(TypeError);
+        expect(() => assertCommitmentLockArgs(undefined)).toThrow(new TypeError("commitment lock args must be a Uint8Array"));
     });
 });
 
@@ -165,49 +149,49 @@ function lockArgsOf(length: number, delaySince: bigint, version: bigint): Uint8A
 }
 
 describe("readCommitmentLockDelay", () => {
-    it.each(COMMITMENT_LOCK_LAYOUTS)("reads back the delay the %s args were built with", (layout) => {
-        expect(readCommitmentLockDelay(buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS, layout))).toBe(DELAY);
+    it("reads back the delay the args were built with", () => {
+        expect(readCommitmentLockDelay(buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS))).toBe(DELAY);
     });
 
-    it.each([36, 57, 58])("reads the delay out of %i bytes, its relative epoch flags stripped", (length) => {
+    it.each([36, 58])("reads the delay out of %i bytes, its relative epoch flags stripped", (length) => {
         expect(readCommitmentLockDelay(lockArgsOf(length, 0xa0ffffffffffffffn, 0n))).toBe((1n << 56n) - 1n);
         expect(readCommitmentLockDelay(lockArgsOf(length, 0xa000000000000000n, 0n))).toBe(0n);
     });
 
     it.each([0x00, 0x20, 0x80, 0xa1, 0xe0, 0xff])("refuses a since whose flags byte is %i, no relative epoch delay", (flags) => {
         const since = (BigInt(flags) << 56n) | 1n;
-        expect(() => readCommitmentLockDelay(lockArgsOf(57, since, 0n))).toThrow(
+        expect(() => readCommitmentLockDelay(lockArgsOf(58, since, 0n))).toThrow(
             new TypeError(`commitment lock args must carry a relative epoch delay, got the since 0x${since.toString(16)}`),
         );
     });
 
-    it.each([0, 35, 37, 56, 59])("refuses %i bytes", (length) => {
+    it.each([0, 35, 37, 57, 59])("refuses %i bytes", (length) => {
         expect(() => readCommitmentLockDelay(new Uint8Array(length))).toThrow(
-            new TypeError(`commitment lock args must be 36, 57 or 58 bytes, got ${length}`),
+            new TypeError(`commitment lock args must be 36 or 58 bytes, got ${length}`),
         );
     });
 
     it("refuses what is not bytes", () => {
         expect(() => readCommitmentLockDelay(undefined as never)).toThrow(new TypeError("commitment lock args must be a Uint8Array"));
-        expect(() => readCommitmentLockDelay(Array.from(new Uint8Array(57)) as never)).toThrow(
+        expect(() => readCommitmentLockDelay(Array.from(new Uint8Array(58)) as never)).toThrow(
             new TypeError("commitment lock args must be a Uint8Array"),
         );
     });
 
     it("reads at the args' own offset when they are a view into a larger buffer", () => {
         const buffer = new Uint8Array(64);
-        buffer.set(lockArgsOf(57, 0xa000000000000007n, 9n), 7);
-        expect(readCommitmentLockDelay(buffer.subarray(7, 64))).toBe(7n);
+        buffer.set(lockArgsOf(58, 0xa000000000000007n, 9n), 6);
+        expect(readCommitmentLockDelay(buffer.subarray(6, 64))).toBe(7n);
     });
 });
 
 describe("readCommitmentLockVersion", () => {
-    it.each(COMMITMENT_LOCK_LAYOUTS)("reads back the version the %s args were built with", (layout) => {
-        expect(readCommitmentLockVersion(buildCommitmentLockArgs(XONLY, DELAY, 11, WITNESS, layout))).toBe(11);
-        expect(readCommitmentLockVersion(buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS, layout))).toBe(VERSION);
+    it("reads back the version the args were built with", () => {
+        expect(readCommitmentLockVersion(buildCommitmentLockArgs(XONLY, DELAY, 11, WITNESS))).toBe(11);
+        expect(readCommitmentLockVersion(buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS))).toBe(VERSION);
     });
 
-    it.each([36, 57, 58])("reads the big-endian version out of %i bytes", (length) => {
+    it.each([36, 58])("reads the big-endian version out of %i bytes", (length) => {
         expect(readCommitmentLockVersion(lockArgsOf(length, 0xa000000000000000n, 0x0102n))).toBe(0x0102);
         expect(readCommitmentLockVersion(lockArgsOf(length, 0xa000000000000000n, 0n))).toBe(0);
     });
@@ -220,9 +204,9 @@ describe("readCommitmentLockVersion", () => {
         expect(() => readCommitmentLockVersion(lockArgsOf(36, 0n, (1n << 64n) - 1n))).toThrow(RangeError);
     });
 
-    it.each([0, 35, 37, 56, 59])("refuses %i bytes", (length) => {
+    it.each([0, 35, 37, 57, 59])("refuses %i bytes", (length) => {
         expect(() => readCommitmentLockVersion(new Uint8Array(length))).toThrow(
-            new TypeError(`commitment lock args must be 36, 57 or 58 bytes, got ${length}`),
+            new TypeError(`commitment lock args must be 36 or 58 bytes, got ${length}`),
         );
     });
 
@@ -240,21 +224,21 @@ describe("readCommitmentLockVersion", () => {
     });
 });
 
-// Key hash, delay since, version, settlement hash, then the settlement flag; the feature byte follows under fullPaymentHash.
+// Key hash, delay since, version and settlement hash; the settlement flag and the feature byte follow.
 const SETTLEMENT_ARGS = "a0".repeat(20) + "b0".repeat(8) + "c0".repeat(8) + "d0".repeat(20);
 
 describe("readCommitmentLockSettlementHash", () => {
-    it.each(COMMITMENT_LOCK_LAYOUTS)("reads back the witness hash the %s args were built with", (layout) => {
-        const args = buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS, layout);
+    it("reads back the witness hash the args were built with", () => {
+        const args = buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS);
         expect(readCommitmentLockSettlementHash(args)).toEqual(blake160(WITNESS));
     });
 
-    it.each(["00", "01", "0001", "0101"])("reads bytes 36 to 56 of the args ending in %s", (tail) => {
+    it.each(["0001", "0101"])("reads bytes 36 to 56 of the args ending in %s", (tail) => {
         expect(bytesToHex(readCommitmentLockSettlementHash(hexToBytes(SETTLEMENT_ARGS + tail)))).toBe("d0".repeat(20));
     });
 
     it("returns its own bytes, which a later change to the args never reaches", () => {
-        const args = hexToBytes(SETTLEMENT_ARGS + "00");
+        const args = hexToBytes(SETTLEMENT_ARGS + "0001");
         const hash = readCommitmentLockSettlementHash(args);
         args.fill(0x77);
         expect(bytesToHex(hash)).toBe("d0".repeat(20));
@@ -262,19 +246,19 @@ describe("readCommitmentLockSettlementHash", () => {
 
     it("reads at the args' own offset when they are a view into a larger buffer", () => {
         const buffer = new Uint8Array(64);
-        buffer.set(hexToBytes(SETTLEMENT_ARGS + "01"), 5);
-        expect(bytesToHex(readCommitmentLockSettlementHash(buffer.subarray(5, 62)))).toBe("d0".repeat(20));
+        buffer.set(hexToBytes(SETTLEMENT_ARGS + "0101"), 5);
+        expect(bytesToHex(readCommitmentLockSettlementHash(buffer.subarray(5, 63)))).toBe("d0".repeat(20));
     });
 
-    it.each([0, 36, 56, 59])("refuses %i bytes, a revocation's 36 included", (length) => {
+    it.each([0, 36, 57, 59])("refuses %i bytes, a revocation's 36 and fiber's former 57 included", (length) => {
         expect(() => readCommitmentLockSettlementHash(new Uint8Array(length))).toThrow(
-            new TypeError(`commitment lock args must be 57 or 58 bytes, got ${length}`),
+            new TypeError(`commitment lock args must be 58 bytes, got ${length}`),
         );
     });
 
     it("refuses 58 bytes without the feature byte, and what is not bytes", () => {
         expect(() => readCommitmentLockSettlementHash(hexToBytes(SETTLEMENT_ARGS + "0000"))).toThrow(
-            new TypeError("commitment lock args of 58 bytes must end in the feature byte 0x01, got 0x00"),
+            new TypeError("commitment lock args must end in the feature byte 0x01, got 0x00"),
         );
         expect(() => readCommitmentLockSettlementHash(SETTLEMENT_ARGS as never)).toThrow(
             new TypeError("commitment lock args must be a Uint8Array"),
@@ -283,13 +267,11 @@ describe("readCommitmentLockSettlementHash", () => {
 });
 
 describe("readCommitmentLockSettled", () => {
-    it.each(COMMITMENT_LOCK_LAYOUTS)("reads the %s args of a commitment as not settled", (layout) => {
-        expect(readCommitmentLockSettled(buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS, layout))).toBe(false);
+    it("reads the args of a commitment as not settled", () => {
+        expect(readCommitmentLockSettled(buildCommitmentLockArgs(XONLY, DELAY, VERSION, WITNESS))).toBe(false);
     });
 
     it.each([
-        ["00", false],
-        ["01", true],
         ["0001", false],
         ["0101", true],
     ])("reads the args ending in %s as settled: %p", (tail, settled) => {
@@ -298,25 +280,25 @@ describe("readCommitmentLockSettled", () => {
 
     it("reads at the args' own offset when they are a view into a larger buffer", () => {
         const buffer = new Uint8Array(64);
-        buffer.set(hexToBytes(SETTLEMENT_ARGS + "01"), 3);
-        expect(readCommitmentLockSettled(buffer.subarray(3, 60))).toBe(true);
+        buffer.set(hexToBytes(SETTLEMENT_ARGS + "0101"), 3);
+        expect(readCommitmentLockSettled(buffer.subarray(3, 61))).toBe(true);
     });
 
-    it.each(["02", "ff", "0201"])("refuses the args ending in %s, a flag fiber never writes", (tail) => {
+    it.each(["0201", "ff01"])("refuses the args ending in %s, a flag fiber never writes", (tail) => {
         expect(() => readCommitmentLockSettled(hexToBytes(SETTLEMENT_ARGS + tail))).toThrow(
             new TypeError(`commitment lock args must carry the settlement flag 0x00 or 0x01, got 0x${tail.slice(0, 2)}`),
         );
     });
 
-    it.each([0, 36, 56, 59])("refuses %i bytes, a revocation's 36 included", (length) => {
+    it.each([0, 36, 57, 59])("refuses %i bytes, a revocation's 36 and fiber's former 57 included", (length) => {
         expect(() => readCommitmentLockSettled(new Uint8Array(length))).toThrow(
-            new TypeError(`commitment lock args must be 57 or 58 bytes, got ${length}`),
+            new TypeError(`commitment lock args must be 58 bytes, got ${length}`),
         );
     });
 
     it("refuses 58 bytes without the feature byte, and what is not bytes", () => {
         expect(() => readCommitmentLockSettled(hexToBytes(SETTLEMENT_ARGS + "0100"))).toThrow(
-            new TypeError("commitment lock args of 58 bytes must end in the feature byte 0x01, got 0x00"),
+            new TypeError("commitment lock args must end in the feature byte 0x01, got 0x00"),
         );
         expect(() => readCommitmentLockSettled(undefined as never)).toThrow(new TypeError("commitment lock args must be a Uint8Array"));
     });
@@ -346,21 +328,12 @@ describe("computeCommitmentTxDigest", () => {
         ["tlcs", { tlcs: [TLC] }],
         ["commitmentLock", { commitmentLock: { ...COMMITMENT_LOCK_TESTNET, hashType: "data" } }],
         ["udtTypeScript", { udtTypeScript: UDT_INPUT.udtTypeScript }],
-        ["lockLayout", { lockLayout: "fullPaymentHash" }],
     ])("commits to %s", (_, overrides) => {
         expect(digestOf(overrides)).not.toBe(baseDigest);
     });
 
-    it("digests the two layouts apart on otherwise equal inputs, with and without TLCs", () => {
-        expect(digestOf({ lockLayout: "fullPaymentHash", tlcs: [] })).not.toBe(digestOf({ lockLayout: "legacy", tlcs: [] }));
-        expect(digestOf({ lockLayout: "fullPaymentHash", tlcs: [TLC] })).not.toBe(digestOf({ lockLayout: "legacy", tlcs: [TLC] }));
-    });
-
-    it("binds a TLC's whole payment hash under fullPaymentHash and only its first 20 bytes under legacy", () => {
-        expect(digestOf({ lockLayout: "legacy", tlcs: [TLC_TAIL] })).toBe(digestOf({ lockLayout: "legacy", tlcs: [TLC] }));
-        expect(digestOf({ lockLayout: "fullPaymentHash", tlcs: [TLC_TAIL] })).not.toBe(
-            digestOf({ lockLayout: "fullPaymentHash", tlcs: [TLC] }),
-        );
+    it("binds a TLC's whole payment hash, past its first 20 bytes", () => {
+        expect(digestOf({ tlcs: [TLC_TAIL] })).not.toBe(digestOf({ tlcs: [TLC] }));
     });
 
     it("digests the UDT variant differently and deterministically", () => {
@@ -378,7 +351,7 @@ const ENTRY_POINTS: [string, (overrides: Partial<CommitmentTxInput>) => unknown]
 ];
 
 describe("buildCommitmentTx", () => {
-    // The liquid amount and both reserves, less the 456-shannon fee.
+    // The liquid amount and both reserves, less the 457-shannon fee.
     it("spends the funding cell into the one commitment cell, with no deps or witnesses", () => {
         expect(buildCommitmentTx(channelKeys, BASE_INPUT)).toEqual({
             version: 0,
@@ -386,36 +359,30 @@ describe("buildCommitmentTx", () => {
             headerDeps: [],
             inputs: [{ since: 0n, previousOutput: { txHash: new Uint8Array(32).fill(0xf0), index: 0 } }],
             outputs: [
-                { capacityShannons: 90_999_999_544n, lock: { ...COMMITMENT_LOCK_TESTNET, args: expect.any(Uint8Array) }, type: null },
+                { capacityShannons: 90_999_999_543n, lock: { ...COMMITMENT_LOCK_TESTNET, args: expect.any(Uint8Array) }, type: null },
             ],
             outputsData: [new Uint8Array(0)],
             witnesses: [],
         });
     });
 
-    it.each<[string, Partial<CommitmentTxInput>, [Uint8Array, Uint8Array], number]>([
-        ["the peer's commitment, legacy", { forRemote: true, lockLayout: "legacy" }, [localFundingPubkey, remoteFundingPubkey], 57],
-        [
-            "the device's commitment, fullPaymentHash",
-            { forRemote: false, lockLayout: "fullPaymentHash" },
-            [remoteFundingPubkey, localFundingPubkey],
-            58,
-        ],
-    ])("locks %s under the role-ordered key, the delay, the version and the layout", (_, overrides, orderedPubkeys, length) => {
-        const args = buildCommitmentTx(channelKeys, { ...BASE_INPUT, ...overrides }).outputs[0]?.lock.args ?? new Uint8Array(0);
-        expect(args).toHaveLength(length);
+    it.each<[string, boolean, [Uint8Array, Uint8Array]]>([
+        ["the peer's commitment", true, [localFundingPubkey, remoteFundingPubkey]],
+        ["the device's commitment", false, [remoteFundingPubkey, localFundingPubkey]],
+    ])("locks %s under the role-ordered key, the delay, the version and the feature byte", (_, forRemote, orderedPubkeys) => {
+        const args = buildCommitmentTx(channelKeys, { ...BASE_INPUT, forRemote }).outputs[0]?.lock.args ?? new Uint8Array(0);
+        expect(() => assertCommitmentLockArgs(args)).not.toThrow();
         expect(bytesToHex(args.subarray(0, 20))).toBe(bytesToHex(blake160(aggregateXOnlyPubkey(orderedPubkeys))));
         expect(readCommitmentLockDelay(args)).toBe((1n << 40n) | 1n);
         expect(readCommitmentLockVersion(args)).toBe(11);
-        expect(readCommitmentLockLayout(args)).toBe(overrides.lockLayout);
     });
 
-    // Only the reserves, less the 594-shannon fee; the liquid amount is the u128 data.
+    // Only the reserves, less the 595-shannon fee; the liquid amount is the u128 data.
     it("carries the UDT as the cell's type and the liquid amount as its data", () => {
         const tx = buildCommitmentTx(channelKeys, UDT_INPUT);
         expect(tx.outputs).toEqual([
             {
-                capacityShannons: 10_499_999_406n,
+                capacityShannons: 10_499_999_405n,
                 lock: { ...COMMITMENT_LOCK_TESTNET, args: expect.any(Uint8Array) },
                 type: { codeHash: hexToBytes("aa".repeat(32)), hashType: "type", args: hexToBytes("bb".repeat(32)) },
             },
@@ -424,7 +391,7 @@ describe("buildCommitmentTx", () => {
     });
 
     it.each(ENTRY_POINTS)("refuses through %s a fee the capacity cannot cover", (_, entry) => {
-        expect(() => entry({ commitmentFeeRate: (1n << 63n) / 456n })).toThrow(RangeError);
+        expect(() => entry({ commitmentFeeRate: (1n << 63n) / 457n })).toThrow(RangeError);
     });
 
     it.each(ENTRY_POINTS)("refuses through %s malformed inputs, one field at a time", (_, entry) => {
@@ -468,11 +435,6 @@ describe("buildCommitmentTx", () => {
         expect(() => entry({ fundingOutPoint: { txHash: new Uint8Array(32), index: 2 ** 32 } })).toThrow(
             new RangeError("fundingOutPoint.index must be an integer between 0 and 4294967295, got 4294967296"),
         );
-        expect(() => entry({ lockLayout: undefined })).toThrow(new TypeError("lockLayout must be one of legacy, fullPaymentHash"));
-        expect(() => entry({ lockLayout: null as never })).toThrow(new TypeError("lockLayout must be one of legacy, fullPaymentHash"));
-        expect(() => entry({ lockLayout: "full_payment_hash" as never })).toThrow(
-            new TypeError("lockLayout must be one of legacy, fullPaymentHash"),
-        );
     });
 });
 
@@ -492,7 +454,7 @@ describe("buildCommitmentSettlementWitness", () => {
     const PEER_KEY_HASH = ckbHash(remoteTlcBasePubkey).slice(0, 20);
 
     function bodyOf(input: CommitmentTxInput) {
-        return readSettlementBody(buildCommitmentSettlementWitness(channelKeys, input), input.lockLayout);
+        return readSettlementBody(buildCommitmentSettlementWitness(channelKeys, input));
     }
 
     // The peer's commitment puts the peer's balance first; the device's own puts the device's.
@@ -530,8 +492,8 @@ describe("buildCommitmentSettlementWitness", () => {
         expect(bodyOf({ ...BASE_INPUT, tlcs: [TLC] }).tlcEntries).toHaveLength(1);
     });
 
-    it.each(COMMITMENT_LOCK_LAYOUTS)("is the body the %s commitment's lock args commit", (lockLayout) => {
-        const input: CommitmentTxInput = { ...BASE_INPUT, tlcs: [TLC], lockLayout };
+    it("is the body the commitment's lock args commit", () => {
+        const input: CommitmentTxInput = { ...BASE_INPUT, tlcs: [TLC] };
         const args = buildCommitmentTx(channelKeys, input).outputs[0]?.lock.args ?? new Uint8Array(0);
         expect(readCommitmentLockSettlementHash(args)).toEqual(blake160(buildCommitmentSettlementWitness(channelKeys, input)));
     });

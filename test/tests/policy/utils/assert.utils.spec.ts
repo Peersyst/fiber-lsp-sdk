@@ -7,17 +7,23 @@ import {
 
 function record(): ChannelPolicyRecord {
     return {
-        version: 1,
+        version: 2,
         channelId: "0x1f".padEnd(66, "a"),
-        lastSignedCommitmentNumbers: { "COMMITMENT:local": 5, "REVOKE:remote": 4 },
-        signedSessions: { "COMMITMENT:5": "ab".repeat(32) },
-        nonceReuse: {},
+        lastSignedCommitmentNumbers: { "revocation:local": 5, "revocation:remote": 4 },
+        nonces: [
+            {
+                publicNonce: "02" + "a1".repeat(32) + "03" + "a2".repeat(32),
+                seed: "b1".repeat(32),
+                boundContent: null,
+                publishedWith: null,
+            },
+        ],
         commitmentHashes: {},
         revocations: [],
         pins: {
             fundedShannons: "5000000000",
             localCloseScript: "ab".repeat(53),
-            localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: "10000000000" },
+            localReservedCkbShannons: "10000000000",
             udtTypeScript: null,
         },
         views: {
@@ -33,7 +39,7 @@ describe("assertChannelPolicyRecord", () => {
     });
 
     it.each(["record", "updated record"])("names the value %p in the refusal", (name) => {
-        expect(() => assertChannelPolicyRecord(name, { ...record(), version: 2 })).toThrow(
+        expect(() => assertChannelPolicyRecord(name, { ...record(), version: 1 })).toThrow(
             new TypeError(`${name} is not a valid channel policy record`),
         );
     });

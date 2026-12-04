@@ -23,10 +23,9 @@ overwrite or read as its own.
 | `fiber-lsp-sdk:closing:<index>`     | The close of a channel the node took from this device, JSON                      |
 
 The prefixes are fixed and disjoint, so a channel id and a payment hash can be the same string without colliding.
-`<boundHash>` is the bound payment hash: the first 20 bytes of the payment hash, all a commitment binds under the
-`legacy` lock layout, and the key under both layouts. A record keyed by all 32 would let a node that changes the other
-12 find no invoice to pay for ([policy.md](./policy.md)). The record holds the whole hash, which is what a TLC under the
-`fullPaymentHash` layout is held to, and a record whose hash does not start with its key's reads as corruption.
+`<boundHash>` is the bound payment hash, the first 20 bytes of the payment hash. The record holds the whole hash, which is
+what a TLC is held to, so two payments whose hashes share those 20 bytes share a key, and the policy refuses the second as
+a twin ([policy.md](./policy.md)); a record whose hash does not start with its key's reads as corruption.
 
 The last five are the facade's ([sdk.md](./sdk.md)): the allocator keeps, per kind, the last index it handed out, the
 activity record lists the channels, payments and invoices the poller watches with the last status an event was emitted
@@ -42,14 +41,16 @@ A record is keyed by the **channel index**, and the channel id is an alias point
 the index is what every channel secret derives from ([derivation.md](./derivation.md)), while the id is a name fiber assigns
 twice, a temporary one at open and the final one once the handshake knows both sides' TLC base keys.
 
-Keying by the name would split the record the moment the name changed: two records, two sign-once registries, one nonce
-space, which is the exact condition that leaks the funding key ([policy.md](./policy.md)). Aliases are therefore many to
+The record exists before the node names the channel at all: `recordOpeningNonces` creates it under fiber's temporary id,
+holding the nonces the opening's material publishes, before that material leaves the device ([signing.md](./signing.md)).
+Keying by the name would split the record the moment the name changed: the opening's nonces would sit under a name the
+channel no longer answers to, and its lanes and views would start again under the new one. Aliases are therefore many to
 one and never removed, so every name a channel ever had keeps resolving to the one record, and the critical section runs on
 the index, so two names cannot interleave on it.
 
 `registerChannel` writes the record first and the alias second: the reverse order could leave a name resolving to an index
-that holds nothing. A record may take a new name only while it has served nothing at all, since renaming one that has
-served would hand a live channel's slots to another name.
+that holds nothing. A record may take a new name only while it has served nothing at all, no nonce bound and no lane moved,
+since renaming one that has served would hand a live channel's state to another name.
 
 The alias is **claimed**, not written: `claimChannelAlias` reads and sets the key inside one critical section, and a name
 already resolving to another index throws a `ChannelRegistrationError` instead of moving, as every registration the
@@ -64,93 +65,101 @@ the durable store for channel state.
 
 | Field                         | What it holds                                                                                                               |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `version`                     | Format version of the record itself                                                                                         |
+| `version`                     | Format version of the record itself, 2                                                                                      |
 | `channelId`                   | The channel's current name, which the open handshake may still change                                                       |
-| `lastSignedCommitmentNumbers` | Last number claimed per lane, fresh or reused (`COMMITMENT:local`, `REVOKE:remote`, `REVOKE:local`, `ANNOUNCEMENT`)         |
-| `signedSessions`              | Sign-once registry: the first session served in each `<context>:<number>` slot                                              |
-| `nonceReuse`                  | Under `allow` only: per slot, the second session it served, its session commitment and its message (hex)                    |
+| `lastSignedCommitmentNumbers` | Last number signed per lane (`revocation:local`, `revocation:remote`, `announcement`)                                       |
+| `nonces`                      | The nonce pool: every nonce the device published for the channel, in the order its material lists them                      |
 | `commitmentHashes`            | Per view, the last commitment signed: version (the view's floor), `compute_tx_message` hash, cell and settlement body (hex) |
-| `previousRemoteCommitment`    | The remote commitment signed before the last one, its version, cell and settlement body, which fiber still settles          |
+| `previousRemoteCommitment`    | The remote commitment signed before the last one, its version, cell, settlement body and TLCs, which fiber still settles    |
 | `revocations`                 | The complete revocation signature of each revoked peer commitment, `{ version, forRemote: true, signature }`                |
 | `pins`                        | The channel's constant values, each held to one value for the channel's life                                                |
 | `views`                       | One snapshot per commitment the device signs, `remote` (the peer's) and `local` (its own)                                   |
 | `watchtowerSpends`            | Watchtower spends claimed, one per request and per commitment and unlock: a later request replaces one while it is unsigned |
 
+A nonce of the pool is `{ publicNonce, seed, boundContent, publishedWith }`: the 66-byte public nonce the node names it by,
+the 32-byte seed it was generated from (BIP-327's `rand'`), the content hash of the one request it signs, `null` until the
+claim that signs it, and the content hash of the request whose answer published it, `null` for the opening's. All four are
+lowercase hex. The seed is no secret on its own: the generation mixes in the channel's funding key, which the storage never
+holds ([signing.md](./signing.md)). Every nonce is written before the material that publishes it leaves the device, and a
+binding is written in the same write as the claim it belongs to ([policy.md](./policy.md)).
+
 `commitmentHashes` is read by more than the views' order: a revocation is signed only while the last commitment of the
 revoked one's view is its replacement, at the slot's number ([policy.md](./policy.md)). Its hash is the message the
-device signed, not the on-chain hash: the transaction fiber broadcasts adds the funding lock's cell deps.
+device signed, not the on-chain hash: the transaction fiber broadcasts adds the funding lock's cell deps. Each entry also
+counts in `rotations`, absent for none and at most 8, how many times that commitment was signed again under another nonce
+([policy.md](./policy.md)).
 
 Each signed commitment also keeps what a watchtower spend of it starts from ([policy.md](./policy.md)): `source`, the
 commitment's cell as `{ output, outputData }` (the molecule `CellOutput` and its data, hex, the data empty on a CKB channel),
-and `settlementWitness`, the settlement body whose `blake160` the cell's lock args carry. Both are absent from a commitment
-signed before the record kept them, from which no spend starts. `previousRemoteCommitment` holds the same three values,
-`commitmentNumber`, `source` and `settlementWitness`, for the remote commitment signed before the last one, which the peer
-may still broadcast; each remote commitment signed moves it on, and one signed after a commitment without its cell clears
-it.
+and `settlementWitness`, the settlement body whose `blake160` the cell's lock args carry. `previousRemoteCommitment` holds
+`commitmentNumber`, `source` and `settlementWitness` for the remote commitment signed before the last one, which the peer
+may still broadcast, and `tlcs`, the TLCs its view listed, which the release of a preimage reads until the peer revokes it;
+each remote commitment signed after another moves it on.
 
 A spend in `watchtowerSpends` holds `requestId` (fiber's, 32 bytes hex), `purpose` (`{ kind: "settlement" }` or
 `{ kind: "tlc", commitmentNumber }`), the `view` and the `commitmentNumber` of the commitment it descends from, `tlcEntry`
-(the settlement body's entry of the TLC it unlocks, hex, `null` for the balance), `txHash` (its CKB tx hash, which a spend
-of its remainder names it by), `remainder` (the cell it leaves at output 0, as a `source` is written, or `null` once no party
-is left), `signature` (the 65 bytes, hex, `null` until the signer records them) and `applied` (fiber answered the
-submission `Applied` or `AlreadyApplied`). The list is in the order claimed, and the field is absent until the first.
+(the settlement body's entry of the TLC it unlocks, hex, `null` for the balance), `templateHash` (the CKB tx hash of the
+template fiber issued, which tells a repeat of the same spend), `remainder` (the cell it leaves at output 0, as a `source`
+is written, or `null` once no party is left), `payout` (the template's payout as the device funded it, as a `source` is
+written: with the template, the transaction signed and submitted, byte for byte), `signature` (the 65 bytes, hex, `null`
+until the signer records them) and `applied` (fiber answered the submission `Applied` or `AlreadyApplied`). The list is in
+the order claimed, and the field is absent until the first.
 
-`pins` holds four values from the registration, `fundedShannons` (base 10), `localReservedCkbShannons` (a map from each
-lock layout, `legacy` and `fullPaymentHash`, to the reserve computed under it in base 10, exactly those two keys),
+`pins` holds four values from the registration, `fundedShannons` and `localReservedCkbShannons` (base 10),
 `localCloseScript` (the script's molecule bytes, hex) and `udtTypeScript` (always `null`); four terms only the host
 pins, `liquidCapacityShannons`, `commitmentFeeRate`, `remoteReservedCkbShannons`, those three in base 10, and
-`remoteCloseScript` (the peer's close script, its molecule bytes, hex); and six more that are
-absent until the host or the first message stating them sets them: `fundingOutPoint` (`<tx hash hex>:<index>`),
-`fundingCapacityShannons` and `commitmentDelayEpoch` (base 10), `remoteFundingPubkey` and `remoteTlcBasePubkey` (33
-bytes, hex), and `lockLayout` (`legacy` or `fullPaymentHash`, which picks the reserve). One canonical string per value, so
-a pin is compared by equality ([policy.md](./policy.md)). A pin is never cleared: an absent one reads as not seen yet,
-never as unknown.
+`remoteCloseScript` (the peer's close script, its molecule bytes, hex); and five more that are absent until the host or
+the first message stating them sets them: `fundingOutPoint` (`<tx hash hex>:<index>`), `fundingCapacityShannons` and
+`commitmentDelayEpoch` (base 10), and `remoteFundingPubkey` and `remoteTlcBasePubkey` (33 bytes, hex). One canonical string
+per value, so a pin is compared by equality ([policy.md](./policy.md)). A pin is never cleared: an absent one reads as not
+seen yet, never as unknown.
 
-The record is read strictly, field by field: a counter under an unknown lane, a log entry on a slot the registry
-never served or repeating its first session, a commitment hash under an unknown view, and revocation evidence out of
-ascending version order, repeated, or of the device's own commitment all read as corruption. So do, of the watchtower's
-fields:
+The record is read strictly, field by field: a counter under an unknown lane; a pool that repeats a public nonce, a seed or
+a bound content, or whose `publishedWith` names a content no nonce of the pool is bound to; a commitment hash under an
+unknown view; and revocation evidence out of ascending version order, repeated, or of the device's own commitment all read
+as corruption. So do, of the watchtower's fields:
 
-- a commitment with `source` and no `settlementWitness`, or the reverse; a `source` that is no commitment lock's cell (a
-  canonical `CellOutput` whose args a commitment lock carries, flagged as a commitment, with no type and no data); and a
-  body its args' layout does not read or whose `blake160` is not the one the args carry;
-- a `previousRemoteCommitment` without a last remote commitment exactly one version above it, or without its cell and
-  body, which it always has;
-- in `watchtowerSpends`: more than 768 entries (`MAX_WATCHTOWER_SPENDS`, [policy.md](./policy.md)); two sharing a request
+- a `source` that is no commitment lock's cell (a canonical `CellOutput` whose args a commitment lock carries, flagged as a
+  commitment, with no type and no data), and a body the settlement reader refuses or whose `blake160` is not the one the
+  args carry;
+- a `previousRemoteCommitment` without a last remote commitment exactly one version above it, or without its cell, body and
+  TLCs, which it always has;
+- in `watchtowerSpends`: more than 765 entries (`MAX_WATCHTOWER_SPENDS`, [policy.md](./policy.md)); two sharing a request
   id, or a view, version and entry; a purpose fiber does not write or a number past the chain; a view in which no
-  commitment was signed; a `tlcEntry` on the settlement purpose, none on a TLC's, or one of another length than an entry
-  of the pinned layout (either layout's before the pin); a remainder that is no commitment lock's cell flagged as settled,
-  with no type and no data; a signature of another length; and `applied` on a spend with no signature, since fiber applies
-  only a signature the device recorded before submitting it.
+  commitment was signed; a `tlcEntry` on the settlement purpose, none on a TLC's, or one of another length than an entry;
+  a `templateHash` of another length than 32 bytes; a remainder that is no commitment lock's cell flagged as settled, with
+  no type and no data; a payout with a type or data; a signature of another length; and `applied` on a spend with no
+  signature, since fiber applies only a signature the device recorded before submitting it.
 
 A view's snapshot holds:
 
-| Field              | What it holds                                                                                                                                                                                          |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `exposureShannons` | What that message's witness paid the device, reserve included, integer shannons in base 10                                                                                                             |
-| `tlcs`             | The TLCs that message listed: direction, hash algorithm, `boundPaymentHash` (20 bytes), `fullPaymentHash` (all 32 under the full-hash layout, `null` under `legacy`), amount, expiry in seconds; no id |
-| `chargedShannons`  | Per `<boundHash>`, what offered TLCs that left the view took with them                                                                                                                                 |
-| `creditedShannons` | Per `<boundHash>`, what received TLCs of a released invoice had to pay the view                                                                                                                        |
+| Field              | What it holds                                                                                                                                        |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `exposureShannons` | What that message's witness paid the device, reserve included, integer shannons in base 10                                                           |
+| `tlcs`             | The TLCs that message listed: direction, hash algorithm, `boundPaymentHash` (20 bytes), `fullPaymentHash` (all 32), amount, expiry in seconds; no id |
+| `chargedShannons`  | Per `<boundHash>`, what offered TLCs that left the view took with them                                                                               |
+| `creditedShannons` | Per `<boundHash>`, what received TLCs of a released invoice had to pay the view                                                                      |
 
 Two fields carry more than their name suggests, and [policy.md](./policy.md) is where the reasoning lives:
 
-- `signedSessions` stores a commitment to the whole triple a signature answers (the ordered key list, the aggregated nonce
-  and the message), not to the message alone. Storing only the message would let a node re-ask one slot under three
-  aggregated nonces of its choosing and recover the funding key. `nonceReuse` holds at most one more per slot, for the
-  same reason: a third session solves for the key.
+- `boundContent` is a hash of the whole request a nonce signs, the plaintext, the binding, the slot, the ordered key list
+  and the aggregated nonce, not of the message alone. A nonce bound to the message alone would let a node re-ask it under
+  aggregated nonces of its choosing, each one more equation in the same secret nonce and funding key.
 - `exposureShannons` is fiber's settlement amount plus the device's reserve, not the raw balance: it drops the moment an
   offered TLC is committed, which is while the device can still refuse, rather than later when the TLC settles. With the
   reserve in it, a view opens at the funded amount. It is kept per view because the two commitments do not list the same
   TLCs at the same time.
 
-Two rules keep the sign-once registry trustworthy:
+Two rules keep the record trustworthy:
 
 - **Corruption throws; it never reads as absence.** A record or an alias that fails to parse or fails its shape guard raises a
-  `TypeError` naming the key. Reading it as "no record" would re-register the channel with empty sign-once slots, and a slot
-  that reopens turns a legitimate refusal into a second signature over the same nonce. An alias resolving to an index that
-  holds no record throws for the same reason, rather than reading as a channel the device never knew.
-- **The record carries a format version.** A future format change migrates old records rather than rejecting them, for the same
-  reason: a rejected record is a lost registry. Unknown extra fields are tolerated on read; a version from the future is not.
+  `TypeError` naming the key. Reading it as "no record" would forget what the record refuses: a channel registered again
+  would start its views at the funded amount and its lanes at nothing, and a payment record read as absent would forget its
+  charges. An alias resolving to an index that holds no record throws for the same reason, rather than reading as a channel
+  the device never knew.
+- **The record carries a format version, and none other is read.** A channel record of any version but 2 throws a
+  `ChannelPolicyRecordVersionError`, a `TypeError` carrying the index and the version, before its shape is read, and no
+  format is migrated. A version that is no positive integer reads as corruption. Unknown extra fields are tolerated on read.
 
 ## The payment records
 
@@ -159,8 +168,8 @@ invoice holds the full payment hash, `amountShannons` (above zero), `hashAlgorit
 `channelIndexes`. `invoiceIndex` is the index `k` the invoice's preimage derives from ([derivation.md](./derivation.md)):
 the preimage is derived again when it is released, never stored, so no record in the storage holds a secret. Both are device-wide because
 the node, not the device, picks the channel a payment uses, and both carry `version` (`PAYMENT_RECORD_VERSION`), as the
-channel record does. Until the SDK's first release every format changes in place without bumping its version; from then
-on a change is a new version and a migration.
+channel record does. Until the SDK's first release a format changes in place, or under a version that refuses the one
+before, as the channel record's does; from then on a change is a new version and a migration.
 
 A hold invoice record has one optional field more, `cancelled`, present only as `true`: the device marked the invoice
 cancelled, before it asked the node to cancel it, and its preimage is never released from then on ([policy.md](./policy.md),
@@ -183,16 +192,20 @@ Nothing here is ever deleted, so it is worth stating what that costs. An alias i
 64-character channel id, and an index), and a channel has at most the two names fiber gives it, so every channel the device
 ever opened costs under 200 bytes of names for good: a thousand channels is under 200 KB.
 
-The registry inside the record is the half that grows without a bound, at about 85 bytes per slot ever served, in a value
-re-serialized on every claim. The revocation evidence grows beside it, one entry of about 170 bytes per update of the
-channel (every received revocation adds one), and under `allow` the reuse log adds about 170 bytes per slot that served a
-second session. A channel a thousand updates deep therefore rewrites a record of about 300 KB on each signature, and that
-write amplification, not the alias map, is the cost to watch on a device. The commitments stay three, the last of each
-view and the remote one before it, whatever the channel's depth; each costs about 600 bytes with no TLC and about 200 more
-per TLC its settlement body lists, so three at fiber's 255 TLCs are about 150 KB.
+The nonce pool inside the record is the half that grows without a bound, in a value re-serialized on every claim. A
+nonce is about 265 bytes until it is bound and about 390 once it is: the opening stores 67, some 18 KB, and every
+signature binds one and, but for the close, publishes one more, so the pool keeps the node's batch at its size and grows
+by one bound nonce per signature. A view's last commitment asked again under another nonce is one more signature over
+the same state, so the gate takes at most 8 of those per view and version ([policy.md](./policy.md)), some 5 KB per
+commitment. The revocation evidence grows beside it, one entry of about 170 bytes per update of the channel (every
+received revocation adds one). An update signs four times, two commitments and two revocations, so a channel a thousand
+updates deep rewrites a record of about 1.7 MB on each signature, and that write amplification, not the alias map, is
+the cost to watch on a device. The commitments stay three, the last of each view and the remote one before it, whatever
+the channel's depth; each costs about 600 bytes with no TLC and about 200 more per TLC its settlement body lists, so
+three at fiber's 254 TLCs are about 150 KB.
 
-The watchtower's spends are bounded rather than kept: a spend is about 1 KB, and a claim drops those of commitments no
-longer registered, so the list holds at most one spend per TLC and one per balance of three commitments, 768 at the most
+The watchtower's spends are bounded rather than kept: a spend is about 1.2 KB, and a claim drops those of commitments no
+longer registered, so the list holds at most one spend per TLC and one per balance of three commitments, 765 at the most
 and a handful in practice, since a channel is force-closed once.
 
 The views grow the same way, more slowly: each keeps one entry of about 60 bytes per payment hash it has ever charged or
@@ -200,12 +213,12 @@ credited, so the record also carries every payment that ever crossed the channel
 one exists per payment and per invoice the device ever made, so ten thousand of them is about 2 MB, read only when a
 commitment names their hash.
 
-None of the rest is pruned, and the reason is the same for all of it: the device never learns from a source it trusts
-that a channel is finished, since closure is node-supplied state, and deleting on it would hand the node a way to clear
-the names and slots that refuse it. Pruning the registry is additionally bounded by what would still be safe without it,
-the lanes, and it would cost the idempotent replay of an old request ([policy.md](./policy.md)). The watchtower's spends
-are pruned on the device's own record, the commitments it signed, never on what the node states, and no signature's
-safety rests on them.
+None of the rest is pruned. The device never learns from a source it trusts that a channel is finished, since closure is
+node-supplied state, and deleting a name or an intent on it would hand the node a way to clear what refuses it. A bound
+nonce is another case: one the pool no longer holds is refused like one never published, and its seed goes with it, so
+pruning it would never let it sign again; it would only turn the repeat of its request, answered byte for byte from the
+bound nonce ([policy.md](./policy.md)), into a refusal. The watchtower's spends are pruned on the device's own record, the commitments it signed, never
+on what the node states, and no signature's safety rests on them.
 
 ## The facade's records
 
@@ -267,11 +280,12 @@ an intent or an invoice, because the balance rule reads records several channels
 two channels draw on one budget at once, and a revocation landing between a commitment's decision and its claim could fail
 the claim after its channel was filed on a payment record.
 
-This is what makes the sign-once registry hold under concurrent sign requests. Without it, two requests for the same slot both
-read the record before either writes, and the second write drops the first one's claim on the slot: exactly the double signature
-the registry exists to prevent. The policy engine must therefore do its read-decide-write inside `updateChannelRecord`, never as
-a separate `getChannelRecord` plus `setChannelRecord`. The updater is synchronous by design: it runs while the key is held, so
-it decides and returns, and anything slower belongs outside the critical section.
+This is what makes the binding of a nonce hold under concurrent sign requests. Without it, two requests naming one nonce
+over different contents both read it unbound before either writes, and the second write drops the first one's binding:
+exactly the two contents under one nonce the binding exists to prevent. The policy engine must therefore do its
+read-decide-write inside `updateChannelRecord`, never as a separate `getChannelRecord` plus `setChannelRecord`. The updater
+is synchronous by design: it runs while the key is held, so it decides and returns, and anything slower belongs outside the
+critical section.
 
 Refusals throw out of the updater before the write, which leaves the stored record untouched and the key immediately usable by
 the next operation. So does a decision that changes nothing: an updater that hands back the record it was given skips the
@@ -285,16 +299,20 @@ host must give the SDK a single instance, or keep its storage private to one.
 ## Recovery
 
 From the mnemonic alone the host re-derives the master seed, and the SDK re-derives every channel key (see
-[derivation.md](./derivation.md)). What does not come back is the record: counters, the sign-once registry, the evidence and
-the view snapshots all start empty, and so do the intents and the invoices. So does the pending opening: an opening the
+[derivation.md](./derivation.md)). What does not come back is the record: counters, the nonce pool, the evidence and the
+view snapshots all start empty, and so do the intents and the invoices. So does the pending opening: an opening the
 node still holds for the tenant then refuses the fresh one, asked under another index, until fiber aborts it unfunded
 ([sdk.md](./sdk.md)). So do the commitments a watchtower spend starts
-from: a device whose storage is gone signs none ([policy.md](./policy.md)). Losing the storage is therefore not losing
-funds, with one exception: a payment held on a hold invoice and not yet settled needs the invoice's index to derive its
-preimage, and the index is in the record. The storage holds no secret, and the index is recoverable in principle: it is
-the device's clock in milliseconds a moment before the node wrote the invoice's timestamp ([sdk.md](./sdk.md)), so the
-timestamp bounds the search. The SDK does not search for it today; a held payment whose index is lost times out and goes
-back to the payer.
+from: a device whose storage is gone signs none ([policy.md](./policy.md)).
+
+The nonces are the part no seed brings back: each was generated from a random seed the storage alone kept, so a channel
+whose record is gone has no nonce the node can name, and the device signs nothing more on it, its cooperative close
+included. Such a channel ends in a force close, its funds in the commitment lock's cell under keys the master seed
+re-derives. Losing the storage is therefore not losing funds, with one exception: a payment held on a hold invoice and not
+yet settled needs the invoice's index to derive its preimage, and the index is in the record. The storage holds no secret
+on its own, and the index is recoverable in principle: it is the device's clock in milliseconds a moment before the node
+wrote the invoice's timestamp ([sdk.md](./sdk.md)), so the timestamp bounds the search. The SDK does not search for it; a
+held payment whose index is lost times out and goes back to the payer.
 
 A payment sent and still in flight at a wipe loses its intent and its watch with the rest, so no event reports how it
 ends; the node's `get_payment` still holds it. A `transfer` of the same invoice then records a fresh intent and watches
@@ -302,22 +320,16 @@ the hash again, and while the node's session has not failed fiber refuses the se
 facade answers `payment_in_flight` and then follows to its end like any other ([sdk.md](./sdk.md)). Nothing of the
 payment is signed again: after a wipe every channel reads as unregistered (below).
 
-**Rebuilding that state is not something the SDK does today.** What a restore would have to rebuild before anything else is
-the alias map: which channel index each of the node's channels belongs to. `ISignerStorage` is `get` and `set` with no
-enumeration, so that mapping cannot be read back from the storage itself, and while it is missing every channel the node
-holds reads as unregistered. That is where a reinstalled device stands, and it is the safe side to fail on: it refuses
-everything rather than signing under an empty registry.
-
-The reason it stays open is that whatever rebuilds the map still owes an answer for the sign-once registry, which cannot come
-back with it. A record rebuilt from what the node reports takes its counters from a number the node chooses, and a node
-reporting one below the truth gets a slot served twice under a session of its choosing, which is the condition that recovers
-the funding key ([policy.md](./policy.md)). Once the storage is gone the device holds nothing of its own to check that number
-against. Until that is settled, re-registering a channel this device has already signed for is a decision the host takes on
-its own: `registerChannel` will build a record with an empty registry, and every check downstream trusts it.
+**The SDK rebuilds none of that state.** What a restore would have to rebuild before anything else is the alias map: which
+channel index each of the node's channels belongs to. `ISignerStorage` is `get` and `set` with no enumeration, so that
+mapping cannot be read back from the storage itself, and while it is missing every channel the node holds reads as
+unregistered. That is where a reinstalled device stands, and it is the safe side to fail on: it refuses everything. A
+channel registered again after a wipe stays on that side, since its record starts with an empty pool and every request
+names a nonce the device never published.
 
 **A storage that comes back older is not the safe side.** Coming back empty is: every channel reads as unregistered and
-nothing is signed. Coming back with an earlier state and its aliases intact is not: the registry then reads slots it has
-already served as free, and the next request for one signs a second message under the same deterministic nonce, the
-condition that recovers the funding key ([policy.md](./policy.md)). So the storage never goes back, whatever it is built on: a
-file or an IndexedDB database restored from a backup, or an app's data restored by the OS's own backup, is exactly an older
-state, and the host keeps the storage out of those backups or never restores one over a live device.
+nothing is signed. Coming back with an earlier state and its aliases intact is not: the pool then reads nonces it has
+already bound as free, and the next request naming one signs a second content under the same secret nonce, the condition
+that leaks the funding key ([policy.md](./policy.md)). So the storage never goes back, whatever it is built on: a file or an
+IndexedDB database restored from a backup, or an app's data restored by the OS's own backup, is exactly an older state, and
+the host keeps the storage out of those backups or never restores one over a live device.

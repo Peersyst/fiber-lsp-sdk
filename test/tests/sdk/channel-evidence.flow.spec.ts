@@ -15,7 +15,7 @@ import type { InMemoryTenantNode, TenantNodeForceClose, TenantNodePayment } from
 
 const vectors = loadSigningVectors();
 
-const APPROVED: PolicyEngineOptions = { nonceReuse: "allow", watchtower: watchtowerApprovalOf(vectors) };
+const APPROVED: PolicyEngineOptions = { watchtower: watchtowerApprovalOf(vectors) };
 
 // The funding keys as a received revocation aggregates them, the device's first.
 const REVOCATION_KEY = keyAggExport(
@@ -30,10 +30,10 @@ const RECEIVED: TenantNodePayment = {
 };
 
 const PREIMAGE = "9c4e2a7b1d3f5e8a0c6b4d2f1e3a5c7b9d0e2f4a6c8b1d3e5f7a9c0b2d4e6f81";
-// Under PREIMAGE's sha256, which the node learns as the payee.
+// Under PREIMAGE's sha256, which the node learns as the payee; above the 61 CKB and fee buffer a payout funds itself with.
 const INBOUND: TenantNodePayment = {
     paymentHash: "32df43e34e9725d638e55b4e2555daf427e0bf85db599dcae76e0b35bfdb6fcc",
-    amountShannons: "2250000000",
+    amountShannons: "7500000000",
     hashAlgorithm: "sha256",
     expiryMs: "1760608800000",
 };
@@ -45,11 +45,10 @@ const OUTBOUND: TenantNodePayment = {
 };
 const OUTBOUND_BUDGET = "1600000000";
 
-// The node's lock is the destination the host approves; the chain's median time is past the outbound TLC's expiry only.
+// The chain's median time is past the outbound TLC's expiry only.
 const FORCE_CLOSE: TenantNodeForceClose = {
     fundingCellDeps: vectors.watchtower.funding_cell_deps.map(toCkbCellDep),
     settlementCellDeps: vectors.watchtower.settlement_cell_deps.map(toCkbCellDep),
-    nodeLock: watchtowerApprovalOf(vectors).destination,
     medianTimeMs: "1760600000000",
     preimages: [PREIMAGE],
     commitmentsBack: 0,
@@ -62,7 +61,7 @@ function device(node: InMemoryTenantNode, storage: InMemorySignerStorage): Tenan
 async function opened(): Promise<TenantFlow> {
     const node = tenantNode();
     const h = { node, device: device(node, new InMemorySignerStorage()) };
-    await openChannel(h, "CompleteReceivedCommitment");
+    await openChannel(h);
     await start(h.device);
     await tick(h.device);
     return h;
@@ -126,7 +125,7 @@ describe("the evidence over the tenant node", () => {
         await tick(h.device, 4);
         expect([servedAt(h, 6).label, servedAt(h, 8).label]).toEqual([
             "SendCommitmentSigned Commitment@3",
-            "CompleteReceivedCommitment Commitment@4",
+            "CompleteReceivedCommitment Commitment@3",
         ]);
         const evidence = await readSdkChannelEvidence(h.device.store, CHANNEL_ID);
         expect(evidence).toStrictEqual({
@@ -147,7 +146,7 @@ describe("the evidence over the tenant node", () => {
         async function inFlight(storage: InMemorySignerStorage): Promise<TenantFlow> {
             const node = tenantNode();
             const h = { node, device: device(node, storage) };
-            await openChannel(h, "CompleteReceivedCommitment");
+            await openChannel(h);
             await start(h.device);
             await tick(h.device);
             h.node.receivePayment(INBOUND);
@@ -161,7 +160,7 @@ describe("the evidence over the tenant node", () => {
         function commitmentsOf(h: TenantFlow): SdkChannelEvidence["commitments"] {
             expect([servedAt(h, 6).label, servedAt(h, 8).label]).toEqual([
                 "SendCommitmentSigned Commitment@3",
-                "CompleteReceivedCommitment Commitment@4",
+                "CompleteReceivedCommitment Commitment@3",
             ]);
             return {
                 local: { commitmentNumber: 3, txHash: `0x${servedAt(h, 8).message}` },
@@ -169,14 +168,14 @@ describe("the evidence over the tenant node", () => {
             };
         }
 
-        it("keeps every spend the watchtower took, in the order the device claimed them", async () => {
+        it("keeps every spend the watchtower took, in the order the device claimed them, and not the timeout it refused", async () => {
             const h = await inFlight(new InMemorySignerStorage());
             h.node.forceClose("local", FORCE_CLOSE);
             await tick(h.device, 4);
-            expect(h.node.watchtowerServed.map(({ unlock }) => unlock)).toEqual([
-                "outbound TLC by timeout",
-                "inbound TLC by preimage",
-                "settlement",
+            expect(h.node.watchtowerServed.map(({ unlock, answers }) => `${unlock} ${answers.join("+") || "unanswered"}`)).toEqual([
+                "inbound TLC by preimage Applied",
+                "settlement Applied",
+                "outbound TLC by timeout unanswered",
             ]);
             const evidence = await readSdkChannelEvidence(h.device.store, CHANNEL_ID);
             expect(evidence).toStrictEqual({
@@ -185,10 +184,9 @@ describe("the evidence over the tenant node", () => {
                     { version: 2, forRemote: true, signature: SIGNATURE },
                 ],
                 commitments: commitmentsOf(h),
-                watchtowerSignatures: watchtowerSignaturesOf(h, [true, true, true]),
+                watchtowerSignatures: watchtowerSignaturesOf(h, [true, true]),
             });
             expect(evidence.watchtowerSignatures.map(({ purpose }) => purpose)).toEqual([
-                { kind: "tlc", commitmentNumber: 3 },
                 { kind: "tlc", commitmentNumber: 2 },
                 { kind: "settlement" },
             ]);
@@ -210,7 +208,7 @@ describe("the evidence over the tenant node", () => {
             expect(await readSdkChannelEvidence(restarted.device.store, CHANNEL_ID)).toStrictEqual({
                 revocations: crashed.revocations,
                 commitments: commitmentsOf(h),
-                watchtowerSignatures: watchtowerSignaturesOf(h, [true, true, true]),
+                watchtowerSignatures: watchtowerSignaturesOf(h, [true, true]),
             });
         });
     });

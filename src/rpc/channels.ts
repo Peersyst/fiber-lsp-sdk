@@ -1,4 +1,5 @@
 import {
+    CHANNEL_FEATURES_V2,
     COMPRESSED_POINT_LENGTH,
     HASH256_LENGTH,
     PUBLIC_NONCE_LENGTH,
@@ -65,7 +66,10 @@ import type {
     TenantChannelOpeningContext,
     TenantChannelOpeningContextWire,
 } from "./rpc.types";
-import { decodeRpcShannons, encodeRpcShannons } from "./utils";
+import { decodeRpcShannons, encodeRpcShannons, encodeRpcV2Nonces } from "./utils";
+
+// Fiber's `U8Hex`, the width of the features byte.
+const UINT8_MAX = 0xffn;
 
 /**
  * Writes the params of `open_channel_with_external_funding`, leaving the rest to the node's defaults.
@@ -143,7 +147,7 @@ export function encodeOpenTenantChannelParams(params: OpenTenantChannelParams): 
 }
 
 /**
- * Writes the public signer material an open carries: the points bare, the nonces with their prefix.
+ * Writes the public signer material an open carries: the nonce pool first, the points bare, the nonces with their prefix.
  * @param material The material.
  * @returns The wire material.
  */
@@ -152,6 +156,7 @@ function encodeChannelOpenSignerMaterial(material: ChannelOpenSignerMaterial): C
     if (!isPlainObject(material)) throw new TypeError(`${name} must be an object`);
     const { channelAnnouncementNonce } = material;
     return {
+        v2_nonces: encodeRpcV2Nonces(`${name}.v2Nonces`, material.v2Nonces),
         base_public_keys: {
             funding_pubkey: encodeBareHexBytes(`${name}.fundingPubkey`, material.fundingPubkey, COMPRESSED_POINT_LENGTH),
             tlc_base_key: encodeBareHexBytes(`${name}.tlcBaseKey`, material.tlcBaseKey, COMPRESSED_POINT_LENGTH),
@@ -333,10 +338,17 @@ function readListedChannelId(at: WireFieldReader<RpcChannelWire>): string {
  */
 function decodeRpcChannel(field: WireField): RpcChannel {
     const at = readObject<RpcChannelWire>(field);
+    const channelId = requireHexBytes(at("channel_id"), HASH256_LENGTH);
+    const peerPubkey = decodeBareHexBytes(at("pubkey"), COMPRESSED_POINT_LENGTH);
+    const fundingUdtTypeScript = decodeScriptOrNull(at("funding_udt_type_script"));
+    const features = at("channel_features");
+    if (decodeUintHex(features, UINT8_MAX) !== BigInt(CHANNEL_FEATURES_V2)) {
+        malformedWireField(features, "must be 0x1, fiber's V2 features");
+    }
     return {
-        channelId: requireHexBytes(at("channel_id"), HASH256_LENGTH),
-        peerPubkey: decodeBareHexBytes(at("pubkey"), COMPRESSED_POINT_LENGTH),
-        fundingUdtTypeScript: decodeScriptOrNull(at("funding_udt_type_script")),
+        channelId,
+        peerPubkey,
+        fundingUdtTypeScript,
         state: decodeRpcChannelState(at("state")),
         localBalanceShannons: decodeRpcShannons(at("local_balance")),
         remoteBalanceShannons: decodeRpcShannons(at("remote_balance")),

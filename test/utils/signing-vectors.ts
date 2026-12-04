@@ -12,7 +12,7 @@ import {
 } from "../../src/common";
 import { moleculeCellOutput, readCommitmentLockVersion } from "../../src/digest";
 import type { SignedCommitmentRecord, WatchtowerApproval, WatchtowerKeyPurpose } from "../../src/policy";
-import { CHANNEL_SIGNING_TRANSITIONS, type ChannelSigningTransition } from "../../src/protocol";
+import { CHANNEL_NONCE_PURPOSES, CHANNEL_SIGNING_TRANSITIONS, type ChannelSigningTransition } from "../../src/protocol";
 import type { WireField } from "../../src/wire";
 import { decodeCellDep, decodeScript } from "../../src/wire";
 import { toTransaction } from "./digest-inputs";
@@ -33,7 +33,6 @@ export type SigningPeerVector = { seed: string; funding_pubkey: string; tlc_base
 export type SigningChannelVector = {
     channel_id: string;
     funding_out_point: OutPointVector;
-    lock_layout: string;
     commitment_lock: ScriptVector;
     funding_lock_cell_deps_count: number;
     delay_epoch: string;
@@ -52,21 +51,40 @@ export type SigningChannelVector = {
 
 export type SigningResultVector = { channel_id: string; status: Record<string, unknown> };
 
-export type SigningNextMaterialVector = { next_commitment_point: string; next_commitment_nonce: string; next_revocation_nonce: string };
+// A fresh nonce of the device's pool, with the fixed seed the harness draws it from in place of the random one a device draws.
+export type SigningPoolNonceVector = { seed: string; public_nonce: string };
+
+export type SigningCommitmentPointVector = { commitment_number: number; point: string };
+
+export type SigningNextMaterialVector = { v2_nonces: SigningPoolNonceVector[]; commitment_points: SigningCommitmentPointVector[] };
 
 export type SigningExpectedVector = {
     key_order: [SigningKeyRole, SigningKeyRole];
     message: string;
+    // The pool seed of the binding's nonce: `public_nonce` is the one BIP-327 builds from it and the funding key.
+    nonce_seed: string;
     public_nonce: string;
     partial_signature: string;
+    // Fiber's `content_hash` of the request, and the bytes it hashes after its salt.
+    content_hash: string;
+    content_preimage: string;
     next_material: SigningNextMaterialVector | null;
     signature: string | null;
 };
+
+export type SigningNoncePurposeVector = keyof typeof CHANNEL_NONCE_PURPOSES;
+
+// The request's V2 nonce binding and slot, read out of the raw status it is served in.
+export type SigningBindingVector = { channel_id: string; owner: string; public_nonce: string };
+
+export type SigningSlotVector = { purpose: SigningNoncePurposeVector; commitment_number: string };
 
 export type SigningCaseVector = {
     name: string;
     transition: ChannelSigningTransition;
     result: SigningResultVector;
+    binding: SigningBindingVector;
+    slot: SigningSlotVector;
     expected: SigningExpectedVector;
 };
 
@@ -107,11 +125,24 @@ export type SigningWatchtowerCommitmentVector = {
     settlement_witness: string;
 };
 
-export type SigningWatchtowerSpendVector = {
-    name: string;
-    key_purpose: OnchainKeyPurposeJson;
-    transaction: CkbTransactionJson;
+export type SigningWatchtowerWalletCellVector = { out_point: CkbOutPointJson; output: CkbCellOutputJson };
+
+// The status the node serves a spend's template in, raw, and the members of it the specs read.
+export type SigningWatchtowerRequestVector = {
+    status: Record<string, unknown>;
     request_id: string;
+    key_purpose: OnchainKeyPurposeJson;
+    template: CkbTransactionJson;
+    expires_at_ms: string;
+    required_expiry_since: string | null;
+};
+
+export type SigningWatchtowerSpendVector = SigningWatchtowerRequestVector & {
+    name: string;
+    // The template as the device funds it: the payout to its destination less the fee, and the wallet cell a timeout adds.
+    transaction: CkbTransactionJson;
+    wallet_cell: SigningWatchtowerWalletCellVector | null;
+    fee: string;
     message: string;
     tx_hash: string;
     released_shannons: string;
@@ -129,13 +160,11 @@ export type SigningWatchtowerViewVector = {
     peer_spends: SigningWatchtowerPeerSpendVector[];
 };
 
-export type SigningWatchtowerVariantVector = {
+export type SigningWatchtowerVariantVector = SigningWatchtowerRequestVector & {
     name: string;
     view_for_remote: boolean;
     spend: string;
     transaction: CkbTransactionJson;
-    key_purpose: OnchainKeyPurposeJson;
-    request_id: string;
     fiber_error: string;
 };
 
@@ -144,6 +173,7 @@ export type SigningWatchtowerVector = {
     settlement_cell_deps: CkbCellDepJson[];
     destination: CkbScriptJson;
     max_fee: string;
+    fee_rate: string;
     tlcs: TlcVector[];
     views: SigningWatchtowerViewVector[];
     variants: SigningWatchtowerVariantVector[];
@@ -183,7 +213,6 @@ function asChannel(value: unknown, path: string): SigningChannelVector {
         tlcs: asList(record.tlcs, `${path}.tlcs`, asTlc),
         ...asStringFields(record, path, [
             "channel_id",
-            "lock_layout",
             "delay_epoch",
             "commitment_fee_rate",
             "to_local",
@@ -205,11 +234,46 @@ function asExpected(value: unknown, path: string): SigningExpectedVector {
     }
     return {
         key_order: [first, second],
-        next_material: asNullable(record.next_material, `${path}.next_material`, (material, at) =>
-            asStringFields(material, at, ["next_commitment_point", "next_commitment_nonce", "next_revocation_nonce"] as const),
-        ),
+        next_material: asNullable(record.next_material, `${path}.next_material`, (material, at) => {
+            const fields = asRecord(material, at);
+            return {
+                v2_nonces: asList(fields.v2_nonces, `${at}.v2_nonces`, (nonce, nonceAt) =>
+                    asStringFields(nonce, nonceAt, ["seed", "public_nonce"] as const),
+                ),
+                commitment_points: asList(fields.commitment_points, `${at}.commitment_points`, (point, pointAt) => {
+                    const entry = asRecord(point, pointAt);
+                    return {
+                        commitment_number: asNumber(entry.commitment_number, `${pointAt}.commitment_number`),
+                        point: asString(entry.point, `${pointAt}.point`),
+                    };
+                }),
+            };
+        }),
         signature: asNullable(record.signature, `${path}.signature`, asString),
-        ...asStringFields(record, path, ["message", "public_nonce", "partial_signature"] as const),
+        ...asStringFields(record, path, [
+            "message",
+            "nonce_seed",
+            "public_nonce",
+            "partial_signature",
+            "content_hash",
+            "content_preimage",
+        ] as const),
+    };
+}
+
+function asBinding(result: SigningResultVector, path: string): Pick<SigningCaseVector, "binding" | "slot"> {
+    const content = asRecord(result.status.content, `${path}.status.content`);
+    const slot = asRecord(content.slot, `${path}.status.content.slot`);
+    return {
+        binding: asStringFields(content.v2, `${path}.status.content.v2`, ["channel_id", "owner", "public_nonce"] as const),
+        slot: {
+            purpose: asOneOf(
+                slot.purpose,
+                `${path}.status.content.slot.purpose`,
+                Object.keys(CHANNEL_NONCE_PURPOSES) as SigningNoncePurposeVector[],
+            ),
+            commitment_number: asString(slot.commitment_number, `${path}.status.content.slot.commitment_number`),
+        },
     };
 }
 
@@ -246,16 +310,18 @@ function asCkbTransaction(value: unknown, path: string): CkbTransactionJson {
                 previous_output: asCkbOutPoint(fields.previous_output, `${at}.previous_output`),
             };
         }),
-        outputs: asList(record.outputs, `${path}.outputs`, (output, at) => {
-            const fields = asRecord(output, at);
-            return {
-                capacity: asString(fields.capacity, `${at}.capacity`),
-                lock: asCkbScript(fields.lock, `${at}.lock`),
-                type: asNullable(fields.type, `${at}.type`, asCkbScript),
-            };
-        }),
+        outputs: asList(record.outputs, `${path}.outputs`, asCkbCellOutput),
         outputs_data: asList(record.outputs_data, `${path}.outputs_data`, asString),
         witnesses: asList(record.witnesses, `${path}.witnesses`, asString),
+    };
+}
+
+function asCkbCellOutput(value: unknown, path: string): CkbCellOutputJson {
+    const fields = asRecord(value, path);
+    return {
+        capacity: asString(fields.capacity, `${path}.capacity`),
+        lock: asCkbScript(fields.lock, `${path}.lock`),
+        type: asNullable(fields.type, `${path}.type`, asCkbScript),
     };
 }
 
@@ -269,13 +335,29 @@ function asOnchainKeyPurpose(value: unknown, path: string): OnchainKeyPurposeJso
     return { type, commitment_number: asString(record.commitment_number, `${path}.commitment_number`) };
 }
 
+function asWatchtowerRequest(value: unknown, path: string): SigningWatchtowerRequestVector {
+    const status = asRecord(value, path);
+    if (status.type !== "ExternalFundingRequired") throw new Error(`${path}.type must be ExternalFundingRequired`);
+    const content = asRecord(status.content, `${path}.content`);
+    return {
+        status,
+        request_id: asString(status.request_id, `${path}.request_id`),
+        key_purpose: asOnchainKeyPurpose(content.key_purpose, `${path}.content.key_purpose`),
+        template: asCkbTransaction(content.transaction, `${path}.content.transaction`),
+        expires_at_ms: asString(status.expires_at_ms, `${path}.expires_at_ms`),
+        // Fiber leaves the member out when there is none.
+        required_expiry_since:
+            status.required_expiry_since === undefined ? null : asString(status.required_expiry_since, `${path}.required_expiry_since`),
+    };
+}
+
 function asWatchtower(value: unknown, path: string): SigningWatchtowerVector {
     const record = asRecord(value, path);
     return {
         funding_cell_deps: asList(record.funding_cell_deps, `${path}.funding_cell_deps`, asCkbCellDep),
         settlement_cell_deps: asList(record.settlement_cell_deps, `${path}.settlement_cell_deps`, asCkbCellDep),
         destination: asCkbScript(record.destination, `${path}.destination`),
-        max_fee: asString(record.max_fee, `${path}.max_fee`),
+        ...asStringFields(record, path, ["max_fee", "fee_rate"] as const),
         tlcs: asList(record.tlcs, `${path}.tlcs`, asTlc),
         views: asList(record.views, `${path}.views`, (view, at) => {
             const fields = asRecord(view, at);
@@ -288,12 +370,24 @@ function asWatchtower(value: unknown, path: string): SigningWatchtowerVector {
                 },
                 spends: asList(fields.spends, `${at}.spends`, (spend, spendPath) => {
                     const spendFields = asRecord(spend, spendPath);
+                    const request = asWatchtowerRequest(spendFields.status, `${spendPath}.status`);
+                    const keyPurpose = asOnchainKeyPurpose(spendFields.key_purpose, `${spendPath}.key_purpose`);
+                    if (JSON.stringify(keyPurpose) !== JSON.stringify(request.key_purpose)) {
+                        throw new Error(`${spendPath}.key_purpose is not its status's`);
+                    }
                     return {
-                        key_purpose: asOnchainKeyPurpose(spendFields.key_purpose, `${spendPath}.key_purpose`),
+                        ...request,
                         transaction: asCkbTransaction(spendFields.transaction, `${spendPath}.transaction`),
+                        wallet_cell: asNullable(spendFields.wallet_cell, `${spendPath}.wallet_cell`, (cell, cellPath) => {
+                            const cellFields = asRecord(cell, cellPath);
+                            return {
+                                out_point: asCkbOutPoint(cellFields.out_point, `${cellPath}.out_point`),
+                                output: asCkbCellOutput(cellFields.output, `${cellPath}.output`),
+                            };
+                        }),
                         ...asStringFields(spendFields, spendPath, [
                             "name",
-                            "request_id",
+                            "fee",
                             "message",
                             "tx_hash",
                             "released_shannons",
@@ -314,10 +408,10 @@ function asWatchtower(value: unknown, path: string): SigningWatchtowerVector {
         variants: asList(record.variants, `${path}.variants`, (variant, at) => {
             const fields = asRecord(variant, at);
             return {
+                ...asWatchtowerRequest(fields.status, `${at}.status`),
                 view_for_remote: asBoolean(fields.view_for_remote, `${at}.view_for_remote`),
                 transaction: asCkbTransaction(fields.transaction, `${at}.transaction`),
-                key_purpose: asOnchainKeyPurpose(fields.key_purpose, `${at}.key_purpose`),
-                ...asStringFields(fields, at, ["name", "spend", "request_id", "fiber_error"] as const),
+                ...asStringFields(fields, at, ["name", "spend", "fiber_error"] as const),
             };
         }),
     };
@@ -336,10 +430,12 @@ export function parseSigningVectors(value: unknown): SigningVectors {
         channel: asChannel(root.channel, "channel"),
         cases: asList(root.cases, "cases", (entry, path) => {
             const record = asRecord(entry, path);
+            const result = asResult(record.result, `${path}.result`);
             return {
                 name: asString(record.name, `${path}.name`),
                 transition: asOneOf(record.transition, `${path}.transition`, CHANNEL_SIGNING_TRANSITIONS),
-                result: asResult(record.result, `${path}.result`),
+                result,
+                ...asBinding(result, `${path}.result`),
                 expected: asExpected(record.expected, `${path}.expected`),
             };
         }),
@@ -399,17 +495,8 @@ export function watchtowerVariantOf(vectors: SigningVectors, name: string): Sign
 }
 
 // A fresh copy, at the rpc client's path.
-export function watchtowerStatusField(entry: {
-    request_id: string;
-    key_purpose: OnchainKeyPurposeJson;
-    transaction: CkbTransactionJson;
-}): WireField {
-    const status = {
-        type: "SignatureRequired",
-        request_id: entry.request_id,
-        content: { key_purpose: entry.key_purpose, transaction: entry.transaction },
-    };
-    return { value: structuredClone(status), path: STATUS_PATH };
+export function watchtowerStatusField(entry: { status: Record<string, unknown> }): WireField {
+    return { value: structuredClone(entry.status), path: STATUS_PATH };
 }
 
 export function toCkbScript(json: CkbScriptJson): Script {

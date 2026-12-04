@@ -3,7 +3,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { MAX_AMOUNT_SHANNONS, assertDecimalShannons, assertString, isPlainObject } from "../common";
 import type { DebitIntentErrorCode } from "../policy";
 import { DebitIntentError } from "../policy";
-import { RPC_CALL_FAILED_CODE, RpcError } from "../rpc";
+import { RPC_CALL_FAILED_CODE, RpcError, RpcUnauthorizedError } from "../rpc";
 import {
     DEFAULT_SDK_MAX_FEE_PER_MILLE,
     SDK_ACTOR_REPLY_LOST_ERROR,
@@ -23,6 +23,7 @@ import {
     isFiberRefusalUnderHash,
     pendingSendRecord,
     readSdkClock,
+    sdkUnauthorized,
     settlePaymentRecord,
 } from "./utils";
 
@@ -133,6 +134,8 @@ export function prepareSdkTransfer(
  * @returns The error to throw, the call's own as its cause.
  */
 export function classifySdkPaymentFailure(error: unknown, paymentHashHex: string): SdkError {
+    // A refused token is a refusal: the node ran nothing under it.
+    if (error instanceof RpcUnauthorizedError) return sdkUnauthorized(error);
     if (isFiberRefusalUnderHash(error, SDK_PAYMENT_SESSION_EXISTS_ERRORS, paymentHashHex)) {
         const what = `the node already holds a payment under 0x${paymentHashHex}`;
         return new SdkError("payment_session_exists", describeSdkFailure(what, error), { cause: error });
@@ -250,7 +253,7 @@ function readTransferArguments(encodedInvoice: string, options: SdkTransferOptio
 }
 
 /**
- * Computes fiber's default fee budget for an amount, rounded up as `calculate_fee_with_base` rounds it (`fiber/fee.rs:151-175`).
+ * Computes fiber's default fee budget for an amount, rounded up as `calculate_fee_with_base` rounds it (`fiber/fee.rs:156-180`).
  * @param amountShannons The invoice's amount.
  * @returns The fee budget, in decimal shannons.
  */

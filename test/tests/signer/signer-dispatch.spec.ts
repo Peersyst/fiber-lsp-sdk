@@ -2,22 +2,29 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { Session } from "@scure/btc-signer/musig2.js";
 import type { CellOutput, Script } from "../../../src/common";
 import { blake160, moleculeScript, moleculeScriptOpt, moleculeTable, uint64Le } from "../../../src/common";
-import { deriveChannelKeys, deriveChannelSeed, deriveNonceSeed, deriveTlcKey, pubkeyOf } from "../../../src/derivation";
-import { moleculeCellOutput, readCommitmentLockSettlementHash } from "../../../src/digest";
-import type { ChannelPolicyRecord, ISignerStorage, PolicyEngineOptions } from "../../../src/policy";
-import { CHANNEL_ALIAS_KEY_PREFIX, CHANNEL_RECORD_KEY_PREFIX, PolicyEngine, SignerStore } from "../../../src/policy";
+import { deriveChannelKeys, deriveChannelSeed, deriveTlcKey, pubkeyOf } from "../../../src/derivation";
+import { moleculeCellOutput, readCommitmentLockSettlementHash, tenantTemporaryChannelId } from "../../../src/digest";
+import type { ChannelNonceRecord, ChannelPolicyRecord, ISignerStorage, PolicyEngineOptions } from "../../../src/policy";
+import {
+    CHANNEL_ALIAS_KEY_PREFIX,
+    CHANNEL_RECORD_KEY_PREFIX,
+    ChannelRegistrationError,
+    PolicyEngine,
+    SignerStore,
+} from "../../../src/policy";
 import type { ChannelSigningTransition } from "../../../src/protocol";
+import { CHANNEL_NONCE_PURPOSES, decodeChannelSigningStatus } from "../../../src/protocol";
 import type { DispatchOutcome, SignerDispatchOptions, SignerRefusal, WatchtowerDispatchOutcome } from "../../../src/signer";
-import { SignerDispatch, buildChannelOpenMaterial, getPublicNonce } from "../../../src/signer";
+import { SignerDispatch, buildChannelOpenMaterial, computeSigningMessage, getPublicNonce } from "../../../src/signer";
 import * as musig2Engine from "../../../src/signer/musig2-engine";
 import * as onchainSignature from "../../../src/signer/onchain-signature";
 import type { WireField } from "../../../src/wire";
 import { decodeTransaction } from "../../../src/wire";
-import { NonceCapBypassStorage } from "../../../e2e/agent/src/nonce-cap-bypass";
 import { InMemorySignerStorage } from "../../mocks/policy";
-import { toScript } from "../../utils/digest-inputs";
+import { RandomBytesMock } from "../../mocks/signer";
+import { toScript, toTransaction } from "../../utils/digest-inputs";
 import { asRecord } from "../../utils/json-shape";
-import { resignPeerHalf } from "../../utils/peer-musig";
+import { signPeerHalf } from "../../utils/peer-musig";
 import { WATCHTOWER_VARIANT_REFUSALS } from "../../utils/refusal";
 import type { SigningChannel } from "../../utils/signing-channel";
 import {
@@ -26,10 +33,8 @@ import {
     SIGNING_MILLISECONDS_PER_EPOCH,
     openSigningChannel,
     openWatchtowerChannel,
-    secondSessionStatus,
     signingDeviceKeys,
     signingPeerKeys,
-    stageSecondSession,
 } from "../../utils/signing-channel";
 import type { SigningCaseVector } from "../../utils/signing-vectors";
 import {
@@ -56,6 +61,8 @@ const LOCAL_CLOSE_SCRIPT = toScript(vectors.channel.local_close_script);
 const PEER_CLOSE_SCRIPT = toScript(vectors.channel.remote_close_script);
 const FUNDED = "72000000000";
 const UNKNOWN_CHANNEL_ID = `0x${"2e".repeat(32)}`;
+// A millisecond before the earliest `expires_at_ms` of the vectors' watchtower requests, 1760601800000.
+const BEFORE_EXPIRY_MS = 1_760_601_799_999;
 const TYPE_SCRIPT: Script = { codeHash: new Uint8Array(32).fill(0x91), hashType: "type", args: new Uint8Array(32).fill(0x86) };
 
 const SIGNED: readonly ChannelSigningTransition[] = [
@@ -78,9 +85,26 @@ function mutated(status: WireField, path: string, replacement: unknown): WireFie
     return { value: withField(status.value, path, replacement), path: status.path };
 }
 
-// The status as it now stands, its peer half signed again over it: what a node that changed the request would send.
+// The status as it now stands, its peer half signed again over it under the nonce its binding names: what a node that
+// changed the request would send.
 function resigned(status: WireField, randByte = 0x51): WireField {
-    return resignPeerHalf(status, KEYS, PEER_KEYS.fundingKey, randByte);
+    const request = decodeChannelSigningStatus(status);
+    if (request.kind !== "required") throw new Error("the status asks for no signature");
+    const half = signPeerHalf(
+        PEER_KEYS.fundingKey,
+        {
+            keyAggregation: request.keyAggregation,
+            devicePublicNonce: request.binding.publicNonce,
+            message: computeSigningMessage(request.content),
+        },
+        randByte,
+    );
+    let value = withField(status.value, "content.agg_nonce", `0x${bytesToHex(half.aggNonce)}`);
+    value = withField(value, "session_evidence.peer_public_nonce", `0x${bytesToHex(half.peerPublicNonce)}`);
+    if (request.evidence.peerPartialSignature !== null) {
+        value = withField(value, "session_evidence.peer_partial_signature", `0x${bytesToHex(half.peerPartialSignature)}`);
+    }
+    return { value, path: status.path };
 }
 
 function keyAggContextWire(first: Uint8Array, second: Uint8Array): string {
@@ -96,7 +120,9 @@ function revocationOutputWire(capacityShannons: bigint, lock: Script, type: Scri
 const REVOCATION_CAPACITY = 0x1766444b37n;
 
 function signedOf(outcome: DispatchOutcome): Extract<DispatchOutcome, { kind: "signed" }> {
-    if (outcome.kind !== "signed") throw new Error(`expected a signature, got ${JSON.stringify(outcome)}`);
+    if (outcome.kind === "refused") throw new Error(`expected a signature, got ${outcome.error.code}: ${outcome.error.message}`);
+    if (outcome.kind === "fault") throw new Error("expected a signature, got a fault", { cause: outcome.cause });
+    if (outcome.kind !== "signed") throw new Error(`expected a signature, got ${outcome.kind}`);
     return outcome;
 }
 
@@ -133,18 +159,37 @@ async function updateRecord(channel: SigningChannel, update: (record: ChannelPol
     });
 }
 
+function bindingNonceOf(status: WireField): string {
+    return (status.value as { content: { v2: { public_nonce: string } } }).content.v2.public_nonce.slice(2);
+}
+
 function partialSignatureVerifies(signed: Extract<DispatchOutcome, { kind: "signed" }>, status: WireField): boolean {
     const content = (status.value as { content: { key_agg_ctx: string; agg_nonce: string } }).content;
     const evidence = (status.value as { session_evidence: { peer_public_nonce: string } }).session_evidence;
     const keyAgg = hexToBytes(content.key_agg_ctx.slice(2));
     const keys = [keyAgg.slice(5, 38), keyAgg.slice(38)];
     const deviceIndex = bytesToHex(keys[0] ?? new Uint8Array()) === vectors.device.funding_pubkey ? 0 : 1;
-    const deviceNonce = getPublicNonce(KEYS, signed.slot.commitmentNumber, signed.slot.context);
+    const deviceNonce = hexToBytes(bindingNonceOf(status));
     const peerNonce = hexToBytes(evidence.peer_public_nonce.slice(2));
     const nonces = deviceIndex === 0 ? [deviceNonce, peerNonce] : [peerNonce, deviceNonce];
     const message = hexToBytes(caseOf(signed.transition).expected.message);
     const session = new Session(hexToBytes(content.agg_nonce.slice(2)), keys, message);
     return session.partialSigVerify(signed.partialSignature, nonces, deviceIndex);
+}
+
+// A pool nonce of the device's for the vectors' channel, which the node may name: the seed is fixed, so the nonce is too.
+function poolNonceOf(seedByte: number, publishedWith: string | null = null): ChannelNonceRecord {
+    const seed = new Uint8Array(32).fill(seedByte);
+    return { publicNonce: bytesToHex(getPublicNonce(KEYS, seed)), seed: bytesToHex(seed), boundContent: null, publishedWith };
+}
+
+async function poolNonce(channel: SigningChannel, nonce: ChannelNonceRecord): Promise<void> {
+    await updateRecord(channel, (record) => ({ ...record, nonces: [...record.nonces, nonce] }));
+}
+
+// The status bound to another nonce of the pool, its peer half signed again under it.
+function rebound(status: WireField, nonce: ChannelNonceRecord, randByte = 0x51): WireField {
+    return resigned(mutated(status, "content.v2.public_nonce", `0x${nonce.publicNonce}`), randByte);
 }
 
 describe("constructor", () => {
@@ -158,6 +203,7 @@ describe("constructor", () => {
                     fundingLockCellDepsCount: 2,
                     millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
                     policy,
+                    randomBytes: new RandomBytesMock().randomBytes,
                 }),
         ).toThrow(TypeError);
     });
@@ -173,6 +219,7 @@ describe("constructor", () => {
                     fundingLockCellDepsCount: 2,
                     millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
                     policy,
+                    randomBytes: new RandomBytesMock().randomBytes,
                 }),
         ).toThrow(TypeError);
     });
@@ -187,6 +234,7 @@ describe("constructor", () => {
                     fundingLockCellDepsCount,
                     millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
                     policy,
+                    randomBytes: new RandomBytesMock().randomBytes,
                 }),
         ).not.toThrow();
     });
@@ -202,6 +250,7 @@ describe("constructor", () => {
                     fundingLockCellDepsCount,
                     millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
                     policy,
+                    randomBytes: new RandomBytesMock().randomBytes,
                 }),
         ).toThrow(new RangeError(`fundingLockCellDepsCount must be an integer between 1 and 255, got ${fundingLockCellDepsCount}`));
     });
@@ -216,6 +265,7 @@ describe("constructor", () => {
                     fundingLockCellDepsCount: 2,
                     millisecondsPerEpoch,
                     policy,
+                    randomBytes: new RandomBytesMock().randomBytes,
                 }),
         ).not.toThrow();
     });
@@ -239,6 +289,7 @@ describe("constructor", () => {
             fundingLockCellDepsCount: 2,
             millisecondsPerEpoch,
             policy,
+            randomBytes: new RandomBytesMock().randomBytes,
         };
         expect(() => new SignerDispatch(options as SignerDispatchOptions)).toThrow(
             new RangeError(`millisecondsPerEpoch must be an integer between 1 and 9007199254740991, got ${String(millisecondsPerEpoch)}`),
@@ -252,10 +303,51 @@ describe("constructor", () => {
             commitmentLock: COMMITMENT_LOCK,
             fundingLockCellDepsCount: 2,
             policy,
+            randomBytes: new RandomBytesMock().randomBytes,
         };
         expect(() => new SignerDispatch(options as SignerDispatchOptions)).toThrow(
             new RangeError("millisecondsPerEpoch must be an integer between 1 and 9007199254740991, got undefined"),
         );
+    });
+
+    it.each([undefined, null, new Uint8Array(32), "getRandomValues"])("rejects %p as the source of randomness", (randomBytes) => {
+        const policy = new PolicyEngine(new SignerStore(new InMemorySignerStorage()));
+        const options = {
+            masterSeed: MASTER_SEED,
+            commitmentLock: COMMITMENT_LOCK,
+            fundingLockCellDepsCount: 2,
+            millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
+            policy,
+            randomBytes,
+        };
+        expect(() => new SignerDispatch(options as unknown as SignerDispatchOptions)).toThrow(
+            new TypeError("randomBytes must be a function"),
+        );
+    });
+
+    it("rejects options without a source of randomness", () => {
+        const policy = new PolicyEngine(new SignerStore(new InMemorySignerStorage()));
+        const options: Omit<SignerDispatchOptions, "randomBytes"> = {
+            masterSeed: MASTER_SEED,
+            commitmentLock: COMMITMENT_LOCK,
+            fundingLockCellDepsCount: 2,
+            millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
+            policy,
+        };
+        expect(() => new SignerDispatch(options as SignerDispatchOptions)).toThrow(new TypeError("randomBytes must be a function"));
+    });
+
+    it("draws nothing until a material is built", () => {
+        const source = new RandomBytesMock();
+        new SignerDispatch({
+            masterSeed: MASTER_SEED,
+            commitmentLock: COMMITMENT_LOCK,
+            fundingLockCellDepsCount: 2,
+            millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
+            policy: new PolicyEngine(new SignerStore(new InMemorySignerStorage())),
+            randomBytes: source.randomBytes,
+        });
+        expect(source.draws).toEqual([]);
     });
 
     it("keeps its own copy of the seed, so the host may discard its buffer", async () => {
@@ -267,6 +359,7 @@ describe("constructor", () => {
             fundingLockCellDepsCount: 2,
             millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
             policy: channel.policy,
+            randomBytes: new RandomBytesMock().randomBytes,
         });
         masterSeed.fill(0);
         const signed = signedOf(await dispatch.handle(channel.channelId, statusOf("SendCommitmentSigned")));
@@ -275,54 +368,187 @@ describe("constructor", () => {
 });
 
 describe("prepareChannelOpen", () => {
-    const policy = new PolicyEngine(new SignerStore(new InMemorySignerStorage()));
-    const dispatch = new SignerDispatch({
-        masterSeed: MASTER_SEED,
-        commitmentLock: COMMITMENT_LOCK,
-        fundingLockCellDepsCount: 2,
-        millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
-        policy,
-    });
+    const TEMPORARY_CHANNEL_ID = tenantTemporaryChannelId(pubkeyOf(KEYS.tlcBaseKey));
+    const OPENING_NONCES = 67;
 
-    it("derives the opening material of the index, the one the channel signs under later", () => {
-        const pending = dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, LOCAL_CLOSE_SCRIPT);
-        expect(pending.material).toEqual(buildChannelOpenMaterial(KEYS));
+    type Opening = { dispatch: SignerDispatch; store: SignerStore; source: RandomBytesMock };
+
+    function opening(storage: ISignerStorage = new InMemorySignerStorage()): Opening {
+        const store = new SignerStore(storage);
+        const policy = new PolicyEngine(store);
+        const source = new RandomBytesMock();
+        const dispatch = new SignerDispatch({
+            masterSeed: MASTER_SEED,
+            commitmentLock: COMMITMENT_LOCK,
+            fundingLockCellDepsCount: 2,
+            millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
+            policy,
+            randomBytes: source.randomBytes,
+        });
+        return { dispatch, store, source };
+    }
+
+    function drawnNonce(draw: Uint8Array): ChannelNonceRecord {
+        return { publicNonce: bytesToHex(getPublicNonce(KEYS, draw)), seed: bytesToHex(draw), boundContent: null, publishedWith: null };
+    }
+
+    it("hands out the material of the nonces it stored under fiber's temporary id, drawn from the host's source", async () => {
+        const { dispatch, store, source } = opening();
+        const pending = await dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, LOCAL_CLOSE_SCRIPT);
+        expect(source.draws).toHaveLength(OPENING_NONCES);
+        const nonces = source.draws.map(drawnNonce);
+        const record = await store.getChannelRecord(CHANNEL_INDEX);
+        expect(record?.channelId).toBe(TEMPORARY_CHANNEL_ID);
+        expect(record?.nonces).toEqual(nonces);
+        expect(await store.resolveChannelIndex(TEMPORARY_CHANNEL_ID)).toBe(CHANNEL_INDEX);
+        expect(pending.material).toEqual(buildChannelOpenMaterial(KEYS, nonces));
         expect(bytesToHex(pending.material.fundingPubkey)).toBe(vectors.device.funding_pubkey);
         expect(pending.material.channelAnnouncementNonce).toBeNull();
     });
 
-    it("never hands out a secret", () => {
-        const pending = dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, LOCAL_CLOSE_SCRIPT);
-        const published = Object.values(pending.material).flatMap((value) => (value instanceof Uint8Array ? [bytesToHex(value)] : []));
-        const secrets = [MASTER_SEED, KEYS.fundingKey, KEYS.tlcBaseKey, KEYS.musig2BaseNonce, KEYS.commitmentSeed].map(bytesToHex);
-        for (const value of published) for (const secret of secrets) expect(value).not.toContain(secret);
+    it("pins the opening on the record it creates", async () => {
+        const { dispatch, store } = opening();
+        await dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, LOCAL_CLOSE_SCRIPT);
+        const record = await store.getChannelRecord(CHANNEL_INDEX);
+        expect(record?.pins.fundedShannons).toBe(FUNDED);
+        expect(record?.pins.localCloseScript).toBe(bytesToHex(moleculeScript(LOCAL_CLOSE_SCRIPT)));
     });
 
-    it("derives each index's own channel, and keeps the index and the funded amount", () => {
-        const pending = dispatch.prepareChannelOpen(CHANNEL_INDEX + 1, FUNDED, LOCAL_CLOSE_SCRIPT);
+    // So the device can sign under every nonce it published.
+    it("hands out nothing until the storage has stored the nonces", async () => {
+        const storage = new InMemorySignerStorage();
+        let release: () => void = () => undefined;
+        const stored = new Promise<void>((resolve) => (release = resolve));
+        const held: ISignerStorage = {
+            get: (key) => storage.get(key),
+            set: async (key, value) => {
+                await stored;
+                storage.set(key, value);
+            },
+        };
+        const { dispatch } = opening(held);
+        let handedOut = false;
+        const pending = dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, LOCAL_CLOSE_SCRIPT).then((result) => {
+            handedOut = true;
+            return result;
+        });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(handedOut).toBe(false);
+        expect(storage.map.size).toBe(0);
+        release();
+        expect((await pending).material.v2Nonces).toHaveLength(64);
+    });
+
+    it("hands out nothing when the storage fails to store the nonces, and leaves them unpublished", async () => {
+        const failure = new Error("no space left on device");
+        const storage = new InMemorySignerStorage();
+        const failing: ISignerStorage = {
+            get: (key) => storage.get(key),
+            set: () => {
+                throw failure;
+            },
+        };
+        const { dispatch } = opening(failing);
+        await expect(dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, LOCAL_CLOSE_SCRIPT)).rejects.toBe(failure);
+        expect(storage.map.size).toBe(0);
+    });
+
+    // The node may have the first material already: a second one would publish nonces it never pools.
+    it("answers a retry with the material the first call stored, the nonces drawn for it never kept", async () => {
+        const { dispatch, store, source } = opening();
+        const first = await dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, LOCAL_CLOSE_SCRIPT);
+        const stored = await store.getChannelRecord(CHANNEL_INDEX);
+        const retry = await dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, LOCAL_CLOSE_SCRIPT);
+        expect(source.draws).toHaveLength(2 * OPENING_NONCES);
+        expect(retry).toEqual(first);
+        expect(await store.getChannelRecord(CHANNEL_INDEX)).toEqual(stored);
+    });
+
+    it("refuses a retry of the index with another opening, publishing nothing and keeping the first", async () => {
+        const { dispatch, store } = opening();
+        await dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, LOCAL_CLOSE_SCRIPT);
+        const stored = await store.getChannelRecord(CHANNEL_INDEX);
+        await expect(dispatch.prepareChannelOpen(CHANNEL_INDEX, "72000000001", LOCAL_CLOSE_SCRIPT)).rejects.toThrow(
+            `channel index ${CHANNEL_INDEX} is already registered with another funded amount or close script`,
+        );
+        await expect(dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, PEER_CLOSE_SCRIPT)).rejects.toThrow(ChannelRegistrationError);
+        expect(await store.getChannelRecord(CHANNEL_INDEX)).toEqual(stored);
+    });
+
+    it("refuses a source that repeats a draw, storing nothing", async () => {
+        const storage = new InMemorySignerStorage();
+        const { dispatch, source } = opening(storage);
+        source.script(new Uint8Array(32).fill(7), new Uint8Array(32).fill(7));
+        await expect(dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, LOCAL_CLOSE_SCRIPT)).rejects.toThrow(
+            new TypeError("minted repeats a nonce or a seed"),
+        );
+        expect(storage.map.size).toBe(0);
+    });
+
+    it("refuses a source that hands back no 32 bytes, storing nothing", async () => {
+        const storage = new InMemorySignerStorage();
+        const dispatch = new SignerDispatch({
+            masterSeed: MASTER_SEED,
+            commitmentLock: COMMITMENT_LOCK,
+            fundingLockCellDepsCount: 2,
+            millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
+            policy: new PolicyEngine(new SignerStore(storage)),
+            randomBytes: (length) => new Uint8Array(length - 1),
+        });
+        await expect(dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, LOCAL_CLOSE_SCRIPT)).rejects.toThrow(TypeError);
+        expect(storage.map.size).toBe(0);
+    });
+
+    it("never hands out a secret or a seed", async () => {
+        const { dispatch, source } = opening();
+        const pending = await dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, LOCAL_CLOSE_SCRIPT);
+        const values = Object.values(pending.material).flatMap((value: unknown) =>
+            value instanceof Uint8Array
+                ? [bytesToHex(value)]
+                : Array.isArray(value)
+                  ? value.map((entry: Uint8Array) => bytesToHex(entry))
+                  : [],
+        );
+        expect(values).toHaveLength(71);
+        const secrets = [MASTER_SEED, KEYS.fundingKey, KEYS.tlcBaseKey, KEYS.musig2BaseNonce, KEYS.commitmentSeed, ...source.draws];
+        for (const value of values) for (const secret of secrets.map(bytesToHex)) expect(value).not.toContain(secret);
+    });
+
+    it("opens each index's own channel, and keeps the index and the funded amount", async () => {
+        const { dispatch, store, source } = opening();
+        const pending = await dispatch.prepareChannelOpen(CHANNEL_INDEX + 1, FUNDED, LOCAL_CLOSE_SCRIPT);
         const other = deriveChannelKeys(deriveChannelSeed(MASTER_SEED, CHANNEL_INDEX + 1));
-        expect(pending.material).toEqual(buildChannelOpenMaterial(other));
+        const nonces = source.draws.map((draw) => ({ ...drawnNonce(draw), publicNonce: bytesToHex(getPublicNonce(other, draw)) }));
+        expect(pending.material).toEqual(buildChannelOpenMaterial(other, nonces));
         expect(pending.channelIndex).toBe(CHANNEL_INDEX + 1);
         expect(pending.fundedShannons).toBe(FUNDED);
+        expect((await store.getChannelRecord(CHANNEL_INDEX + 1))?.channelId).toBe(tenantTemporaryChannelId(pubkeyOf(other.tlcBaseKey)));
+        expect(await store.getChannelRecord(CHANNEL_INDEX)).toBeNull();
     });
 
-    it("keeps a copy of the close script, which the caller's later writes do not reach", () => {
+    it("keeps a copy of the close script, which the caller's later writes do not reach", async () => {
+        const { dispatch } = opening();
         const script = toScript(vectors.channel.local_close_script);
         const pending = dispatch.prepareChannelOpen(CHANNEL_INDEX, FUNDED, script);
         script.args.fill(0);
         script.codeHash.fill(0);
-        expect(pending.localCloseScript).toEqual(LOCAL_CLOSE_SCRIPT);
+        expect((await pending).localCloseScript).toEqual(LOCAL_CLOSE_SCRIPT);
     });
 
-    // The device's reserve over this script is 99 CKB under the lower layout, so that is the least it may fund.
-    it("refuses a funding fiber would not open, ahead of any round trip", () => {
-        expect(dispatch.prepareChannelOpen(CHANNEL_INDEX, "9900000000", LOCAL_CLOSE_SCRIPT).fundedShannons).toBe("9900000000");
-        expect(() => dispatch.prepareChannelOpen(CHANNEL_INDEX, "9899999999", LOCAL_CLOSE_SCRIPT)).toThrow(RangeError);
-        expect(() => dispatch.prepareChannelOpen(CHANNEL_INDEX, "1e10", LOCAL_CLOSE_SCRIPT)).toThrow(TypeError);
+    // The device's reserve over this script is 100 CKB, the 99 its cell occupies and the close fee: the least it may fund.
+    it("refuses a funding fiber would not open, ahead of any draw", async () => {
+        const { dispatch, source } = opening();
+        expect((await dispatch.prepareChannelOpen(CHANNEL_INDEX, "10000000000", LOCAL_CLOSE_SCRIPT)).fundedShannons).toBe("10000000000");
+        const drawn = source.draws.length;
+        await expect(dispatch.prepareChannelOpen(CHANNEL_INDEX + 1, "9999999999", LOCAL_CLOSE_SCRIPT)).rejects.toThrow(RangeError);
+        await expect(dispatch.prepareChannelOpen(CHANNEL_INDEX + 1, "1e10", LOCAL_CLOSE_SCRIPT)).rejects.toThrow(TypeError);
+        expect(source.draws).toHaveLength(drawn);
     });
 
-    it.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1])("rejects the channel index %p", (channelIndex) => {
-        expect(() => dispatch.prepareChannelOpen(channelIndex, FUNDED, LOCAL_CLOSE_SCRIPT)).toThrow(RangeError);
+    it.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1])("rejects the channel index %p, ahead of any draw", async (channelIndex) => {
+        const { dispatch, source } = opening();
+        await expect(dispatch.prepareChannelOpen(channelIndex, FUNDED, LOCAL_CLOSE_SCRIPT)).rejects.toThrow(RangeError);
+        expect(source.draws).toEqual([]);
     });
 });
 
@@ -330,7 +556,7 @@ describe("each transition", () => {
     // The number the message carries and the view: a commitment's version, a revocation's revoked number and the view it revokes.
     const REPORTED: Record<string, { commitmentNumber: number | null; view: "remote" | "local" | null }> = {
         SendCommitmentSigned: { commitmentNumber: 4, view: "remote" },
-        CompleteReceivedCommitment: { commitmentNumber: 2, view: "local" },
+        CompleteReceivedCommitment: { commitmentNumber: 3, view: "local" },
         SendRevokeAndAck: { commitmentNumber: 2, view: "local" },
         CompleteReceivedRevokeAndAck: { commitmentNumber: 3, view: "remote" },
         SendClosingSigned: { commitmentNumber: null, view: null },
@@ -340,38 +566,89 @@ describe("each transition", () => {
         const kase = caseOf(transition);
         const channel = await openSigningChannel(vectors, kase);
         const signed = signedOf(await channel.dispatch.handle(channel.channelId, statusOf(transition)));
-        const status = kase.result.status as { request_id: string; content: { slot: { commitment_number: string } } };
+        const status = kase.result.status as { request_id: string };
 
         expect(bytesToHex(signed.partialSignature)).toBe(kase.expected.partial_signature);
         expect(signed.status).toBe("fresh");
-        expect(signed.warnings).toEqual([]);
         expect(signed.transition).toBe(transition);
         expect(bytesToHex(signed.requestId)).toBe(status.request_id.slice(2));
-        expect(signed.slot.commitmentNumber).toBe(Number(status.content.slot.commitment_number));
+        expect(signed.slot).toEqual({
+            purpose: CHANNEL_NONCE_PURPOSES[kase.slot.purpose],
+            commitmentNumber: Number(kase.slot.commitment_number),
+        });
         expect({ commitmentNumber: signed.commitmentNumber, view: signed.view }).toEqual(REPORTED[transition]);
         const material = signed.nextMaterial;
+        const expected = kase.expected.next_material;
         expect(
             material === null
                 ? null
                 : {
-                      next_commitment_point: bytesToHex(material.nextCommitmentPoint),
-                      next_commitment_nonce: bytesToHex(material.nextCommitmentNonce),
-                      next_revocation_nonce: bytesToHex(material.nextRevocationNonce),
+                      v2Nonces: material.v2Nonces.map(bytesToHex),
+                      commitmentPoints: material.commitmentPoints.map(({ commitmentNumber, point }) => [
+                          commitmentNumber,
+                          bytesToHex(point),
+                      ]),
                   },
-        ).toEqual(kase.expected.next_material);
+        ).toEqual(
+            expected === null
+                ? null
+                : {
+                      v2Nonces: expected.v2_nonces.map(({ public_nonce: publicNonce }) => publicNonce),
+                      commitmentPoints: expected.commitment_points.map(({ commitment_number: number, point }) => [number, point]),
+                  },
+        );
     });
 
-    it.each(SIGNED)("answers %s with a half the node verifies under the nonce the device published for the slot", async (transition) => {
+    it.each(SIGNED)("answers %s with a half the node verifies under the nonce the binding names", async (transition) => {
         const channel = await openSigningChannel(vectors, caseOf(transition));
         const signed = signedOf(await channel.dispatch.handle(channel.channelId, statusOf(transition)));
         expect(partialSignatureVerifies(signed, statusOf(transition))).toBe(true);
     });
 
-    it.each(SIGNED)("claims the slot %s signs at, before anything is signed", async (transition) => {
+    it.each(SIGNED)("binds the nonce %s names to its content, and publishes the answer's nonces under it", async (transition) => {
+        const kase = caseOf(transition);
+        const channel = await openSigningChannel(vectors, kase);
+        signedOf(await channel.dispatch.handle(channel.channelId, statusOf(transition)));
+        const { nonces } = await recordOf(channel);
+        const contentHash = kase.expected.content_hash;
+        expect(nonces.filter(({ boundContent }) => boundContent !== null)).toEqual([
+            { publicNonce: kase.expected.public_nonce, seed: kase.expected.nonce_seed, boundContent: contentHash, publishedWith: null },
+        ]);
+        expect(nonces.filter(({ publishedWith }) => publishedWith !== null)).toEqual(
+            (kase.expected.next_material?.v2_nonces ?? []).map(({ seed, public_nonce: publicNonce }) => ({
+                publicNonce,
+                seed,
+                boundContent: null,
+                publishedWith: contentHash,
+            })),
+        );
+    });
+
+    // A crash after the store re-signs the same.
+    it.each(SIGNED)("stores the binding of %s and the nonces its answer publishes before it signs", async (transition) => {
         const channel = await openSigningChannel(vectors, caseOf(transition));
-        const signed = signedOf(await channel.dispatch.handle(channel.channelId, statusOf(transition)));
-        const record = await recordOf(channel);
-        expect(Object.keys(record.signedSessions)).toEqual([`${signed.slot.context}:${signed.slot.commitmentNumber}`]);
+        const sign = musig2Engine.partialSign;
+        let stored: ChannelNonceRecord[] | undefined;
+        const spy = jest.spyOn(musig2Engine, "partialSign").mockImplementation((...args) => {
+            stored = (JSON.parse(channel.storage.map.get(`${CHANNEL_RECORD_KEY_PREFIX}${CHANNEL_INDEX}`) ?? "{}") as ChannelPolicyRecord)
+                .nonces;
+            return sign(...args);
+        });
+        try {
+            signedOf(await channel.dispatch.handle(channel.channelId, statusOf(transition)));
+            expect(spy).toHaveBeenCalledTimes(1);
+            expect(stored).toEqual((await recordOf(channel)).nonces);
+        } finally {
+            spy.mockRestore();
+        }
+    });
+
+    it.each(SIGNED)("draws the nonces of the answer to %s only where it carries material", async (transition) => {
+        const channel = await openSigningChannel(vectors, caseOf(transition));
+        signedOf(await channel.dispatch.handle(channel.channelId, statusOf(transition)));
+        expect(channel.random.draws.map(bytesToHex)).toEqual(
+            (caseOf(transition).expected.next_material?.v2_nonces ?? []).map(({ seed }) => seed),
+        );
     });
 
     it.each(["SendCommitmentSigned", "CompleteReceivedCommitment"] as const)(
@@ -430,18 +707,57 @@ describe("no request", () => {
 
 describe("refusals, in the order of the steps", () => {
     describe("1. the decode", () => {
-        it("refuses what the decoder refuses as malformed, with no request id to name", async () => {
+        // Fiber's v2 requests count no commitment: the binding's slot is the one number a signature is held to.
+        it.each(["Local", "Remote"])("refuses a commitment counter of %s, with no request id to name", async (counter) => {
             const channel = await openSigningChannel(vectors, caseOf("SendCommitmentSigned"));
+            channel.storage.ops.length = 0;
             const outcome = refusedOf(
                 await channel.dispatch.handle(
                     channel.channelId,
-                    mutated(statusOf("SendCommitmentSigned"), "content.commitment_counter", "Remote"),
+                    mutated(statusOf("SendCommitmentSigned"), "content.commitment_counter", counter),
                 ),
             );
             expect(outcome.requestId).toBeNull();
             expect(outcome.transition).toBeNull();
-            expect(outcome.error.code).toBe("malformed");
-            expect(outcome.error.message).toBe("response.result.status.content.commitment_counter must be Local for SendCommitmentSigned");
+            expect(outcome.error).toEqual({ code: "malformed", message: "response.result.status.content.commitment_counter must be null" });
+            expect(writes(channel.storage)).toEqual([]);
+        });
+
+        it.each([
+            ["SendCommitmentSigned", "Revocation"],
+            ["SendRevokeAndAck", "Commitment"],
+            ["SendClosingSigned", "Commitment"],
+            ["CompleteReceivedCommitment", "Closing"],
+        ] as const)("refuses %s whose slot names the purpose %s, which is not its content's", async (transition, purpose) => {
+            const channel = await openSigningChannel(vectors, caseOf(transition));
+            const refusal = await refusedUnclaimed(channel, mutated(statusOf(transition), "content.slot.purpose", purpose));
+            expect(refusal.code).toBe("malformed");
+            expect(refusal.message).toMatch(/^response\.result\.status\.content\.slot\.purpose must be /);
+        });
+
+        it.each(["0x1", "0x2"])("refuses a close at slot %s: fiber's closing nonce is Closing@0", async (number) => {
+            const channel = await openSigningChannel(vectors, caseOf("SendClosingSigned"));
+            const refusal = await refusedUnclaimed(
+                channel,
+                mutated(statusOf("SendClosingSigned"), "content.slot.commitment_number", number),
+            );
+            expect(refusal.code).toBe("malformed");
+            expect(refusal.message).toMatch(/^response\.result\.status\.content\.slot\.commitment_number /);
+        });
+
+        it.each(["channel_id", "owner", "public_nonce"])("refuses a binding without its %s", async (member) => {
+            const channel = await openSigningChannel(vectors, caseOf("SendCommitmentSigned"));
+            const status = statusOf("SendCommitmentSigned");
+            const binding = { ...(status.value as { content: { v2: Record<string, unknown> } }).content.v2 };
+            delete binding[member];
+            expect((await refusedUnclaimed(channel, mutated(status, "content.v2", binding))).code).toBe("malformed");
+        });
+
+        it.each([null, undefined])("refuses a status with no binding, %p", async (binding) => {
+            const channel = await openSigningChannel(vectors, caseOf("SendCommitmentSigned"));
+            expect((await refusedUnclaimed(channel, mutated(statusOf("SendCommitmentSigned"), "content.v2", binding))).code).toBe(
+                "malformed",
+            );
         });
 
         // Fiber's codec takes some of these as well formed: refusing them is the signer's job.
@@ -580,33 +896,71 @@ describe("refusals, in the order of the steps", () => {
         });
     });
 
-    describe("5. the aggregated nonce", () => {
+    describe("5. the binding", () => {
+        it.each(SIGNED)("refuses %s whose binding names another channel than the one the status was read for", async (transition) => {
+            const channel = await openSigningChannel(vectors, caseOf(transition));
+            const status = mutated(statusOf(transition), "content.v2.channel_id", UNKNOWN_CHANNEL_ID);
+            expect(await refusedUnclaimed(channel, status)).toEqual({
+                code: "malformed",
+                message: `the binding names the channel ${UNKNOWN_CHANNEL_ID}, not ${channel.channelId}, the one the status was read for`,
+            });
+        });
+
+        // Fiber allocates a nonce for the commitment it signs: the peer's when the device signs the peer's commitment.
+        it.each([
+            ["SendCommitmentSigned", "the peer's", DEVICE_FUNDING_PUBKEY],
+            ["CompleteReceivedCommitment", "this device's", PEER_FUNDING_PUBKEY],
+            ["SendRevokeAndAck", "this device's", PEER_FUNDING_PUBKEY],
+            ["CompleteReceivedRevokeAndAck", "the peer's", DEVICE_FUNDING_PUBKEY],
+            ["SendClosingSigned", "this device's", PEER_FUNDING_PUBKEY],
+        ] as const)("refuses %s whose binding's owner is not %s funding key", async (transition, whose, owner) => {
+            const channel = await openSigningChannel(vectors, caseOf(transition));
+            const status = mutated(statusOf(transition), "content.v2.owner", bytesToHex(owner));
+            expect(await refusedUnclaimed(channel, status)).toEqual({
+                code: "malformed",
+                message: `the binding's owner must be ${whose} funding key for ${transition}`,
+            });
+        });
+
+        it.each(SIGNED)("refuses %s whose binding's owner is neither party's funding key", async (transition) => {
+            const channel = await openSigningChannel(vectors, caseOf(transition));
+            const status = mutated(statusOf(transition), "content.v2.owner", bytesToHex(pubkeyOf(PEER_KEYS.tlcBaseKey)));
+            expect((await refusedUnclaimed(channel, status)).message).toMatch(/^the binding's owner must be /);
+        });
+
+        it("refuses the binding's channel ahead of its owner, and its owner ahead of the aggregated nonce", async () => {
+            const channel = await openSigningChannel(vectors, caseOf("SendCommitmentSigned"));
+            const owned = mutated(statusOf("SendCommitmentSigned"), "content.v2.owner", vectors.device.funding_pubkey);
+            const both = mutated(owned, "content.v2.channel_id", UNKNOWN_CHANNEL_ID);
+            expect((await refusedUnclaimed(channel, both)).message).toContain("the binding names the channel");
+            const unsummed = mutated(owned, "session_evidence.peer_public_nonce", caseOfPeerNonce("SendClosingSigned"));
+            expect((await refusedUnclaimed(channel, unsummed)).message).toContain("the binding's owner");
+        });
+    });
+
+    describe("6. the aggregated nonce", () => {
+        const UNSUMMED = "the aggregated nonce is not the sum of the nonce the binding names and the peer's";
+
         it.each(SIGNED)("refuses %s whose aggregate sums another peer nonce than the one it names", async (transition) => {
             const channel = await openSigningChannel(vectors, caseOf(transition));
             const other = transition === "SendClosingSigned" ? "SendCommitmentSigned" : "SendClosingSigned";
             const status = mutated(statusOf(transition), "session_evidence.peer_public_nonce", caseOfPeerNonce(other));
-            const slot = (caseOf(transition).result.status as { content: { slot: { purpose: string; commitment_number: string } } }).content
-                .slot;
-            const context = slot.purpose === "Commitment" ? "COMMITMENT" : "REVOKE";
-            expect(await refusedUnclaimed(channel, status)).toEqual({
-                code: "malformed",
-                message: `the aggregated nonce is not the sum of this device's nonce at ${context}:${Number(slot.commitment_number)} and the peer's`,
-            });
+            expect(await refusedUnclaimed(channel, status)).toEqual({ code: "malformed", message: UNSUMMED });
         });
 
-        it("refuses an aggregate over the device's nonce of another slot", async () => {
+        it("refuses an aggregate over another nonce of the pool than the one the binding names", async () => {
             const channel = await openSigningChannel(vectors, caseOf("SendCommitmentSigned"));
-            const status = mutated(statusOf("SendCommitmentSigned"), "content.slot.commitment_number", "0x5");
-            expect((await refusedUnclaimed(channel, status)).message).toBe(
-                "the aggregated nonce is not the sum of this device's nonce at COMMITMENT:5 and the peer's",
-            );
+            const other = poolNonceOf(0x6a);
+            await poolNonce(channel, other);
+            const status = mutated(statusOf("SendCommitmentSigned"), "content.v2.public_nonce", `0x${other.publicNonce}`);
+            expect(await refusedUnclaimed(channel, status)).toEqual({ code: "malformed", message: UNSUMMED });
         });
 
         it("refuses the aggregate ahead of the peer's signature", async () => {
             const channel = await openSigningChannel(vectors, caseOf("CompleteReceivedRevokeAndAck"));
-            let status = mutated(statusOf("CompleteReceivedRevokeAndAck"), "content.slot.commitment_number", "0x5");
+            let status = mutated(statusOf("CompleteReceivedRevokeAndAck"), "content.v2.public_nonce", `0x${poolNonceOf(0x6a).publicNonce}`);
             status = mutated(status, "session_evidence.peer_partial_signature", `0x${"11".repeat(32)}`);
-            expect((await refusedUnclaimed(channel, status)).message).toContain("aggregated nonce");
+            expect((await refusedUnclaimed(channel, status)).message).toBe(UNSUMMED);
         });
     });
 
@@ -690,15 +1044,18 @@ describe("refusals, in the order of the steps", () => {
             });
         });
 
+        // Fiber's v2 commitment carries its slot's number on both lines: one above and one below are refused.
         it.each([
-            ["0x5", 5],
-            ["0x3", 3],
-        ])("refuses the commitment it sends at slot %s carrying version 4", async (number, slot) => {
-            const channel = await openSigningChannel(vectors, caseOf("SendCommitmentSigned"));
-            const status = resigned(mutated(statusOf("SendCommitmentSigned"), "content.slot.commitment_number", number));
+            ["SendCommitmentSigned", "0x5", 5, 4],
+            ["SendCommitmentSigned", "0x3", 3, 4],
+            ["CompleteReceivedCommitment", "0x4", 4, 3],
+            ["CompleteReceivedCommitment", "0x2", 2, 3],
+        ] as const)("refuses %s at slot %s (%i), which carries version %i", async (transition, number, slot, version) => {
+            const channel = await openSigningChannel(vectors, caseOf(transition));
+            const status = resigned(mutated(statusOf(transition), "content.slot.commitment_number", number));
             expect(await refusedUnclaimed(channel, status)).toEqual({
                 code: "malformed",
-                message: `the commitment sent at slot ${slot} must carry that version, not 4`,
+                message: `the ${transition} commitment at slot ${slot} must carry that version, not ${version}`,
             });
         });
 
@@ -723,6 +1080,27 @@ describe("refusals, in the order of the steps", () => {
             expect(await refusedUnclaimed(channel, status)).toEqual({
                 code: "malformed",
                 message: `the revocation at slot ${slot} must revoke version ${slot - 1}, not ${revoked}`,
+            });
+        });
+
+        // The reader's range error, one past the derivation's top, is the node's to answer for, not a fault of the device.
+        it.each([
+            [
+                "SendCommitmentSigned",
+                "content.content.transaction.outputs[0].lock.args",
+                "0x5c5dfaf84654cd9ca715c1e585b951d5d0d62c9601000000000100a000010000000000004ddb3e0e50341d441e61a7dee6ed72675b7442180001",
+            ],
+            [
+                "SendRevokeAndAck",
+                "content.content.commitment_lock_script_args",
+                "0xd28355e59077c4ac7d755f5f63c5a3e4d154e9dd01000000000100a00001000000000000",
+            ],
+        ] as const)("refuses as malformed %s whose lock args carry a version past the derivation's top", async (transition, path, args) => {
+            const channel = await openSigningChannel(vectors, caseOf(transition));
+            const status = mutated(statusOf(transition), path, args);
+            expect(await refusedUnclaimed(channel, status)).toEqual({
+                code: "malformed",
+                message: "commitment lock args must carry a version of at most 281474976710655, got 281474976710656",
             });
         });
 
@@ -779,19 +1157,6 @@ describe("refusals, in the order of the steps", () => {
                 expect(signedOf(await close.dispatch.handle(close.channelId, statusOf("SendClosingSigned"))).status).toBe("fresh");
             },
         );
-
-        it("refuses a revocation while no commitment has pinned the lock layout", async () => {
-            const channel = await openSigningChannel(vectors, caseOf("SendRevokeAndAck"));
-            await updateRecord(channel, (record) => {
-                const pins = { ...record.pins };
-                delete pins.lockLayout;
-                return { ...record, pins };
-            });
-            expect(await refusedUnclaimed(channel, statusOf("SendRevokeAndAck"))).toEqual({
-                code: "policy_refusal",
-                message: "a revocation is sized under the lock layout, which no commitment of the channel has pinned yet",
-            });
-        });
     });
 
     describe("9. the gate", () => {
@@ -831,13 +1196,42 @@ describe("refusals, in the order of the steps", () => {
             expect((await refusedUnclaimed(channel, status)).message).toBe("the message does not match the attached channel state");
         });
 
-        it("refuses a commitment below its lane as stale_state", async () => {
+        // The vectors' revocations sit at slot 3, sent, and 4, received: their lanes' last at the slot is refused, one below signs.
+        it.each([
+            ["SendRevokeAndAck", "revocation:local", 3],
+            ["CompleteReceivedRevokeAndAck", "revocation:remote", 4],
+        ] as const)("refuses %s at or below its lane, %s, as stale_state", async (transition, lane, slot) => {
+            for (const last of [slot, slot + 1]) {
+                const channel = await openSigningChannel(vectors, caseOf(transition));
+                await updateRecord(channel, (record) => ({ ...record, lastSignedCommitmentNumbers: { [lane]: last } }));
+                expect(await refusedUnclaimed(channel, statusOf(transition))).toEqual({
+                    code: "stale_state",
+                    message: `commitment number ${slot} is not above the last ${lane} signed, ${last}`,
+                });
+            }
+            const channel = await openSigningChannel(vectors, caseOf(transition));
+            await updateRecord(channel, (record) => ({ ...record, lastSignedCommitmentNumbers: { [lane]: slot - 1 } }));
+            expect(signedOf(await channel.dispatch.handle(channel.channelId, statusOf(transition))).status).toBe("fresh");
+            expect((await recordOf(channel)).lastSignedCommitmentNumbers).toEqual({ [lane]: slot });
+        });
+
+        it("refuses a binding to a nonce this device never published, claiming nothing", async () => {
             const channel = await openSigningChannel(vectors, caseOf("SendCommitmentSigned"));
-            await updateRecord(channel, (record) => ({ ...record, lastSignedCommitmentNumbers: { "COMMITMENT:local": 4 } }));
-            expect(await refusedUnclaimed(channel, statusOf("SendCommitmentSigned"))).toEqual({
-                code: "stale_state",
-                message: "commitment number 4 is not above the last COMMITMENT:local signed, 4",
+            const stranger = poolNonceOf(0x6b);
+            expect(await refusedUnclaimed(channel, rebound(statusOf("SendCommitmentSigned"), stranger))).toEqual({
+                code: "policy_refusal",
+                message: `the nonce ${stranger.publicNonce} is not one this device published for the channel`,
             });
+        });
+
+        it("refuses a binding to a nonce of another channel of the device", async () => {
+            const channel = await openSigningChannel(vectors, caseOf("SendCommitmentSigned"));
+            const other = deriveChannelKeys(deriveChannelSeed(MASTER_SEED, CHANNEL_INDEX + 1));
+            const seed = new Uint8Array(32).fill(0x6b);
+            const theirs = { ...poolNonceOf(0x6b), publicNonce: bytesToHex(getPublicNonce(other, seed)) };
+            expect((await refusedUnclaimed(channel, rebound(statusOf("SendCommitmentSigned"), theirs))).message).toBe(
+                `the nonce ${theirs.publicNonce} is not one this device published for the channel`,
+            );
         });
 
         // The vectors' sent revocation at 3 follows the device's own commitment at 3, the received one at 4 the peer's at 4.
@@ -912,13 +1306,17 @@ describe("refusals, in the order of the steps", () => {
 });
 
 describe("re-delivery", () => {
-    it.each(SIGNED)("answers %s delivered twice with the same bytes, the second as already signed", async (transition) => {
+    // The node may have lost the first answer: a second one publishing other nonces would leave it two materials for one request.
+    it.each(SIGNED)("answers %s delivered twice with the same bytes and material, the second as already signed", async (transition) => {
         const channel = await openSigningChannel(vectors, caseOf(transition));
         const first = signedOf(await channel.dispatch.handle(channel.channelId, statusOf(transition)));
         const recorded = [...channel.storage.map.entries()];
+        const drawn = channel.random.draws.length;
         const second = signedOf(await channel.dispatch.handle(channel.channelId, statusOf(transition)));
         expect(second).toEqual({ ...first, status: "already-signed" });
         expect([...channel.storage.map.entries()]).toEqual(recorded);
+        // Drawn again and dropped: the repeat is known only once the claim reads the record.
+        expect(channel.random.draws.length).toBe(2 * drawn);
     });
 
     it("writes nothing when a commitment is delivered again", async () => {
@@ -958,12 +1356,16 @@ describe("re-delivery", () => {
             fundingLockCellDepsCount: 2,
             millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
             policy: new PolicyEngine(new SignerStore(crashing)),
+            randomBytes: new RandomBytesMock().randomBytes,
         });
         expect(faultOf(await dispatch.handle(channel.channelId, statusOf("CompleteReceivedRevokeAndAck")))).toEqual(
             new Error("the device lost power"),
         );
-        expect((await recordOf(channel)).revocations).toEqual([]);
-        expect(Object.keys((await recordOf(channel)).signedSessions)).toEqual(["REVOKE:4"]);
+        const { revocations, nonces } = await recordOf(channel);
+        expect(revocations).toEqual([]);
+        expect(nonces.filter(({ boundContent }) => boundContent !== null).map(({ boundContent }) => boundContent)).toEqual([
+            caseOf("CompleteReceivedRevokeAndAck").expected.content_hash,
+        ]);
 
         const healed = signedOf(await dispatch.handle(channel.channelId, statusOf("CompleteReceivedRevokeAndAck")));
         expect(healed.status).toBe("already-signed");
@@ -974,113 +1376,54 @@ describe("re-delivery", () => {
     });
 });
 
-describe("a second session on a served slot", () => {
-    async function servedChannel(nonceReuse: "refuse" | "allow"): Promise<SigningChannel> {
-        const channel = await openSigningChannel(vectors, caseOf("SendCommitmentSigned"), { nonceReuse });
-        await stageSecondSession(vectors, channel);
-        signedOf(await channel.dispatch.handle(channel.channelId, statusOf("SendCommitmentSigned")));
-        return channel;
-    }
-
-    it("is refused by default, claiming nothing", async () => {
-        const channel = await servedChannel("refuse");
-        expect(await refusedUnclaimed(channel, secondSessionStatus(vectors))).toEqual({
+describe("one nonce, one content", () => {
+    // A second aggregate is a second challenge under the nonce; three solve for the funding key.
+    it.each(SIGNED)("refuses %s again under another peer nonce, its nonce bound to the first content", async (transition) => {
+        const channel = await openSigningChannel(vectors, caseOf(transition));
+        signedOf(await channel.dispatch.handle(channel.channelId, statusOf(transition)));
+        expect(await refusedUnclaimed(channel, resigned(statusOf(transition), 0x72))).toEqual({
             code: "policy_refusal",
-            message: "slot COMMITMENT:4 has already served a different signing session",
+            message: `the nonce ${caseOf(transition).expected.public_nonce} already signs another content`,
         });
     });
 
-    it("is signed under allow, reported as reused with its warning", async () => {
-        const channel = await servedChannel("allow");
-        const status = secondSessionStatus(vectors);
-        const signed = signedOf(await channel.dispatch.handle(channel.channelId, status));
-        expect(signed.status).toBe("reused");
-        expect(signed.warnings).toEqual([{ kind: "nonce-reused", slot: "COMMITMENT:4" }]);
-        expect(signed.view).toBe("local");
-        expect(signed.commitmentNumber).toBe(2);
-        expect(Object.keys((await recordOf(channel)).nonceReuse)).toEqual(["COMMITMENT:4"]);
-        const value = status.value as { content: { agg_nonce: string }; session_evidence: { peer_public_nonce: string } };
-        const session = new Session(
-            hexToBytes(value.content.agg_nonce.slice(2)),
-            [PEER_FUNDING_PUBKEY, DEVICE_FUNDING_PUBKEY],
-            hexToBytes(caseOf("CompleteReceivedCommitment").expected.message),
-        );
-        const nonces = [hexToBytes(value.session_evidence.peer_public_nonce.slice(2)), getPublicNonce(KEYS, 4, "COMMITMENT")];
-        expect(session.partialSigVerify(signed.partialSignature, nonces, 1)).toBe(true);
-    });
+    // Fiber asks for the commitment again after rotating the peer's nonce, under another nonce of the device's pool.
+    it.each(["SendCommitmentSigned", "CompleteReceivedCommitment"] as const)(
+        "signs %s again under another nonce of the pool, binding both, the commitment's record as it was but its rotation count",
+        async (transition) => {
+            const channel = await openSigningChannel(vectors, caseOf(transition));
+            signedOf(await channel.dispatch.handle(channel.channelId, statusOf(transition)));
+            const { commitmentHashes, views } = await recordOf(channel);
+            const other = poolNonceOf(0x6c);
+            await poolNonce(channel, other);
+            const status = rebound(statusOf(transition), other, 0x73);
+            const again = signedOf(await channel.dispatch.handle(channel.channelId, status));
+            expect(again.status).toBe("fresh");
+            expect(partialSignatureVerifies(again, status)).toBe(true);
+            const record = await recordOf(channel);
+            expect(record.nonces.filter(({ boundContent }) => boundContent !== null).map(({ publicNonce }) => publicNonce)).toEqual([
+                caseOf(transition).expected.public_nonce,
+                other.publicNonce,
+            ]);
+            const view = transition === "SendCommitmentSigned" ? "remote" : "local";
+            expect(record.commitmentHashes).toEqual({ ...commitmentHashes, [view]: { ...commitmentHashes[view], rotations: 1 } });
+            expect(record.views).toEqual(views);
+        },
+    );
 
-    it("refuses a third session under allow: three equations solve for the funding key", async () => {
-        const channel = await servedChannel("allow");
-        signedOf(await channel.dispatch.handle(channel.channelId, secondSessionStatus(vectors)));
-        const third = resigned(statusOf("SendCommitmentSigned"), 0x72);
-        expect(await refusedUnclaimed(channel, third)).toEqual({
-            code: "policy_refusal",
-            message: "slot COMMITMENT:4 has already served two signing sessions, the most one nonce can",
-        });
-    });
-
-    it("answers each served session again with its bytes, the reused one with its warning every time", async () => {
-        const channel = await servedChannel("allow");
-        const second = signedOf(await channel.dispatch.handle(channel.channelId, secondSessionStatus(vectors)));
+    it("answers each content again with its own bytes, each under its own nonce", async () => {
+        const channel = await openSigningChannel(vectors, caseOf("SendCommitmentSigned"));
+        const first = signedOf(await channel.dispatch.handle(channel.channelId, statusOf("SendCommitmentSigned")));
+        const other = poolNonceOf(0x6c);
+        await poolNonce(channel, other);
+        const status = rebound(statusOf("SendCommitmentSigned"), other, 0x73);
+        const second = signedOf(await channel.dispatch.handle(channel.channelId, status));
         channel.storage.ops.length = 0;
-        const secondAgain = signedOf(await channel.dispatch.handle(channel.channelId, secondSessionStatus(vectors)));
-        expect(secondAgain).toEqual(second);
-        const firstAgain = signedOf(await channel.dispatch.handle(channel.channelId, statusOf("SendCommitmentSigned")));
-        expect(firstAgain.status).toBe("already-signed");
-        expect(firstAgain.warnings).toEqual([]);
-        expect(bytesToHex(firstAgain.partialSignature)).toBe(caseOf("SendCommitmentSigned").expected.partial_signature);
-        expect(writes(channel.storage)).toEqual([]);
-    });
-
-    // Both revocations land on REVOKE:4: the device's own moves onto it with its revoked version, after its local replacement.
-    async function revocationChannel(): Promise<SigningChannel> {
-        const channel = await openSigningChannel(vectors, caseOf("CompleteReceivedRevokeAndAck"), { nonceReuse: "allow" });
-        const local = { commitmentNumber: 4, txHash: caseOf("CompleteReceivedCommitment").expected.message };
-        await updateRecord(channel, (record) => ({ ...record, commitmentHashes: { ...record.commitmentHashes, local } }));
-        return channel;
-    }
-
-    // The device's own revocation moved onto REVOKE:4, its peer half signed under the given randomness.
-    function sentOnRevokeFour(randByte: number): WireField {
-        const args = (statusOf("SendRevokeAndAck").value as { content: { content: { commitment_lock_script_args: string } } }).content
-            .content.commitment_lock_script_args;
-        const moved = mutated(statusOf("SendRevokeAndAck"), "content.slot.commitment_number", "0x4");
-        return resigned(mutated(moved, "content.content.commitment_lock_script_args", `${args.slice(0, -2)}03`), randByte);
-    }
-
-    it("keeps the complete revocation signature of a received revocation reused under allow", async () => {
-        const channel = await revocationChannel();
-        expect(signedOf(await channel.dispatch.handle(channel.channelId, sentOnRevokeFour(0x73))).status).toBe("fresh");
-        expect((await recordOf(channel)).revocations).toEqual([]);
-
-        const received = statusOf("CompleteReceivedRevokeAndAck");
-        const signed = signedOf(await channel.dispatch.handle(channel.channelId, received));
-        expect(signed.status).toBe("reused");
-        expect(signed.warnings).toEqual([{ kind: "nonce-reused", slot: "REVOKE:4" }]);
-        expect((await recordOf(channel)).revocations).toEqual([
-            { version: 3, forRemote: true, signature: caseOf("CompleteReceivedRevokeAndAck").expected.signature },
-        ]);
-    });
-
-    // The e2e agent's `--nonce-cap-bypass` over the real policy: it reads the policy's own marks, so a drift in their shape fails here.
-    it("serves a third session through the e2e agent's nonce-cap bypass, and answers its repeat as already signed with its bytes", async () => {
-        const channel = await revocationChannel();
-        const dispatch = new SignerDispatch({
-            masterSeed: MASTER_SEED,
-            commitmentLock: COMMITMENT_LOCK,
-            fundingLockCellDepsCount: 2,
-            millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
-            policy: new PolicyEngine(new SignerStore(new NonceCapBypassStorage(channel.storage)), { nonceReuse: "allow" }),
+        expect(signedOf(await channel.dispatch.handle(channel.channelId, status))).toEqual({ ...second, status: "already-signed" });
+        expect(signedOf(await channel.dispatch.handle(channel.channelId, statusOf("SendCommitmentSigned")))).toEqual({
+            ...first,
+            status: "already-signed",
         });
-        expect(signedOf(await dispatch.handle(channel.channelId, sentOnRevokeFour(0x73))).status).toBe("fresh");
-        expect(signedOf(await dispatch.handle(channel.channelId, statusOf("CompleteReceivedRevokeAndAck"))).status).toBe("reused");
-
-        const third = signedOf(await dispatch.handle(channel.channelId, sentOnRevokeFour(0x74)));
-        expect(third.status).toBe("reused");
-        channel.storage.ops.length = 0;
-        const thirdAgain = signedOf(await dispatch.handle(channel.channelId, sentOnRevokeFour(0x74)));
-        expect(thirdAgain.status).toBe("already-signed");
-        expect(bytesToHex(thirdAgain.partialSignature)).toBe(bytesToHex(third.partialSignature));
         expect(writes(channel.storage)).toEqual([]);
     });
 });
@@ -1136,6 +1479,7 @@ describe("the signing deadline", () => {
             fundingLockCellDepsCount: 2,
             millisecondsPerEpoch: 2_000,
             policy: channel.policy,
+            randomBytes: new RandomBytesMock().randomBytes,
         });
         expect(signedOf(await dispatch.handle(channel.channelId, statusOf("SendCommitmentSigned"))).deadlineMs).toBe(
             BigInt(SIGNING_DEBUG_DEADLINE_MS),
@@ -1238,6 +1582,7 @@ describe("the signing deadline", () => {
                 fundingLockCellDepsCount: 2,
                 millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
                 policy: new PolicyEngine(new SignerStore(failing)),
+                randomBytes: channel.random.randomBytes,
             });
             const signed = signedOf(await dispatch.handle(channel.channelId, statusOf("SendCommitmentSigned")));
             expect(claimed).toBe(true);
@@ -1269,21 +1614,153 @@ describe("the signing deadline", () => {
 });
 
 describe("faults", () => {
-    // The aggregated nonce was checked at the request's slot, so a claim of another one is the device's own bug.
-    it.each([
-        ["another context", { context: "COMMITMENT" as const }, "COMMITMENT:3"],
-        ["another number", { commitmentNumber: 4 }, "REVOKE:4"],
-    ])("leaves a verdict for %s than the request's slot a fault, signing nothing", async (_, skew, claimed) => {
+    const UNREGENERATED = "the stored seed does not regenerate the public nonce the request names: nothing is signed under it";
+
+    // The aggregated nonce was checked against the binding's, so a verdict naming another is the device's own bug.
+    it("leaves a verdict naming another nonce than the binding's a fault, signing nothing", async () => {
         const channel = await openSigningChannel(vectors, caseOf("SendRevokeAndAck"));
         const claim = channel.policy.checkAndClaim.bind(channel.policy);
-        channel.policy.checkAndClaim = async (keys, request) => ({ ...(await claim(keys, request)), ...skew });
-        const sign = jest.spyOn(musig2Engine, "partialSign");
+        channel.policy.checkAndClaim = async (keys, request) => ({ ...(await claim(keys, request)), nonce: poolNonceOf(0x6d) });
+        const sign = jest.spyOn(Session.prototype, "sign");
         try {
-            const cause = faultOf(await channel.dispatch.handle(channel.channelId, statusOf("SendRevokeAndAck")));
-            expect(cause).toEqual(new Error(`the gate claimed ${claimed}, not the slot REVOKE:3 the nonce was checked at`));
+            expect(faultOf(await channel.dispatch.handle(channel.channelId, statusOf("SendRevokeAndAck")))).toEqual(
+                new Error(UNREGENERATED),
+            );
             expect(sign).not.toHaveBeenCalled();
         } finally {
             sign.mockRestore();
+        }
+    });
+
+    it("leaves a pool seed that no longer regenerates its nonce a fault, signing nothing", async () => {
+        const kase = caseOf("SendCommitmentSigned");
+        const channel = await openSigningChannel(vectors, kase);
+        await updateRecord(channel, (record) => ({
+            ...record,
+            nonces: record.nonces.map((nonce) =>
+                nonce.publicNonce === kase.expected.public_nonce ? { ...nonce, seed: "6e".repeat(32) } : nonce,
+            ),
+        }));
+        const sign = jest.spyOn(Session.prototype, "sign");
+        try {
+            expect(faultOf(await channel.dispatch.handle(channel.channelId, statusOf("SendCommitmentSigned")))).toEqual(
+                new Error(UNREGENERATED),
+            );
+            expect(sign).not.toHaveBeenCalled();
+        } finally {
+            sign.mockRestore();
+        }
+    });
+
+    // The draw is the device's own: whatever it throws is never the node's malformed request.
+    it.each([new Error("no entropy"), new TypeError("crypto.getRandomValues is not a function")])(
+        "leaves a source of randomness that throws %p a fault, claiming nothing",
+        async (failure) => {
+            const channel = await openSigningChannel(vectors, caseOf("SendCommitmentSigned"));
+            const dispatch = new SignerDispatch({
+                masterSeed: MASTER_SEED,
+                commitmentLock: COMMITMENT_LOCK,
+                fundingLockCellDepsCount: 2,
+                millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
+                policy: channel.policy,
+                randomBytes: () => {
+                    throw failure;
+                },
+            });
+            channel.storage.ops.length = 0;
+            expect(faultOf(await dispatch.handle(channel.channelId, statusOf("SendCommitmentSigned")))).toBe(failure);
+            expect(writes(channel.storage)).toEqual([]);
+        },
+    );
+
+    it("leaves a source of randomness that hands back no 32 bytes a fault, claiming nothing", async () => {
+        const channel = await openSigningChannel(vectors, caseOf("SendCommitmentSigned"));
+        const dispatch = new SignerDispatch({
+            masterSeed: MASTER_SEED,
+            commitmentLock: COMMITMENT_LOCK,
+            fundingLockCellDepsCount: 2,
+            millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
+            policy: channel.policy,
+            randomBytes: (length) => new Uint8Array(length - 1),
+        });
+        channel.storage.ops.length = 0;
+        expect(faultOf(await dispatch.handle(channel.channelId, statusOf("SendCommitmentSigned")))).toEqual(
+            new TypeError("randomBytes(32) must be 32 bytes, got 31"),
+        );
+        expect(writes(channel.storage)).toEqual([]);
+    });
+
+    it("leaves a draw that repeats a seed of the pool a fault, claiming nothing", async () => {
+        const kase = caseOf("CompleteReceivedCommitment");
+        const channel = await openSigningChannel(vectors, kase);
+        const dispatch = new SignerDispatch({
+            masterSeed: MASTER_SEED,
+            commitmentLock: COMMITMENT_LOCK,
+            fundingLockCellDepsCount: 2,
+            millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
+            policy: channel.policy,
+            randomBytes: new RandomBytesMock().script(hexToBytes(kase.expected.nonce_seed)).randomBytes,
+        });
+        channel.storage.ops.length = 0;
+        expect(faultOf(await dispatch.handle(channel.channelId, statusOf("CompleteReceivedCommitment")))).toEqual(
+            new TypeError("the pool with the nonces drawn repeats a nonce or a seed"),
+        );
+        expect(writes(channel.storage)).toEqual([]);
+    });
+
+    it("hands out nothing until the storage has stored the claim, and nothing when it fails to", async () => {
+        const kase = caseOf("SendCommitmentSigned");
+        const channel = await openSigningChannel(vectors, kase);
+        let release: () => void = () => undefined;
+        const stored = new Promise<void>((resolve) => (release = resolve));
+        const held: ISignerStorage = {
+            get: (key) => channel.storage.get(key),
+            set: async (key, value) => {
+                await stored;
+                channel.storage.set(key, value);
+            },
+        };
+        const dispatch = new SignerDispatch({
+            masterSeed: MASTER_SEED,
+            commitmentLock: COMMITMENT_LOCK,
+            fundingLockCellDepsCount: 2,
+            millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
+            policy: new PolicyEngine(new SignerStore(held)),
+            randomBytes: new RandomBytesMock().randomBytes,
+        });
+        const sign = jest.spyOn(Session.prototype, "sign");
+        try {
+            const outcome = dispatch.handle(channel.channelId, statusOf("SendCommitmentSigned"));
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            expect(sign).not.toHaveBeenCalled();
+            release();
+            expect(bytesToHex(signedOf(await outcome).partialSignature)).toBe(kase.expected.partial_signature);
+        } finally {
+            sign.mockRestore();
+        }
+
+        const failure = new Error("no space left on device");
+        const failing = await openSigningChannel(vectors, kase);
+        const refusing: ISignerStorage = {
+            get: (key) => failing.storage.get(key),
+            set: () => {
+                throw failure;
+            },
+        };
+        const unstored = new SignerDispatch({
+            masterSeed: MASTER_SEED,
+            commitmentLock: COMMITMENT_LOCK,
+            fundingLockCellDepsCount: 2,
+            millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
+            policy: new PolicyEngine(new SignerStore(refusing)),
+            randomBytes: new RandomBytesMock().randomBytes,
+        });
+        const signAfterFailure = jest.spyOn(Session.prototype, "sign");
+        try {
+            expect(await unstored.handle(failing.channelId, statusOf("SendCommitmentSigned"))).toEqual({ kind: "fault", cause: failure });
+            expect(signAfterFailure).not.toHaveBeenCalled();
+        } finally {
+            signAfterFailure.mockRestore();
         }
     });
 
@@ -1303,6 +1780,7 @@ describe("faults", () => {
             fundingLockCellDepsCount: 2,
             millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
             policy: new PolicyEngine(new SignerStore(storage)),
+            randomBytes: new RandomBytesMock().randomBytes,
         });
         expect(await dispatch.handle(vectors.channel.channel_id, statusOf("SendCommitmentSigned"))).toEqual({
             kind: "fault",
@@ -1349,6 +1827,7 @@ describe("faults", () => {
             fundingLockCellDepsCount: 2,
             millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
             policy: new PolicyEngine(new SignerStore(storage)),
+            randomBytes: new RandomBytesMock().randomBytes,
         });
         expect(faultOf(await dispatch.handle(vectors.channel.channel_id, statusOf("SendCommitmentSigned")))).toBeInstanceOf(TypeError);
         expect(writes(storage)).toEqual([]);
@@ -1363,8 +1842,7 @@ describe("secret hygiene", () => {
             KEYS.tlcBaseKey,
             KEYS.musig2BaseNonce,
             KEYS.commitmentSeed,
-            deriveNonceSeed(KEYS, 4, "COMMITMENT"),
-            deriveNonceSeed(KEYS, 4, "REVOKE"),
+            ...vectors.cases.map((kase) => hexToBytes(kase.expected.nonce_seed)),
             deriveTlcKey(KEYS, 2),
         ].map(bytesToHex);
         const refusals: SignerRefusal[] = [];
@@ -1390,6 +1868,8 @@ describe("secret hygiene", () => {
         );
         await refuse("SendCommitmentSigned", mutated(statusOf("SendCommitmentSigned"), "settlement.local_amount", "0x103d6c8981"));
         await refuse("SendRevokeAndAck", resigned(mutated(statusOf("SendRevokeAndAck"), "content.slot.commitment_number", "0x4")));
+        await refuse("SendCommitmentSigned", mutated(statusOf("SendCommitmentSigned"), "content.v2.owner", vectors.device.funding_pubkey));
+        await refuse("SendCommitmentSigned", rebound(statusOf("SendCommitmentSigned"), poolNonceOf(0x6b)));
 
         expect(new Set(refusals.map((refusal) => refusal.code))).toEqual(new Set(["malformed", "unknown_channel", "policy_refusal"]));
         for (const { message } of refusals) for (const secret of secrets) expect(message).not.toContain(secret);
@@ -1404,6 +1884,8 @@ describe("handleWatchtower", () => {
     const { watchtower } = vectors;
     const APPROVAL = watchtowerApprovalOf(vectors);
     const DEVICE_SPENDS = watchtower.views.flatMap((view) => view.spends);
+    const FUNDED_SPENDS = DEVICE_SPENDS.filter((spend) => spend.required_expiry_since === null);
+    const TIMEOUT_SPENDS = DEVICE_SPENDS.filter((spend) => spend.required_expiry_since !== null);
     const INBOUND_TLC = "peer's commitment: inbound TLC by preimage";
     const SETTLEMENT = "own commitment: settlement";
     const RECORD_KEY = `${CHANNEL_RECORD_KEY_PREFIX}${CHANNEL_INDEX}`;
@@ -1441,7 +1923,7 @@ describe("handleWatchtower", () => {
         channel.storage.ops.length = 0;
         const sign = jest.spyOn(onchainSignature, "signOnchain");
         try {
-            const outcome = watchtowerRefusedOf(await channel.dispatch.handleWatchtower(channelId, status));
+            const outcome = watchtowerRefusedOf(await channel.dispatch.handleWatchtower(channelId, status, BEFORE_EXPIRY_MS));
             expect(sign).not.toHaveBeenCalled();
             expect(writes(channel.storage)).toEqual([]);
             expect([...channel.storage.map.entries()]).toEqual(before);
@@ -1455,19 +1937,78 @@ describe("handleWatchtower", () => {
         const channel = await watchtowerChannel();
         channel.storage.ops.length = 0;
         const status: WireField = { value: { type: "NoSignatureRequired" }, path: STATUS_PATH };
-        expect(await channel.dispatch.handleWatchtower(UNKNOWN_CHANNEL_ID, status)).toEqual({ kind: "idle" });
+        expect(await channel.dispatch.handleWatchtower(UNKNOWN_CHANNEL_ID, status, BEFORE_EXPIRY_MS)).toEqual({ kind: "idle" });
         expect(channel.storage.ops).toEqual([]);
     });
 
-    it.each(DEVICE_SPENDS.map((spend) => [spend.name, spend] as const))(
-        "signs %s fresh to fiber's bytes, recording the signature against its claim",
+    it("hands the watchtower's backoff over as read, reading nothing, even for a channel the device never registered", async () => {
+        const channel = await watchtowerChannel();
+        channel.storage.ops.length = 0;
+        const status: WireField = {
+            value: { type: "Backoff", retry_after_ms: "0x199ec1197c0", consecutive_expired_requests: "0x3" },
+            path: STATUS_PATH,
+        };
+        expect(await channel.dispatch.handleWatchtower(UNKNOWN_CHANNEL_ID, status, BEFORE_EXPIRY_MS)).toEqual({
+            kind: "backoff",
+            retryAfterMs: 0x199ec1197c0n,
+            consecutiveExpiredRequests: 3,
+        });
+        expect(channel.storage.ops).toEqual([]);
+    });
+
+    describe("a request's expiry, as fiber's SDK reads it", () => {
+        const spend = watchtowerSpendOf(vectors, INBOUND_TLC);
+        const expiresAtMs = Number(spend.status.expires_at_ms);
+
+        it("signs a request on its last millisecond", async () => {
+            const channel = await watchtowerChannel();
+            const outcome = watchtowerSignedOf(
+                await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(INBOUND_TLC), expiresAtMs - 1),
+            );
+            expect(bytesToHex(outcome.signature)).toBe(spend.signature.slice(2));
+            await expect(spendSignatureOf(channel, spend.request_id)).resolves.toBe(spend.signature.slice(2));
+        });
+
+        it.each([
+            ["at its expiry", expiresAtMs],
+            ["past its expiry", expiresAtMs + 1],
+        ])("leaves a request %s idle, signing and writing nothing", async (_, nowMs) => {
+            const channel = await watchtowerChannel();
+            const before = [...channel.storage.map.entries()];
+            channel.storage.ops.length = 0;
+            const sign = jest.spyOn(onchainSignature, "signOnchain");
+            try {
+                expect(await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(INBOUND_TLC), nowMs)).toEqual({
+                    kind: "idle",
+                });
+                expect(sign).not.toHaveBeenCalled();
+                expect(channel.storage.ops).toEqual([]);
+                expect([...channel.storage.map.entries()]).toEqual(before);
+            } finally {
+                sign.mockRestore();
+            }
+        });
+
+        it("signs a request whose expiry is 0, which fiber writes for one with no expiry", async () => {
+            const channel = await watchtowerChannel();
+            const status = spendStatusOf(INBOUND_TLC);
+            (status.value as Record<string, unknown>).expires_at_ms = "0x0";
+            const outcome = watchtowerSignedOf(await channel.dispatch.handleWatchtower(channel.channelId, status, expiresAtMs));
+            expect(bytesToHex(outcome.signature)).toBe(spend.signature.slice(2));
+            await expect(spendSignatureOf(channel, spend.request_id)).resolves.toBe(spend.signature.slice(2));
+        });
+    });
+
+    it.each(FUNDED_SPENDS.map((spend) => [spend.name, spend] as const))(
+        "funds %s to fiber's transaction and signs it fresh to fiber's bytes, recording the signature against its claim",
         async (_, spend) => {
             const channel = await watchtowerChannel();
-            expect(await channel.dispatch.handleWatchtower(channel.channelId, watchtowerStatusField(spend))).toEqual({
+            expect(await channel.dispatch.handleWatchtower(channel.channelId, watchtowerStatusField(spend), BEFORE_EXPIRY_MS)).toEqual({
                 kind: "signed",
                 requestId: hexToBytes(spend.request_id.slice(2)),
                 purpose: toWatchtowerKeyPurpose(spend.key_purpose),
                 signature: hexToBytes(spend.signature.slice(2)),
+                transaction: toTransaction(spend.transaction),
                 claimed: true,
             });
             await expect(spendSignatureOf(channel, spend.request_id)).resolves.toBe(spend.signature.slice(2));
@@ -1484,7 +2025,7 @@ describe("handleWatchtower", () => {
             return sign(...args);
         });
         try {
-            watchtowerSignedOf(await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(INBOUND_TLC)));
+            watchtowerSignedOf(await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(INBOUND_TLC), BEFORE_EXPIRY_MS));
             expect(spy).toHaveBeenCalledTimes(1);
             expect(claimed).toEqual([expect.objectContaining({ requestId: spend.request_id.slice(2), signature: null })]);
         } finally {
@@ -1495,11 +2036,15 @@ describe("handleWatchtower", () => {
     describe("a repeat", () => {
         it("answers it with the signature recorded, signing nothing and writing nothing", async () => {
             const channel = await watchtowerChannel();
-            const first = watchtowerSignedOf(await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(SETTLEMENT)));
+            const first = watchtowerSignedOf(
+                await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(SETTLEMENT), BEFORE_EXPIRY_MS),
+            );
             channel.storage.ops.length = 0;
             const sign = jest.spyOn(onchainSignature, "signOnchain");
             try {
-                expect(await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(SETTLEMENT))).toEqual(first);
+                expect(await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(SETTLEMENT), BEFORE_EXPIRY_MS)).toEqual(
+                    first,
+                );
                 expect(sign).not.toHaveBeenCalled();
                 expect(writes(channel.storage)).toEqual([]);
             } finally {
@@ -1510,14 +2055,16 @@ describe("handleWatchtower", () => {
         it("signs a claim whose signature was never recorded again, to the same bytes, and records them", async () => {
             const channel = await watchtowerChannel();
             const spend = watchtowerSpendOf(vectors, SETTLEMENT);
-            watchtowerSignedOf(await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(SETTLEMENT)));
+            watchtowerSignedOf(await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(SETTLEMENT), BEFORE_EXPIRY_MS));
             await updateRecord(channel, (record) => ({
                 ...record,
                 watchtowerSpends: (record.watchtowerSpends ?? []).map((claim) => ({ ...claim, signature: null })),
             }));
             const sign = jest.spyOn(onchainSignature, "signOnchain");
             try {
-                const again = watchtowerSignedOf(await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(SETTLEMENT)));
+                const again = watchtowerSignedOf(
+                    await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(SETTLEMENT), BEFORE_EXPIRY_MS),
+                );
                 expect(bytesToHex(again.signature)).toBe(spend.signature.slice(2));
                 expect(sign).toHaveBeenCalledTimes(1);
             } finally {
@@ -1532,15 +2079,16 @@ describe("handleWatchtower", () => {
     it("signs a request for the unlock of a spend it signed already unclaimed, recording nothing", async () => {
         const channel = await watchtowerChannel();
         const spend = watchtowerSpendOf(vectors, SETTLEMENT);
-        watchtowerSignedOf(await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(SETTLEMENT)));
+        watchtowerSignedOf(await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(SETTLEMENT), BEFORE_EXPIRY_MS));
         const before = [...channel.storage.map.entries()];
         channel.storage.ops.length = 0;
         const superseded = mutated(spendStatusOf(SETTLEMENT), "request_id", `0x${"0d".repeat(32)}`);
-        expect(await channel.dispatch.handleWatchtower(channel.channelId, superseded)).toEqual({
+        expect(await channel.dispatch.handleWatchtower(channel.channelId, superseded, BEFORE_EXPIRY_MS)).toEqual({
             kind: "signed",
             requestId: hexToBytes("0d".repeat(32)),
             purpose: { kind: "settlement" },
             signature: hexToBytes(spend.signature.slice(2)),
+            transaction: toTransaction(spend.transaction),
             claimed: false,
         });
         expect(writes(channel.storage)).toEqual([]);
@@ -1620,6 +2168,22 @@ describe("handleWatchtower", () => {
                 });
             });
 
+            // Fiber asks a TLC's timeout for a since only a wallet cell carries, and the device funds from the payout alone.
+            it.each(TIMEOUT_SPENDS.map((spend) => [spend.name, spend] as const))("refuses %s, naming the request", async (_, spend) => {
+                const channel = await watchtowerChannel();
+                expect(await refusedUnsigned(channel, watchtowerStatusField(spend))).toEqual({
+                    kind: "refused",
+                    requestId: hexToBytes(spend.request_id.slice(2)),
+                    purpose: toWatchtowerKeyPurpose(spend.key_purpose),
+                    error: {
+                        code: "policy_refusal",
+                        message:
+                            "watchtower timeout: the spend needs an input whose since is the absolute timestamp 0x4000000068f07bd0 or " +
+                            "later, which only a wallet cell carries, and the device funds a spend from its payout alone",
+                    },
+                });
+            });
+
             it.each(watchtower.variants.map((variant) => [variant.name, variant] as const))(
                 "refuses the variant with %s, as fiber does",
                 async (_, variant) => {
@@ -1665,14 +2229,17 @@ describe("handleWatchtower", () => {
                 fundingLockCellDepsCount: 2,
                 millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
                 policy: new PolicyEngine(new SignerStore(crashing), { watchtower: APPROVAL }),
+                randomBytes: new RandomBytesMock().randomBytes,
             });
-            expect(await dispatch.handleWatchtower(channel.channelId, spendStatusOf(INBOUND_TLC))).toEqual({
+            expect(await dispatch.handleWatchtower(channel.channelId, spendStatusOf(INBOUND_TLC), BEFORE_EXPIRY_MS)).toEqual({
                 kind: "fault",
                 cause: new Error("the device lost power"),
             });
             await expect(spendSignatureOf(channel, spend.request_id)).resolves.toBeNull();
 
-            const healed = watchtowerSignedOf(await dispatch.handleWatchtower(channel.channelId, spendStatusOf(INBOUND_TLC)));
+            const healed = watchtowerSignedOf(
+                await dispatch.handleWatchtower(channel.channelId, spendStatusOf(INBOUND_TLC), BEFORE_EXPIRY_MS),
+            );
             expect(bytesToHex(healed.signature)).toBe(spend.signature.slice(2));
             await expect(spendSignatureOf(channel, spend.request_id)).resolves.toBe(spend.signature.slice(2));
         });
@@ -1687,7 +2254,7 @@ describe("handleWatchtower", () => {
                 },
             });
             channel.storage.ops.length = 0;
-            expect(await channel.dispatch.handleWatchtower(channel.channelId, { value, path: STATUS_PATH })).toEqual({
+            expect(await channel.dispatch.handleWatchtower(channel.channelId, { value, path: STATUS_PATH }, BEFORE_EXPIRY_MS)).toEqual({
                 kind: "fault",
                 cause: failure,
             });
@@ -1698,7 +2265,7 @@ describe("handleWatchtower", () => {
             const channel = await watchtowerChannel();
             channel.storage.map.set(RECORD_KEY, "garbage");
             channel.storage.ops.length = 0;
-            const outcome = await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(INBOUND_TLC));
+            const outcome = await channel.dispatch.handleWatchtower(channel.channelId, spendStatusOf(INBOUND_TLC), BEFORE_EXPIRY_MS);
             expect(outcome).toEqual({ kind: "fault", cause: expect.any(TypeError) });
             expect(writes(channel.storage)).toEqual([]);
         });
@@ -1715,8 +2282,10 @@ describe("handleWatchtower", () => {
         ].map(bytesToHex);
         const channel = await watchtowerChannel();
         const refusals = await Promise.all([
-            channel.dispatch.handleWatchtower(UNKNOWN_CHANNEL_ID, spendStatusOf(INBOUND_TLC)),
-            ...watchtower.variants.map((variant) => channel.dispatch.handleWatchtower(channel.channelId, watchtowerStatusField(variant))),
+            channel.dispatch.handleWatchtower(UNKNOWN_CHANNEL_ID, spendStatusOf(INBOUND_TLC), BEFORE_EXPIRY_MS),
+            ...watchtower.variants.map((variant) =>
+                channel.dispatch.handleWatchtower(channel.channelId, watchtowerStatusField(variant), BEFORE_EXPIRY_MS),
+            ),
         ]);
         for (const outcome of refusals)
             for (const secret of secrets) expect(watchtowerRefusedOf(outcome).error.message).not.toContain(secret);

@@ -12,36 +12,44 @@ creation to its settlement, a payment sent, from the check of its invoice to its
 The facade performs no platform call of its own. Everything that touches the outside world is injected at construction,
 or defaults to what every runtime the SDK targets has:
 
-| Option    | Interface                                | Default                                                             |
-| --------- | ---------------------------------------- | ------------------------------------------------------------------- |
-| `storage` | `ISignerStorage` / `IAsyncSignerStorage` | None: no key-value store is shared by Node, the browsers and Hermes |
-| `fetch`   | `IFetchLike`                             | The runtime's global `fetch` ([rpc.md](./rpc.md))                   |
-| `timer`   | `ITimer`                                 | The runtime's `setTimeout` and `clearTimeout`                       |
-| `now`     | `() => number`                           | `Date.now`                                                          |
+| Option        | Interface                                | Default                                                             |
+| ------------- | ---------------------------------------- | ------------------------------------------------------------------- |
+| `storage`     | `ISignerStorage` / `IAsyncSignerStorage` | None: no key-value store is shared by Node, the browsers and Hermes |
+| `fetch`       | `IFetchLike`                             | The runtime's global `fetch` ([rpc.md](./rpc.md))                   |
+| `timer`       | `ITimer`                                 | The runtime's `setTimeout` and `clearTimeout`                       |
+| `now`         | `() => number`                           | `Date.now`                                                          |
+| `randomBytes` | `IRandomBytes`                           | The runtime's `crypto.getRandomValues`                              |
 
-The test for a default is whether all three runtimes agree on it. `fetch`, `setTimeout` and `clearTimeout` pass it; the
-storage does not. The timer's two functions are read from `globalThis` once, at construction, so a runtime
-without them fails there with a `TypeError` and not on the first tick, and they are called without a receiver, since a
-browser's `setTimeout` throws when called on anything but its window. `Date.now` is the language's and not the
-platform's, so it needs no reading. No source of randomness is injected: nothing in the facade draws one, by design
-(the indexes below).
+The test for a default is whether the runtimes have it. `fetch`, `setTimeout` and `clearTimeout` are in all three, and
+`crypto.getRandomValues` in Node and the browsers, Hermes leaving it to the app's polyfill or its own source (below); the
+storage is in none. The timer's two functions are read from `globalThis` once, at
+construction, so a runtime without them fails there with a `TypeError` and not on the first tick, and they are called
+without a receiver, since a browser's `setTimeout` throws when called on anything but its window. `Date.now` is the
+language's and not the platform's, so it needs no reading.
 
-`ITimer` belongs to `common`; `IFetchLike` is the rpc client's; the two storage interfaces are the store's ([persistence.md](./persistence.md)). The facade publishes all
-of them, since it is the first thing that lets a host construct any of the modules behind them.
+The randomness source is what the signer draws its nonces' seeds from ([signing.md](./signing.md)): the opening's, and
+the next material each signature hands fiber. `IRandomBytes` is `(length) => Uint8Array`, called without a receiver. The
+default is read from `globalThis.crypto` once, at construction, and calls `getRandomValues` on that `crypto` object, since a
+browser's throws on any other receiver; a runtime without it fails there with an `SdkError` `randomness_unavailable`, so a
+React Native app whose Hermes has no `crypto.getRandomValues` polyfill passes its own source. A host's source is only
+checked to be a function. Nothing else in the facade draws randomness: the indexes below are the clock's.
+
+`ITimer` belongs to `common`; `IFetchLike` is the rpc client's; `IRandomBytes` is the signer's; the two storage interfaces are
+the store's ([persistence.md](./persistence.md)). The facade publishes all of them, since it is the first thing that lets a host construct any of the modules behind them.
 
 What a React Native app adds to them is in [react-native.md](./react-native.md).
 
 ## The options
 
-| Option           | What it is                                                                                                                      |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `network`        | `"mainnet"`, `"testnet"`, or `{ commitmentLock, fundingLock, invoiceCurrency, fundingLockCellDepsCount, millisecondsPerEpoch }` |
-| `rpcUrl`         | The node's JSON-RPC address                                                                                                     |
-| `biscuitToken`   | The RPC's Biscuit token; omitted when the node's RPC has no auth on, or until the tenant registers                              |
-| `lspPubkey`      | The LSP node's key, the peer every channel opens to, as a compressed point on the curve; copied                                 |
-| `pollIntervalMs` | How often the node is asked about what is watched; two seconds by default, at least one millisecond                             |
-| `nonceReuse`     | `"refuse"` by default, or `"allow"`: whether a slot already served may serve a second session, never a third                    |
-| `watchtower`     | `{ destination, maxFeeShannons }`, what the watchtower's spends may pay; omitted, every spend is refused                        |
+| Option                        | What it is                                                                                                                                                                        |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `network`                     | `"mainnet"`, `"testnet"`, or `{ commitmentLock, fundingLock, invoiceCurrency, fundingLockCellDepsCount, millisecondsPerEpoch }`                                                   |
+| `rpcUrl`                      | The node's JSON-RPC address                                                                                                                                                       |
+| `biscuitToken`                | The RPC's Biscuit token; omitted when the node's RPC has no auth on, or until the tenant registers                                                                                |
+| `lspPubkey`                   | The LSP node's key, the peer every channel opens to, as a compressed point on the curve; copied                                                                                   |
+| `pollIntervalMs`              | How often the node is asked about what is watched; two seconds by default, at least one millisecond                                                                               |
+| `initialCommitmentsTimeoutMs` | How long an opening waits for its first two commitments before it hands the tx out; thirty seconds by default, at least one millisecond ([Opening a channel](#opening-a-channel)) |
+| `watchtower`                  | `{ destination, maxFeeShannons }`, what the watchtower's spends may pay; omitted, every spend is refused                                                                          |
 
 A network preset is the commitment lock and the funding lock fiber ships in its node config for that chain
 ([digest.md](./digest.md)), the currency its invoices carry there, `Fibb` on mainnet and `Fibt` on testnet, and the
@@ -56,26 +64,20 @@ to `MAX_CELL_DEPS_COUNT` (255), the epoch's length a positive integer up to `Num
 hashes are copied so the host's bytes cannot move under the device. The token is optional for the same reason the rpc client's is: a hosted node without one fails at the first
 call, loudly, while a required one would make a development chain unreachable; and a device only gets its tenant token
 once it registers, which it may do after construction (`setBiscuitToken`, below). Every value option (the network, the
-url, the token, the key, the poll interval and the nonce reuse mode) is checked at construction, with the error naming
-the field as the module that takes it calls it (`token`), and the master seed must be exactly 32 bytes, checked first;
-of the effects, what can be checked before a call is checked (the storage's `get` and `set`, `fetch`, the clock and the
-timer's `schedule` are functions). The nonce reuse mode is the policy engine's ([policy.md](./policy.md)), which checks
-it and names it `options.nonceReuse`. `"allow"` exists because Fiber's current nonce lifecycle asks for a second session
-on the slots of a channel's opening, of each round the peer starts and of each revocation round: under the default no
-channel opens against Fiber today, so a host that must work with it now sets `"allow"`, and the mode goes once Fiber's
-nonces are strict. Even under `"allow"`, a round the peer starts after one of the device's own asks for a third session
-on one slot, which is refused, so the round cannot complete at the fulfil of a payment it sent or at a payment received
-after one it fulfilled, and fiber force-closes the channel ([policy.md](./policy.md), "The known cost"). Every effect that is a bare function (`fetch`, the clock, the
-runtime's timer functions) is called without a receiver, the storage and the timer as methods of the host's own object,
-so none sees an SDK object as `this`. Nothing schedules or reads the storage until `connect()`.
+url, the token, the key, the poll interval and the wait for the first two commitments) is checked at construction, with
+the error naming the field as the module that takes it calls it (`token`), and the master seed must be exactly 32 bytes,
+checked first; of the effects, what can be checked before a call is checked (the storage's `get` and `set`, `fetch`, the
+clock, the randomness source and the timer's `schedule` are functions). Every effect that is a bare function (`fetch`,
+the clock, the randomness source, the runtime's timer functions) is called without a receiver, the storage and the timer
+as methods of the host's own object, so none sees an SDK object as `this`. Nothing schedules or reads the storage until
+`connect()`.
 
 The `watchtower` option, `SdkWatchtowerOptions`, is what the host approves a watchtower's spends for after a force close:
 `destination`, the `Script` every spend must pay, and `maxFeeShannons`, decimal shannons within a u64, how far below what
 an unlock releases the destination may be paid ([policy.md](./policy.md)). It is the policy engine's, which checks it,
 naming each field `options.watchtower.destination` and `options.watchtower.maxFeeShannons`, and copies it. Without it, and until
-`setWatchtowerApproval` gives one, every spend the node's watchtower asks for is refused, and the funds stay in the commitment lock's cell; the only destination
-fiber's watchtower pays today is the LSP node's own lock, and approving it is trusting the LSP after a force close
-([signing.md](./signing.md)).
+`setWatchtowerApproval` gives one, every spend the node's watchtower asks for is refused, and the funds stay in the commitment lock's cell. With it, the device
+funds each spend itself: the payout goes to `destination`, less a fee taken from it at fiber's rate ([signing.md](./signing.md)).
 
 `setWatchtowerApproval(approval)` replaces the approval at any time, with the constructor option's powers and checks,
 naming each field `approval.destination` and `approval.maxFeeShannons`; a refused approval throws and leaves the previous
@@ -84,9 +86,9 @@ tick at once, since fiber keeps a refused spend pending and the spend the new ap
 
 ## What gets wired
 
-Construction builds, in order, the typed store over the storage, the policy engine over the store, the nonce reuse mode
-and the watchtower's approval, the signer dispatch over the seed, the network's commitment lock, funding lock cell deps
-count and epoch length, and the engine ([signing.md](./signing.md)), the rpc client over the url, the token and `fetch`,
+Construction builds, in order, the typed store over the storage, the policy engine over the store and the watchtower's
+approval, the signer dispatch over the seed, the network's commitment lock, funding lock cell deps count and epoch
+length, the engine and the randomness source ([signing.md](./signing.md)), the rpc client over the url, the token and `fetch`,
 the tenant identity over the seed ([signing.md](./signing.md)), and the pieces this document describes: the allocator,
 the activity tracker, the device's channels (`DeviceChannelList`) and the pending opening's store
 (`PendingOpeningStore`) over the store, the hold invoices' preimages (`HoldInvoicePreimages`,
@@ -97,8 +99,9 @@ the seed, and the identity keeps only the key it derives from it; the facade hol
 
 Everything built is held in one context the facade's operations share: the network, the LSP's key, the clock, the store,
 the rpc client, the engine, the dispatch, the identity, the preimages (`preimages`), the allocator, the tracker, the
-device's channels (`channels`), the pending opening's store (`openings`), the poller, the two sets of the payments'
-hashes (`sending`, `reading`) and the facade's own `emit`. The operations are thin entry points over that context, which
+device's channels (`channels`), the pending opening's store (`openings`), the opening's wait for its first two
+commitments (`initialCommitmentsTimeoutMs`), the poller, the two sets of the payments' hashes (`sending`, `reading`) and
+the facade's own `emit`. The operations are thin entry points over that context, which
 is what keeps each flow a function of what it needs.
 
 ## `connect()` and `disconnect()`
@@ -111,37 +114,31 @@ are read by the poller's five steps, below.
 `disconnect()` never throws: it stops the poller, abandoning the step in flight so nothing of it is acted on and no tick
 follows. The instance stays usable: the next `connect()` starts polling again.
 
-A trip to the background in the middle of a round has a budget once the round is under way. Two timers of fiber's
-force-close the tenant's channel. After the device's `commitment_signed`, the ack timer fires once 30 s later unless the
-device's `CompleteReceivedRevokeAndAck` has landed. After the device's `revoke_and_ack`, or the peer's while the device
-owes its own, fiber#1701's watchdog finds the revocation nonce ledger unbalanced and closes the channel at the first
-channel check past 30 s, every 3 s in a debug build and every 60 s in release (`fiber/channel.rs:6727-6753,6760-6807`,
-`fiber/network.rs:250-254`). So a round the peer starts is timed from the device's `revoke_and_ack` to its end, two
-gaps, and one the device starts from its `commitment_signed` to its end, three ([signing.md](./signing.md), "The node
-double and the flows"). Before that, answering the peer's `commitment_signed` or opening its own round, the device is
-bounded only by the TLC's safety deadline (below). In a round the peer started, a device back 21 s after its
-revocation finished the round, and one back past the latest close (45 s on the devnet, 102 s against release nodes on
-testnet) lost its channel, closed uncooperatively with the payment left unresolved. A device in the foreground at the
-default two-second poll signs one step per channel per tick, and the next one at once after a hold invoice's release,
-which polls again.
+A trip to the background in the middle of a round costs the channel nothing while fiber waits on the device: its peer
+response timeout never judges a channel awaiting the device's signature (`fiber/channel.rs:6539-6576`), and restarts
+once the device signs. What bounds the device is the TLC's safety deadline (below). The `backgrounded-round` scenario
+leaves as its `SendRevokeAndAck` lands, comes back past the timeout and the check after it, and finishes the round with
+the channel still ready ([e2e-agent.md](./e2e-agent.md)). A device in the foreground at the default two-second poll
+signs one step per channel per tick, and the next one at once after a hold invoice's release, which polls again.
 
 ## Events
 
-`onEvent(listener)` subscribes to every event and returns the function that unsubscribes. Eleven events exist:
+`onEvent(listener)` subscribes to every event and returns the function that unsubscribes. Twelve events exist:
 
-| Event                | Payload                                    | When                                                                                 |
-| -------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------ |
-| `CHANNEL_READY`      | `channelId`                                | A channel the device opened is ready; read by the poller's channel step              |
-| `CHANNEL_CLOSED`     | `channelId`, `closure`                     | A channel the device watched is closed, under any flag, an aborted opening included  |
-| `PAYMENT_SENT`       | `paymentHashHex`, `feeShannons`, `payment` | A payment the device sent succeeded; read by the poller's payment step               |
-| `PAYMENT_FAILED`     | `paymentHashHex`, `reason`, `payment`      | A payment the device sent failed, or never ran; read by the poller's payment step    |
-| `PAYMENT_PENDING`    | `paymentHashHex`, `payment`                | An invoice of the device has a payment held on it; read by the poller's invoice step |
-| `PAYMENT_RECEIVED`   | `paymentHashHex`, `payment`                | An invoice of the device was paid with the preimage it released                      |
-| `PAYMENT_EXPIRED`    | `paymentHashHex`, `payment`                | An invoice of the device expired unpaid, its preimage never released                 |
-| `PAYMENT_CANCELLED`  | `paymentHashHex`, `payment`                | An invoice of the device was cancelled, its preimage never released                  |
-| `SIGNING`            | see below                                  | A signing request was answered or refused by the poller's signing step               |
-| `WATCHTOWER_SIGNING` | see below                                  | A watchtower spend was signed or refused by the poller's watchtower step             |
-| `ERROR`              | `error`                                    | A failed poll step, or the failure of one channel, invoice or payment inside a step  |
+| Event                | Payload                                                   | When                                                                                     |
+| -------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `CHANNEL_READY`      | `channelId`                                               | A channel the device opened is ready; read by the poller's channel step                  |
+| `CHANNEL_CLOSED`     | `channelId`, `closure`                                    | A channel the device watched is closed, under any flag, an aborted opening included      |
+| `PAYMENT_SENT`       | `paymentHashHex`, `feeShannons`, `payment`                | A payment the device sent succeeded; read by the poller's payment step                   |
+| `PAYMENT_FAILED`     | `paymentHashHex`, `reason`, `payment`                     | A payment the device sent failed, or never ran; read by the poller's payment step        |
+| `PAYMENT_PENDING`    | `paymentHashHex`, `payment`                               | An invoice of the device has a payment held on it; read by the poller's invoice step     |
+| `PAYMENT_RECEIVED`   | `paymentHashHex`, `payment`                               | An invoice of the device was paid with the preimage it released                          |
+| `PAYMENT_EXPIRED`    | `paymentHashHex`, `payment`                               | An invoice of the device expired unpaid, its preimage never released                     |
+| `PAYMENT_CANCELLED`  | `paymentHashHex`, `payment`                               | An invoice of the device was cancelled, its preimage never released                      |
+| `SIGNING`            | see below                                                 | A signing request was answered or refused by the poller's signing step                   |
+| `WATCHTOWER_SIGNING` | see below                                                 | A watchtower spend was signed or refused by the poller's watchtower step                 |
+| `WATCHTOWER_BACKOFF` | `channelId`, `retryAfterMs`, `consecutiveExpiredRequests` | Fiber's watchtower holds a channel's spends back after expired requests; once per change |
+| `ERROR`              | `error`                                                   | A failed poll step, or the failure of one channel, invoice or payment inside a step      |
 
 `closure` is how fiber's flags of the `Closed` state say the channel closed, `SdkChannelClosure`, or `null` when they
 name none or more than one; a flag the SDK does not know is left out of that count. The close's tx is not in the event:
@@ -168,10 +165,9 @@ still shows; it may follow a `CHANNEL_READY` or come without one. Both are the c
 
 `SIGNING` carries `channelId`, `requestId` (the node's request id, `0x`-prefixed hex as fiber writes it, so it can be
 matched against the node's logs as it is; `null` when the status could not be read or answered for another channel),
-`transition` (fiber's name for it, `null` in the same case), `outcome`: `"signed"` once the node took the signature,
-`"warning"` when it was signed under `nonceReuse: "allow"` as a slot's second session, or `"refused"`, which alone
-carries `error`, the signer's `{ code, message }` ([signing.md](./signing.md)), and, on any of the three, `deadlineMs`
-when there is one. `deadlineMs` is the moment, in milliseconds since the epoch and comparable with `now()`, from which
+`transition` (fiber's name for it, `null` in the same case), `outcome`: `"signed"` once the node took the signature, or
+`"refused"`, which alone carries `error`, the signer's `{ code, message }` ([signing.md](./signing.md)), and, on either,
+`deadlineMs` when there is one. `deadlineMs` is the moment, in milliseconds since the epoch and comparable with `now()`, from which
 fiber force-closes the channel if the request is still unanswered: present only on the two commitment transitions whose
 snapshot lists at least one TLC, with the channel's delay pinned. Its absence means the device cannot compute one, not
 that fiber has none: a revocation, the close, or a fulfil's commitment (which no longer lists the TLC it removes) still
@@ -197,7 +193,9 @@ spend of an unlock already signed under a new request id, so a host deduplicates
 
 `ERROR` exists because a poll tick that fails, a node that cannot be reached or an answer that cannot be read, has no
 caller to reach. It is reported as a `poll_failed` and retried at the next tick, since the alternative is a node outage
-invisible until an operation fails.
+invisible until an operation fails. A call the node refuses for its token, fiber's `-32999` (absent, expired, revoked, or
+without the right to the method), is reported as `unauthorized` instead: no retry cures it, and the host registers again
+for another token and passes it to `setBiscuitToken`.
 
 A listener that throws never breaks the facade or the other listeners; an event reaches the listeners subscribed when it
 was raised, so one added on hearing it takes the next event and not that one, and one removed during it still hears that
@@ -209,35 +207,38 @@ Every failure of the device's own is one `SdkError`, with a `code` a wallet can 
 underneath as its `cause`; a host's programming error, such as an option out of range, is a `TypeError` or a
 `RangeError`:
 
-| Code                     | When                                                                                                                                         | Cause                                |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
-| `poll_failed`            | A step of a poll tick, or one channel, invoice or payment of a step, failed                                                                  | What failed                          |
-| `clock_before_floor`     | An index was asked of a clock reading before the allocation floor                                                                            | None                                 |
-| `unknown_channel`        | An operation named a channel this device never registered                                                                                    | None                                 |
-| `opening_rejected`       | The node's answer to an opening is not what the device asked; the message names the field                                                    | None                                 |
-| `opening_conflict`       | The node's answer contradicts the device's record: a registration or a pin the policy refuses                                                | The policy's error                   |
-| `funding_tx_altered`     | The signed funding tx is not the one the opening froze, or the channel pins no funding cell to compare to                                    | The pin's conflict, or none          |
-| `funding_build_failed`   | The node failed to build the opening's funding tx once the LSP accepted it, such as a lock short of the amount or of a change cell           | The node's `RpcError`                |
-| `opening_not_accepted`   | An opening the node never answered is still unaccepted by the LSP once fiber's 30 s run out, such as a funding below its auto-accept floor   | Fiber's interruption, an `RpcError`  |
-| `opening_key_conflict`   | `openChannel` was asked under a key the device holds an opening for, with another amount, lock or cell deps                                  | None                                 |
-| `opening_in_flight`      | A new opening was asked while another key's opening is signed and not settled; `getChannelOpening` of that key settles it                    | None                                 |
-| `invoice_rejected`       | The node's invoice string is not the invoice the device asked for; the message names the field                                               | The decoder's, or none               |
-| `invoice_unpayable`      | An invoice `transfer` was handed is not one the device pays, or its hash is a twin of another payment's                                      | The decoder's, the policy's, or none |
-| `payment_in_flight`      | A payment under the hash is not reported yet: being sent, being read, watched or open                                                        | The policy's, or none                |
-| `payment_charged`        | A payment under the hash was charged a TLC, so it may have been made, and is never sent again                                                | The policy's error                   |
-| `own_invoice`            | The invoice is one of this device's own hold invoices                                                                                        | The policy's error                   |
-| `close_fee_too_high`     | The device's fee on a close, at the host's rate or the pinned commitment fee rate, is more than the 1 CKB the policy lets a close's fee take | None                                 |
-| `channel_not_ready`      | `estimateChannelClose` named a channel the node does not list ready: absent from its open channels, or in another state                      | None                                 |
-| `unknown_invoice`        | `cancelInvoice` named a hash this device recorded no invoice of                                                                              | The policy's error                   |
-| `invoice_released`       | `cancelInvoice` named an invoice whose preimage the device released                                                                          | The policy's error                   |
-| `insufficient_balance`   | The node refused a payment or its estimate for want of the device's outbound liquidity                                                       | The node's `RpcError`                |
-| `no_route`               | The node found no route for a payment or its estimate                                                                                        | The node's `RpcError`                |
-| `fee_budget_too_low`     | The node refused a payment's fee budget as below what the route needs                                                                        | The node's `RpcError`                |
-| `payment_rejected`       | The node refused a payment or its estimate with any other answer                                                                             | The node's `RpcError`                |
-| `payment_session_exists` | The node already holds a session under the payment's hash                                                                                    | The node's `RpcError`                |
-| `payment_unresolved`     | A payment's send, or its estimate, failed without a refusal: the outcome is unknown                                                          | What the call threw                  |
-| `registration_consumed`  | `LspOperatorClient` was refused a registration whose request id the node has seen                                                            | The node's `RpcError`                |
-| `registration_invalid`   | `LspOperatorClient` was refused a registration whose proof the node did not accept                                                           | The node's `RpcError`                |
+| Code                          | When                                                                                                                                                                 | Cause                                   |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| `randomness_unavailable`      | The runtime has no `crypto.getRandomValues` and the host passed no `randomBytes`                                                                                     | None                                    |
+| `unauthorized`                | The node refuses the token: absent, expired, revoked, or without the right to the method; the host registers again                                                   | The rpc client's `RpcUnauthorizedError` |
+| `poll_failed`                 | A step of a poll tick, or one channel, invoice or payment of a step, failed                                                                                          | What failed                             |
+| `clock_before_floor`          | An index was asked of a clock reading before the allocation floor                                                                                                    | None                                    |
+| `unknown_channel`             | An operation named a channel this device never registered                                                                                                            | None                                    |
+| `opening_rejected`            | The node's answer to an opening is not what the device asked; the message names the field                                                                            | None                                    |
+| `opening_conflict`            | The node's answer contradicts the device's record: a registration or a pin the policy refuses                                                                        | The policy's error                      |
+| `funding_tx_altered`          | The signed funding tx is not the one the opening froze, or the channel pins no funding cell to compare to                                                            | The pin's conflict, or none             |
+| `funding_build_failed`        | The node failed to build the opening's funding tx once the LSP accepted it, such as a lock short of the amount or of a change cell                                   | The node's `RpcError`                   |
+| `opening_not_accepted`        | An opening the node never answered is still unaccepted by the LSP once fiber's 30 s run out, such as a funding below its auto-accept floor                           | Fiber's interruption, an `RpcError`     |
+| `opening_key_conflict`        | `openChannel` was asked under a key the device holds an opening for, with another amount, lock or cell deps                                                          | None                                    |
+| `opening_in_flight`           | A new opening was asked while another key's opening is signed and not settled; `getChannelOpening` of that key settles it                                            | None                                    |
+| `initial_commitments_pending` | An opening's first two commitments are not signed within `initialCommitmentsTimeoutMs`, or the node refused its funding tx for that reason; the same call resumes it | Fiber's refusal, or none                |
+| `invoice_rejected`            | The node's invoice string is not the invoice the device asked for; the message names the field                                                                       | The decoder's, or none                  |
+| `invoice_unpayable`           | An invoice `transfer` was handed is not one the device pays, or its hash is a twin of another payment's                                                              | The decoder's, the policy's, or none    |
+| `payment_in_flight`           | A payment under the hash is not reported yet: being sent, being read, watched or open                                                                                | The policy's, or none                   |
+| `payment_charged`             | A payment under the hash was charged a TLC, so it may have been made, and is never sent again                                                                        | The policy's error                      |
+| `own_invoice`                 | The invoice is one of this device's own hold invoices                                                                                                                | The policy's error                      |
+| `close_fee_too_high`          | The device's fee on a close, at the host's rate or the pinned commitment fee rate, is more than the 1 CKB the policy lets a close's fee take                         | None                                    |
+| `channel_not_ready`           | `estimateChannelClose` named a channel the node does not list ready: absent from its open channels, or in another state                                              | None                                    |
+| `unknown_invoice`             | `cancelInvoice` named a hash this device recorded no invoice of                                                                                                      | The policy's error                      |
+| `invoice_released`            | `cancelInvoice` named an invoice whose preimage the device released                                                                                                  | The policy's error                      |
+| `insufficient_balance`        | The node refused a payment or its estimate for want of the device's outbound liquidity                                                                               | The node's `RpcError`                   |
+| `no_route`                    | The node found no route for a payment or its estimate                                                                                                                | The node's `RpcError`                   |
+| `fee_budget_too_low`          | The node refused a payment's fee budget as below what the route needs                                                                                                | The node's `RpcError`                   |
+| `payment_rejected`            | The node refused a payment or its estimate with any other answer                                                                                                     | The node's `RpcError`                   |
+| `payment_session_exists`      | The node already holds a session under the payment's hash                                                                                                            | The node's `RpcError`                   |
+| `payment_unresolved`          | A payment's send, or its estimate, failed without a refusal: the outcome is unknown                                                                                  | What the call threw                     |
+| `registration_consumed`       | `LspOperatorClient` was refused a registration whose request id the node has seen                                                                                    | The node's `RpcError`                   |
+| `registration_invalid`        | `LspOperatorClient` was refused a registration whose proof the node did not accept                                                                                   | The node's `RpcError`                   |
 
 A message says what failed and then the cause's own words. The codes grow with the operations; a wrong argument is a
 `TypeError` or a `RangeError` naming the field, as everywhere in the SDK, since it is the host's programming error and
@@ -246,7 +247,8 @@ not a condition of the device's. The amount of an opening is the policy's to bou
 `RangeError` too, before anything is written.
 
 What is not a condition of the device's comes through as its own error, unwrapped: the node's answers, through the rpc
-client's three errors ([rpc.md](./rpc.md)), on an opening, a submission, a listing, an invoice's creation, a payment's
+client's errors ([rpc.md](./rpc.md)), but for its refusal of the token, which every operation that calls the node lifts
+to `unauthorized`, on an opening, a submission, a listing, an invoice's creation, a payment's
 read and a close; a payment's send and its estimate are the exception, every failure of the call an `SdkError` by what it
 proves ([How the send ends](#how-the-send-ends)), and so are the two refusals of a registration `LspOperatorClient` names
 ([the operator's side](#the-operators-side)) and, on an opening, fiber's answers to a funding tx it failed to build,
@@ -256,8 +258,7 @@ policy's own refusal of an invoice record it cannot take; the host's own effects
 that throws or a record or alias it holds that the store refuses to read, wherever one is read, `channelEvidence`
 included; on an opening, whatever the host's signer throws; and on a submission, a signed tx that does not read as a
 transaction, a `TypeError` naming `signedTx`; and on a close or its estimate, a record without the pins its fee is
-checked against, or a ready channel without the layout its reserve is read under, a `TypeError` naming the pin
-([Closing a channel](#closing-a-channel)). An opening the device refuses, whose funding tx the node failed to build or
+checked against, a `TypeError` naming the pin ([Closing a channel](#closing-a-channel)). An opening the device refuses, whose funding tx the node failed to build or
 that the LSP did not accept drops its pending opening first, and when that drop fails the refusal keeps its code and its cause, its message ending with "the pending opening could not be dropped"
 and the drop's own words ([Opening a channel](#opening-a-channel)).
 
@@ -311,10 +312,10 @@ twice, or the read throws.
 
 **What wakes the tenant.** The LSP's operator evicts a tenant with `lsp_evict_tenant`, which fiber refuses while the
 tenant's runtime is busy, with a payment in flight, an active TLC or a pending channel operation
-(`lsp/runtime.rs:71-90`, `lsp/service.rs:481-494`). Any channel, invoice or payment call that carries the tenant's token
+(`lsp/runtime.rs:45-64`, `lsp/service.rs:960-976`). Any channel, invoice or payment call that carries the tenant's token
 brings an evicted tenant back: fiber resolves the tenant's runtime for each (`supervisor.ensure`,
-`lsp/service.rs:506-517`), `list_channels` included. The two signing statuses do not: fiber reads them from the tenant's
-store and its watchtower (`rpc/channel.rs:358-383`, `rpc/watchtower.rs:388-409`). So no step lists the node's channels
+`lsp/service.rs:987-998`), `list_channels` included. The two signing statuses do not: fiber reads them from the tenant's
+store and its watchtower (`rpc/channel.rs:521-549`, `rpc/watchtower.rs:510-534`). So no step lists the node's channels
 to find what to poll: the signing step reads the channels the activity list watches, the watchtower step the device's
 list, each asking a channel's status alone, and the channel, invoice and payment steps call the node only while
 something is watched. A device with nothing in flight, no opening, no channel open and no invoice nor payment
@@ -353,7 +354,9 @@ The channel step turns what the node lists into `CHANNEL_READY` and `CHANNEL_CLO
 watches, which the opening adds (below). It reads that list first and, when no channel is watched, calls nothing. Otherwise
 it asks `list_channels` once with `include_closed`, read through `listChannelStates` for the ids and states alone, any
 state name or flag accepted ([rpc.md](./rpc.md)), and settles each watched channel the listing shows, in the node's
-order, one at a time:
+order, one at a time. It keeps the state it read for each, in memory, for the opening's wait
+([The first two commitments](#the-first-two-commitments)), and drops it once the channel closed and is no longer watched;
+then:
 
 - `ChannelReady`, unless that is the status last announced: `CHANNEL_READY`, then the pending opening that names the
   channel settled ready, then the status recorded.
@@ -411,8 +414,7 @@ The run's `abandoned` is read before the dispatch, before the submission and bef
 its run acts on nothing, and the next channel is not polled. A signature abandoned before it was submitted is not lost:
 the claim was persisted, so the next tick signs the same slot again, which the sign-once registry answers with the same
 bytes (`already-signed`), and submits them. The same holds for a submission whose answer was lost: it is sent again and
-taken as success. Under `allow`, a slot's second session resent after a cut is still a reuse to the policy, so it is
-announced as a `warning` again.
+taken as success.
 
 ## The watchtower step
 
@@ -426,24 +428,27 @@ the policy has registered, one at a time:
 
 1. `get_watchtower_signing_status`. Fiber holds no watch row for a channel before `RemoteTxComplete` creates it, nor
    after a cooperative close, an abandon or an aborted funding deletes it, and answers `-32000` with "watched channel not
-   found" (`WATCHTOWER_UNWATCHED_ERROR`, `rpc/watchtower.rs:395-400`, `event_handler.rs:41-76`). That answer is nothing
+   found" (`WATCHTOWER_UNWATCHED_ERROR`, `rpc/watchtower.rs:517-522`, `event_handler.rs:162-218`). That answer is nothing
    pending. On an open channel the row may come yet, so the channel stays listed. On a closed one it never comes back:
    fiber creates a row at the opening's `RemoteTxComplete`, and again, when missing, on each `TenantChannelOnline` the
-   channel's `ChannelReady` or `ChannelOnline` sends (`fiber/network.rs:9698-9703`, `lsp/service.rs:611-652`,
-   `ensure_hosted_watch_channel` in `lsp/watch.rs:15-71`), and a closed channel emits neither; it removes one only once
+   channel's `ChannelReady` or `ChannelOnline` sends (`fiber/network.rs:10914-10918`, `lsp/port.rs:113-120`,
+   `lsp/service.rs:1131-1200`, `ensure_hosted_watch_channel` in `lsp/watch.rs:15-79`), and a closed channel emits neither; it removes one only once
    the channel is closed. So the channel is dropped from the list, unless the run was abandoned, and no tick asks about
    it again. A force close keeps its row, which fiber never deletes (`ChannelClosed` is notified for a cooperative close
-   alone, `fiber/network.rs:8532-8539`), so a force-closed channel is polled for as long as fiber watches it, as fiber's
+   alone, `fiber/network.rs:9671-9678`), so a force-closed channel is polled for as long as fiber watches it, as fiber's
    own watchtower keeps it. Any other answer, another message or another code, is a failure. An answer for another
    channel than the one asked is refused as `malformed`, with neither request id nor purpose, and never reaches the
    dispatch.
-2. The dispatch's `handleWatchtower`, which decodes the status, runs the watchtower's rules and the claim, and signs or
-   refuses ([signing.md](./signing.md)). Nothing pending is nothing done.
+2. The dispatch's `handleWatchtower`, with the host's clock read once the status arrived (a reading that is no count of
+   milliseconds fails the channel), which decodes the status, runs the watchtower's rules and the claim, and signs or
+   refuses ([signing.md](./signing.md)). Nothing pending is nothing done, and neither is a request past its expiry: the
+   dispatch leaves it idle, signing and writing nothing and emitting nothing, since the node refuses its submission and
+   issues the unlock again under a fresh request id once its backoff ends.
 3. A signature goes back through `submit_watchtower_signature`; `Applied` and `AlreadyApplied` are both success. Then
    the spend is marked applied, `PolicyEngine.markWatchtowerSpendApplied`, unless the dispatch signed it unclaimed, and
    `WATCHTOWER_SIGNING` is emitted. A request the watchtower pruned once a settlement confirmed
-   (`watchtower/actor.rs:1019-1058`) is answered "signature request id not found in pending requests"
-   (`rpc/watchtower.rs:463`), which is a failure of the step like any other and harmless, since the input it spent is
+   (`watchtower/actor.rs:2225-2285`) is answered "signature request id not found in pending requests"
+   (`rpc/watchtower.rs:605`), which is a failure of the step like any other and harmless, since the input it spent is
    spent. A refusal is emitted at once and nothing is submitted: the spend stays pending, and
    the funds where they are.
 
@@ -505,27 +510,38 @@ for it, so the bytes of fiber's payload and its forms on the wire live in the SD
   under the paths `verifyTenantRegistration` gives (`registration.rootSignerPubkey`, `registration.requestId`,
   `registration.signedAtMs` as a `RangeError`, `registration.signature`), through the one guard of the signer module the
   two share. It sends `lsp_register_tenant` under the operator's token and returns
-  `LspRegisteredTenant` (`{ tenantId, accessToken }`) once the answered `tenant.tenant_id` is the tenant of the key it
-  registered, as fiber's own client checks (`finish_registration`); another tenant is an `RpcResponseError` on
+  `LspRegisteredTenant` (`{ tenantId, accessToken, expiresAtMs }`) once the answered `tenant.tenant_id` is the tenant of
+  the key it registered, as fiber's own client checks (`finish_registration`); another tenant is an `RpcResponseError` on
   `response.result.tenant.tenant_id`. The id is computed from the key read before the call, so a registration changed
   meanwhile changes neither. Two of the node's refusals are the client's own, each an `SdkError` with the `RpcError` as
   its cause and a message opening "the node refuses the registration": fiber's "tenant registration request was already
   consumed" (`lsp/registry.rs:13`), a `requestId` the node has seen, is `registration_consumed`, so the backend asks the
   device for a fresh one; "invalid RootSigner registration proof: …" with one of its four reasons, a signature that fails
   verification or does not parse (secp256k1's own words) and a `signedAtMs` too far in the future or too old
-  (`lsp/service.rs:431-438`, `fiber-types/src/hosted_lsp.rs:115-124`), is `registration_invalid`. Each is matched by its code, `-32000`, and its whole
+  (`lsp/service.rs:909-916`, `fiber-types/src/hosted_lsp.rs:115-124`), is `registration_invalid`. Each is matched by its code, `-32000`, and its whole
   message (`SDK_REGISTRATION_CONSUMED_ERROR`, `SDK_REGISTRATION_INVALID_ERRORS`). Fiber's "tenant registration proof
   targets another LSP node" is not among them: the node builds the payload it verifies from its own id
-  (`rpc/lsp.rs:89-95`), so a proof for another LSP fails as a signature that does not verify. Any other refusal is the
+  (`rpc/lsp.rs:110-121`), so a proof for another LSP fails as a signature that does not verify. Any other refusal is the
   `RpcError` itself, a failed call an `RpcTransportError` and a malformed answer an `RpcResponseError` ([rpc.md](./rpc.md)).
   It verifies neither the signature nor the window: the backend does, with the two above, and the node verifies both
-  again.
+  again. `expiresAtMs` is when the token stops working, Unix milliseconds as a `bigint`, exclusive, fiber's
+  `token_ttl_secs` after the registration (`lsp/service.rs:582-595`): from then on every call under it is `unauthorized`
+  ([Errors](#errors)). Renewal is the host's: the SDK schedules nothing on it, and the device registers again, under a
+  fresh request id, for another token, which `setBiscuitToken` takes.
+- `revokeTenantTokens(tenantId)` sends `lsp_revoke_tenant_tokens` under the operator's token, which raises the tenant's
+  token epoch so every token issued to it before stops working (`lsp/registry.rs:427-439`), and returns
+  `RevokeTenantTokensResult`, `{ tenantId, tokenEpoch }`, the epoch a `bigint`, once the answered `tenant_id` is the one
+  asked; another is an `RpcResponseError` on `response.result.tenant_id`. A `tenantId` that is not 32 bytes of
+  lowercase hex without a prefix is a `TypeError` before anything is sent. The device's next registration gets a token
+  of the new epoch. A tenant the node does not know, and any other refusal, is the `RpcError` itself.
+- A call of the client the node refuses for the operator's token is `unauthorized`, as the facade's are.
 - `getStatus()` reads the node's `lsp_get_status` under the operator's token and returns `LspNodeStatus`, `{ publicNodeId,
 tenantStoreRoot, registeredTenants, activeTenants }`: the LSP's public key, 33 bytes, the folder of its tenant store as
   fiber prints it, and its two tenant counts as `bigint`s ([rpc.md](./rpc.md)). It is for the backend's startup check: the
   `lspPubkey` the backend and its devices are configured with must be `publicNodeId`, the key fiber builds every
   registration's payload from, or every registration fails. The client holds no key of its own to compare it to, so the
-  comparison is the backend's; the method's failures are the rpc client's three errors.
+  comparison is the backend's; the method's failures are the rpc client's errors, its refusal of the token lifted to
+  `unauthorized`.
 
 ## Opening a channel
 
@@ -538,7 +554,7 @@ the LSP and answers with the funding tx it froze, and `submit_signed_funding_tx`
   the node's answer as just read, which the device does not hold, so writing to it changes nothing the device keeps.
   `fundingTxHash` is the frozen tx's hash, `0x` lowercase hex, the one the pinned funding out point holds: CKB's hash
   covers no witness, so it is also the hash of the tx once signed, and the one fiber lists as the channel's out point
-  (`get_funding_transaction_outpoint`, `fiber/channel.rs:8535-8540`, `rpc/channel.rs:528`).
+  (`get_funding_transaction_outpoint`, `fiber/channel.rs:8268-8273`, `rpc/channel.rs:696`).
 - `submitFundingTx(channelId, signedTx)` hands the node the funding tx the host signed, once it is the one the opening
   froze. It settles once the node took the tx; `CHANNEL_READY` tells when the channel is ready.
 - `openChannel(openingKey, amountShannons, userLock, signFundingInputs, userLockCellDeps?)` is the two joined, the host's
@@ -573,6 +589,11 @@ user's cells, and without them it resolves only the chain's genesis scripts, so 
 channel ([rpc.md](./rpc.md)). Each is checked as a cell dep and refused by its position before anything is written. An
 empty list is none, as fiber reads it, so it is neither sent nor recorded; their order is part of the request.
 
+The material is built, and its nonces stored, before the request leaves the device: the signer draws the opening's
+nonces from the randomness source and records them in the index's record, named by the opening's temporary id, so a
+retry of the same opening sends the same ones ([signing.md](./signing.md)). A record at the index that holds another
+opening, which only a broken store leaves, is `opening_conflict`, the opening dropped and nothing sent.
+
 ### The check of the answer
 
 The node answers with the channel's id, the unsigned funding tx and the opening context, the terms it froze, each read
@@ -583,9 +604,8 @@ anything of them is written; every failure is `opening_rejected`, naming the fie
    the channel id is fiber's id of the two TLC base keys, `tenantChannelId` ([digest.md](./digest.md)).
 2. The commitment delay and the fee rate are the ones sent.
 3. `localAmountShannons` is the amount funded.
-4. The device's reserve is `reservedCkbShannons` over the user's lock under one of the two lock layouts, and the peer's
-   is the same over its `remoteShutdownScript` under a layout the device's matched: one layout for both
-   ([policy.md](./policy.md)).
+4. The device's reserve is `reservedCkbShannons` over the user's lock, and the peer's is the same over its
+   `remoteShutdownScript` ([policy.md](./policy.md)).
 5. The local amount is at least the device's reserve, and the remote amount at least the peer's.
 6. Output 0 of the funding tx (`FUNDING_OUTPUT_INDEX`) exists, with no type script and empty data.
 7. The peer's funding key, the context's `remoteFundingKey`, is a point on the curve and not the device's own, and
@@ -616,11 +636,39 @@ the signing gate holds the channel to is written before the tx leaves the device
    drops it on fiber's "watched channel not found", which is fiber's answer for any channel before its funding
    ([The watchtower step](#the-watchtower-step)).
 
-Once watched, the channel is served by the signing step, so its first commitments are signed while the host holds the
-tx. A registration or a pin the policy refuses, a `ChannelRegistrationError` (the id already another index's, the index
+Once watched, the channel is served by the signing step, which signs its first commitments before the tx is handed out
+(below). A registration or a pin the policy refuses, a `ChannelRegistrationError` (the id already another index's, the index
 another channel's, a lost race for the name) or a `ChannelPinError`, is `opening_conflict` with the policy's error as its
 cause: the node's answer contradicts what the device recorded. Any other failure, a storage that throws or a record it
 cannot read, passes through as itself.
+
+### The first two commitments
+
+Fiber takes the funding tx only once both opening commitments are signed: `submit_signed_funding_tx` refuses it until the
+channel is `SigningCommitment` with `COMMITMENT_SIGNED_SENT` and its latest commitment is built
+(`fiber/channel.rs:4012-4023`). That composite holds both bits, `OUR_COMMITMENT_SIGNED_SENT`, set once the device's
+signature over the peer's commitment went out, and `THEIR_COMMITMENT_SIGNED_SENT`, set once the peer's signature over
+the device's own verified and its commitment was accepted (`:12733-12737`, `:12838-12843`). So, after the pins and before
+the tx is handed out, the opening waits until the channel step last read the channel from `list_channels` as
+`SigningCommitment` with both bits (`SDK_FUNDING_SUBMITTABLE_STATE`), or in a state past it, `AwaitingTxSignatures`,
+`AwaitingChannelReady` or `ChannelReady` (`SDK_FUNDING_SUBMITTED_STATE_NAMES`), which an external funding reaches only
+once fiber holds the signed tx (`:9406-9408`), so that a submission there is answered as already taken. The bits are read
+by name: fiber writes the composite `COMMITMENT_SIGNED_SENT` in `state_flags` as soon as either is set. The device's
+record is not the condition: it holds both views as soon as the second signature is made, before its submission reaches
+the node, or when that submission is lost. The wait asks the poller for a tick at once, the channel being watched by
+then, and reads the kept state again every 250 ms (`SDK_INITIAL_COMMITMENTS_RECHECK_MS`) on the host's timer, up to
+`initialCommitmentsTimeoutMs`, 30 s by default (`DEFAULT_INITIAL_COMMITMENTS_TIMEOUT_MS`), the last read at the deadline
+itself. The channel step keeps the state and the signing step signs the commitments, each submission asking for a tick of
+its own, so the wait needs `connect()`: a facade that is not polling waits out its whole deadline.
+
+Past the deadline the opening is `initial_commitments_pending`, kept and named, the channel registered, watched and
+listed, so the signing step goes on serving it; the same call resumes it, the identical request answered with the same
+opening and every pin already in place, and waits again. `prepareChannelOpen` hands the tx out, and `openChannel` calls
+the host's signer, only after the wait, so the host never signs the inputs of an opening whose funding tx the node would
+refuse as early. A `submitFundingTx` sent before both commitments anyway meets fiber's `-32000` "Invalid state: Cannot submit signed
+external funding tx until peer CommitmentSigned is verified; state …" (`SDK_FUNDING_EARLY_ERROR`, matched by its code and
+that literal prefix), which is `initial_commitments_pending` too, the node's `RpcError` as its cause; the opening is kept,
+and the same call later submits it.
 
 ### The pending opening
 
@@ -647,27 +695,27 @@ index. So the device records the opening, under `fiber-lsp-sdk:opening`, before 
   its funding tx, `funding_build_failed`, or when the LSP did not accept it, `opening_not_accepted` (both below), by its
   index, so an opening another call wrote meanwhile survives.
 - **Kept** on every other failure of the request itself. Fiber answers an open interrupted after 30 seconds with "tenant
-  opening interrupted; retry the same request" (`rpc/channel.rs:325-338`) and a stopped one with "tenant channel opening
-  stopped" (`network.rs:8556-8560`), both keeping the opening on its side; past the lookup below, neither can be told
+  opening interrupted; retry the same request" (`rpc/channel.rs:478-495`) and a stopped one with "tenant channel opening
+  stopped" (`network.rs:9695-9699`), both keeping the opening on its side; past the lookup below, neither can be told
   from a lost answer or any other error, and a final refusal retried only meets the refusal again.
 
 **A funding tx the node failed to build.** Fiber builds the tenant's funding tx once, when the LSP accepts the channel
-(`ChannelAcceptedForExternalFunding`, `fiber/network.rs:2766-2935`), from the user's lock alone at that tip: a lock
+(`ChannelAcceptedForExternalFunding`, `fiber/network.rs:2834-3012`), from the user's lock alone at that tip: a lock
 short of the amount, or whose change would not fill a cell, fails CKB's balancer, as can the chain actor. Its five
 answers to the waiting call, each `-32000`, are `SDK_FUNDING_BUILD_FAILED_ERRORS`: the prefix
-`Failed to build unsigned funding tx:` followed by the builder's error or by `empty result` (`:2892-2909`), the
-prefixes `Failed to start external funding tx collaboration:` and `Channel recv error:` followed by theirs (`:2876`,
-`:2918-2921`), and the whole `Timeout waiting for unsigned funding tx` (`:2929-2932`), matched by the code and that
+`Failed to build unsigned funding tx:` followed by the builder's error or by `empty result` (`:2962-2982`), the
+prefixes `Failed to start external funding tx collaboration:` and `Channel recv error:` followed by theirs (`:2945-2950`,
+`:2989-2992`), and the whole `Timeout waiting for unsigned funding tx` (`:2999-3003`), matched by the code and that
 literal prefix or whole message, the builder's own words left free. Fiber consumed the opening's reply port and never
 builds again, so the signer's channel stays `NegotiatingFunding` with both inits sent, listed by `list_channels`, and an
-identical request finds the opening unbuilt and waits on it (`:3810-3853`, `:3907-3915`) until the RPC's 30 s run out,
+identical request finds the opening unbuilt and waits on it (`:4121-4179`, `:3979-3986`) until the RPC's 30 s run out,
 again and again until the external funding timeout aborts the channel. A tenant cannot end it sooner:
-`abandon_channel` is the operator's alone (`rpc/tenant.rs:91-92`, its reason at `:129-134`), and `shutdown_channel`
-refuses a channel still negotiating, forced or not (`fiber/channel.rs:2760-2786`, `:2813-2834`). So the device drops the
+`abandon_channel` is the operator's alone (`rpc/tenant.rs:160-161`, its reason at `rpc/tenant/tests.rs:485-489`), and `shutdown_channel`
+refuses a channel still negotiating, forced or not (`fiber/channel.rs:2279-2310`, `:11786-11788`). So the device drops the
 opening: `funding_build_failed`, the node's `RpcError` as cause, and the next call, the same one included, opens under a
 fresh index, a fresh signer fiber negotiates at once beside the dead one. When the balancer refused, no tx exists, so
 none of the user's cells is held for it: the inputs are kept out of later builds only once one balances
-(`ckb/funding/funding_tx.rs:756-759`).
+(`ckb/funding/funding_tx.rs:790-792`).
 
 The dead channel stays listed until fiber aborts it, `external_funding_timeout_seconds` on, and then deletes it:
 `listChannels` shows it `opening` with `hasRecord: false`, as any channel the device never registered, since the device
@@ -677,23 +725,23 @@ A refused build whose answer reached no one, past the RPC's 30 s, leaves the ope
 as above until the abort, and the next one after it opens afresh on fiber's side.
 
 **An opening the LSP did not accept.** The LSP accepts a tenant's open at once when its funding past the device's
-reserve, the open's `funding_amount` (`fiber/channel.rs:5121-5125`), reaches its
-`open_channel_auto_accept_min_ckb_funding_amount`, 100 CKB by default (`fiber/network.rs:2231-2239`,
-`fiber/config.rs:36`); below it, it holds the open for an operator to accept and answers nothing (`:2256-2263`). The
-tenant's channel then keeps its temporary id and `NegotiatingFunding(OUR_INIT_SENT)` (`fiber/channel.rs:5159-5161`),
+reserve, the open's `funding_amount` (`fiber/channel.rs:5282-5286`), reaches its
+`open_channel_auto_accept_min_ckb_funding_amount`, 100 CKB by default (`fiber/network.rs:2093-2101`,
+`fiber/config.rs:36`); below it, it holds the open for an operator to accept and answers nothing (`:2128-2136`). The
+tenant's channel then keeps its temporary id and `NegotiatingFunding(OUR_INIT_SENT)` (`fiber/channel.rs:5318-5320`),
 the call waits until the RPC's 30 s run out, and every identical request waits again, until the external funding
-timeout aborts the channel, when the next one starts the same signer over (`network.rs:3810-3880`). So on fiber's
+timeout aborts the channel, when the next one starts the same signer over (`network.rs:4121-4258`). So on fiber's
 interruption (`SDK_OPENING_INTERRUPTED_ERROR`, the prefix `tenant opening interrupted; retry the same request:` and
 `-32000`) of an opening the node never answered, the device asks `only_pending` for the channel under its temporary
 id, `tenantTemporaryChannelId`, fiber's `derive_temp_channel_id_from_tlc_key` of the opening's TLC base key and 33 zero
-bytes (`fiber/channel.rs:5924-5927`, `network.rs:3783-3785`), wanting it `NegotiatingFunding` with exactly the flags
+bytes (`fiber/channel.rs:6107-6110`, `network.rs:4100-4101`), wanting it `NegotiatingFunding` with exactly the flags
 `OUR_INIT_SENT` and `INIT_SENT` (`SDK_UNACCEPTED_OPENING_STATE`: fiber writes each flag whose bits overlap the state's,
 and `INIT_SENT` is both sides', `fiber-json-types/src/channel.rs:20-27`, `serde_utils.rs:475-483`). Fiber lists that
 state from the channel's record of its opening until the channel's actor has handled a message, and from the state it
-stores at the end of each one after (`rpc/channel.rs:605-621`, `fiber/channel.rs:5297-5298`): the first is the
+stores at the end of each one after (`rpc/channel.rs:774-790`, `fiber/channel.rs:5492`): the first is the
 `MaintainChannelTlcs` tick, `CHECK_CHANNELS_INTERVAL` after the actor starts, 60 s in a release build and 3 s in a debug
-one (`fiber/channel.rs:5368-5370`, `network.rs:249-254`). An accept moves the channel's state to its final id before
-the network actor moves the open record (`fiber/channel.rs:639-649`, `network.rs:2802`), and in between the record
+one (`fiber/channel.rs:5584-5586`, `network.rs:279-283`). An accept moves the channel's state to its final id before
+the network actor moves the open record (`fiber/channel.rs:685-700`, `network.rs:2876`), and in between the record
 alone lists the accepted opening so under the temporary id. So a listing that shows it unaccepted is asked again
 `SDK_OPENING_ACCEPT_RECHECK_MS` later, 2 s on the host's timer, longer than that one message; shown so again, the LSP
 did not accept it: the device drops the opening, `opening_not_accepted` with the interruption as cause, and the next
@@ -707,19 +755,21 @@ An opening given up for good is not the device's to cancel: fiber aborts one lef
 timeout passes (`external_funding_timeout_seconds`, 300 by default), the channel step announces `CHANNEL_CLOSED` for it
 if it was watched, and the next same call opens afresh under a new index.
 
-| Failure                                     | Error                                                             | The pending opening                                     |
-| ------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------- |
-| An argument, the signer included            | `TypeError`, or the policy's `RangeError` naming `fundedShannons` | Untouched: nothing written or sent                      |
-| The index's allocation                      | `clock_before_floor`                                              | Untouched                                               |
-| `only_pending`, resuming a named one        | The rpc client's                                                  | Kept                                                    |
-| The opening, its answer unreadable included | The rpc client's                                                  | Kept                                                    |
-| The node's failed build of the funding tx   | `funding_build_failed`                                            | Dropped                                                 |
-| The LSP's silence past fiber's 30 s         | `opening_not_accepted`                                            | Dropped                                                 |
-| The check                                   | `opening_rejected`                                                | Dropped                                                 |
-| A registration or pin the policy refuses    | `opening_conflict`                                                | Dropped                                                 |
-| The storage                                 | Its own                                                           | Kept as last written                                    |
-| The host's signer, in `openChannel`         | Its own                                                           | Kept, named; the channel registered, watched and listed |
-| The submission                              | Below                                                             | Kept, signed, until the channel step settles it         |
+| Failure                                      | Error                                                             | The pending opening                                     |
+| -------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------- |
+| An argument, the signer included             | `TypeError`, or the policy's `RangeError` naming `fundedShannons` | Untouched: nothing written or sent                      |
+| The index's allocation                       | `clock_before_floor`                                              | Untouched                                               |
+| `only_pending`, resuming a named one         | The rpc client's                                                  | Kept                                                    |
+| The opening, its answer unreadable included  | The rpc client's                                                  | Kept                                                    |
+| The node's failed build of the funding tx    | `funding_build_failed`                                            | Dropped                                                 |
+| The LSP's silence past fiber's 30 s          | `opening_not_accepted`                                            | Dropped                                                 |
+| The check                                    | `opening_rejected`                                                | Dropped                                                 |
+| The index's record, another opening's        | `opening_conflict`                                                | Dropped                                                 |
+| A registration or pin the policy refuses     | `opening_conflict`                                                | Dropped                                                 |
+| The first two commitments, past the deadline | `initial_commitments_pending`                                     | Kept, named; the channel registered, watched and listed |
+| The storage                                  | Its own                                                           | Kept as last written                                    |
+| The host's signer, in `openChannel`          | Its own                                                           | Kept, named; the channel registered, watched and listed |
+| The submission                               | Below                                                             | Kept, signed, until the channel step settles it         |
 
 A drop that fails leaves the refusal its code and its cause, its message saying the opening could not be dropped and why;
 the next same call drops the leftover again, or finds it aborted.
@@ -769,16 +819,16 @@ from the record alone. A failed listing passes through as itself.
 `SdkSignFundingInputs`, `(unsignedFundingTx: Transaction) => Promise<Uint8Array[]>`, is checked to be a function with
 the other arguments, before anything is written or sent, called without a receiver, and handed a copy of the tx as the
 node froze it, which it may write to freely; its witnesses are a placeholder `WitnessArgs` per lock group, not per input, with a
-lock of 65 zero bytes (`ckb/funding/funding_tx.rs:58-68`, `:578-585`). The device judged the funding cell alone: it cannot read the chain, so it
+lock of 65 zero bytes (`ckb/funding/funding_tx.rs:58-68`, `:601-608`). The device judged the funding cell alone: it cannot read the chain, so it
 knows neither the cells the inputs spend nor what they hold, and the change outputs, the user's and the LSP's, are what
 those amounts decide. Resolving each input and checking what it pays, that what the user's inputs hold, less the amount
 funded and the fee, comes back to the user, and that the fee is one the user accepts, is therefore the signer's duty,
 before it signs. It resolves the whole list of witnesses by position, leaving the slots of other parties as they came, because the SDK replaces the
-list and fiber merges it by index (`fiber/channel.rs:5675-5694`). It resolves the witnesses and nothing else: the device puts them on its own copy of the frozen tx, so no change
+list and fiber merges it by index (`fiber/channel.rs:5843-5862`). It resolves the witnesses and nothing else: the device puts them on its own copy of the frozen tx, so no change
 the signer makes to what it was handed reaches the submission, and the funding cell, pinned by the tx's hash, cannot move.
 The result is checked to be a list of byte arrays, a `TypeError` naming `signFundingInputs result`; how many witnesses
-the tx takes is not fiber's to judge: it compares only the tx without its witnesses and the funding cell (`fiber/channel.rs:4084-4098`,
-`:11045-11118`, which reads no witness). CKB judges the witnesses at broadcast, after `openChannel` resolved, and a bad list aborts the
+the tx takes is not fiber's to judge: it compares only the tx without its witnesses and the funding cell (`fiber/channel.rs:3887-3901`,
+`:9816-9889`, which reads no witness). CKB judges the witnesses at broadcast, after `openChannel` resolved, and a bad list aborts the
 opening. What the signer throws comes through as itself, with the
 opening kept, so the identical call resumes it.
 
@@ -788,16 +838,13 @@ SDK's spelling through signs another transaction.
 
 ### The device's reserve
 
-`computeSdkChannelReserves(userLock)` is a pure function, needing no instance: the device's reserve on a channel that lock
-would fund, `SdkChannelReserves`, `{ legacy, fullPaymentHash }` in decimal shannons. Each is fiber's `reserved_capacity`
-over the lock (`fiber/channel.rs:5971-6009`): the capacity a cell of that lock occupies, its args counted at no fewer
-than the commitment lock's, 57 bytes under `legacy` and 58 under `fullPaymentHash` (`fiber-types/src/channel.rs:1559-1565`),
-plus the 1 CKB kept for the close's fee; on a lock of 20 bytes of args, 99 and 100 CKB. They are the two values the
-registration pins ([policy.md](./policy.md)), and the node's first commitment picks one, which no answer before it
-states. At this SDK's pin fiber opens every new channel under `fullPaymentHash` (`create_outbound_channel_with_external_funding`
-through `required_new_channel_features`, `fiber/network.rs:7640`, `:7922-7934`), the larger of the two and the one an
-opening is quoted with; the check of the answer still takes either ([The check of the answer](#the-check-of-the-answer)).
-The lock is checked as a script, a `TypeError` naming `userLock`; nothing is read, written or sent.
+`computeSdkChannelReserve(userLock)` is a pure function, needing no instance: the device's reserve on a channel that lock
+would fund, in decimal shannons. It is fiber's `reserved_capacity` over the lock (`fiber/channel.rs:6168-6200`): the
+capacity a cell of that lock occupies, its args counted at no fewer than the commitment lock's 58 bytes
+(`ChannelFeatures::LOCK_ARGS_LEN`, `fiber-types/src/channel.rs:1695`), plus the 1 CKB kept for the close's fee; 100 CKB
+on a lock of up to 58 bytes of args, and 1 CKB more per byte past them. It is the value the registration pins
+([policy.md](./policy.md)) and the opening context states as `local_reserved_ckb_amount`. The lock is checked as a script,
+a `TypeError` naming `userLock`; nothing is read, written or sent.
 
 ### The submission
 
@@ -840,13 +887,13 @@ unwrapped, and nothing is written.
 
 ### What the record and the node add
 
-| Field                      | Source                                                                                                                                                                                                             | `null`                                                                                       |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
-| `localReservedCkbShannons` | The record's reserve under its pinned `lockLayout`: fiber's `reserved_capacity` of the user's lock ([The device's reserve](#the-devices-reserve)), which the opening context states as `local_reserved_ckb_amount` | No record, or no commitment signed yet: the device's first signed commitment pins the layout |
-| `fundingTxHash`            | The record's `fundingOutPoint`, the frozen tx's hash the opening pinned, `0x` hex: fiber's `channel_outpoint` tx hash                                                                                              | No record, or no funding cell pinned                                                         |
-| `remoteCloseScript`        | The record's `remoteCloseScript` term, the opening context's `remote_shutdown_script` (`fiber-json-types/src/channel.rs:271`), decoded afresh on every listing                                                     | No record, or no terms pinned                                                                |
-| `closeTxHash`              | The node's `shutdown_transaction_hash` (`rpc/channel.rs:567`), `0x` hex, set as the close confirms (`fiber/channel.rs:11842`): on a force close, the commitment's                                                  | Until fiber saw a close confirmed                                                            |
-| `closure`                  | The flags of the node's `Closed` state, below                                                                                                                                                                      | Any state but `Closed`, or flags that name no single closure                                 |
+| Field                      | Source                                                                                                                                                                                              | `null`                                                       |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `localReservedCkbShannons` | The reserve the registration pinned: fiber's `reserved_capacity` of the user's lock ([The device's reserve](#the-devices-reserve)), which the opening context states as `local_reserved_ckb_amount` | No record                                                    |
+| `fundingTxHash`            | The record's `fundingOutPoint`, the frozen tx's hash the opening pinned, `0x` hex: fiber's `channel_outpoint` tx hash                                                                               | No record, or no funding cell pinned                         |
+| `remoteCloseScript`        | The record's `remoteCloseScript` term, the opening context's `remote_shutdown_script` (`fiber-json-types/src/channel.rs:279`), decoded afresh on every listing                                      | No record, or no terms pinned                                |
+| `closeTxHash`              | The node's `shutdown_transaction_hash` (`rpc/channel.rs:736`), `0x` hex, set as the close confirms (`fiber/channel.rs:10506`): on a force close, the commitment's                                   | Until fiber saw a close confirmed                            |
+| `closure`                  | The flags of the node's `Closed` state, below                                                                                                                                                       | Any state but `Closed`, or flags that name no single closure |
 
 The first three are the device's own pins, read from its record only behind a name the store resolves; a name whose
 record is gone, which only a broken store leaves, shows `hasRecord` with the three `null`. The pins are what the device
@@ -858,16 +905,16 @@ The closure is one of four, `SDK_CHANNEL_CLOSURES`:
 
 | Closure       | Fiber's flags                                                                                                                                                             |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cooperative` | `COOPERATIVE`, the close both sides signed (`fiber/channel.rs:11839`)                                                                                                     |
-| `force`       | `UNCOOPERATIVE_LOCAL` or `UNCOOPERATIVE_REMOTE`, either side's commitment on chain, with `WAITING_ONCHAIN_SETTLEMENT` beside it until its outputs settle (`:11826-11836`) |
-| `abandoned`   | `ABANDONED`, an opening abandoned (`:4322`)                                                                                                                               |
-| `aborted`     | `FUNDING_ABORTED`, an opening fiber aborted unfunded (`:1079`, `:4350`)                                                                                                   |
+| `cooperative` | `COOPERATIVE`, the close both sides signed (`fiber/channel.rs:10500`)                                                                                                     |
+| `force`       | `UNCOOPERATIVE_LOCAL` or `UNCOOPERATIVE_REMOTE`, either side's commitment on chain, with `WAITING_ONCHAIN_SETTLEMENT` beside it until its outputs settle (`:10487-10497`) |
+| `abandoned`   | `ABANDONED`, an opening abandoned (`:4267`)                                                                                                                               |
+| `aborted`     | `FUNDING_ABORTED`, an opening fiber aborted unfunded (`:1194`, `:4300`)                                                                                                   |
 
 Fiber writes one closure per close, so flags that name none (`WAITING_ONCHAIN_SETTLEMENT` alone, or no flag) or two (a
 pair fiber never writes) show `null` rather than a guess; the map is keyed by every `Closed` flag the rpc client knows,
 so one added there fails to compile until it is mapped. The internal `ONCHAIN_SETTLEMENT_CONFIRMED` never reaches the
 JSON, whose flags are the six (`fiber-json-types/src/channel.rs:78-88`, `serde_utils.rs:475-483`). Fiber deletes an
-abandoned or aborted opening's state as its actor stops (`fiber/network.rs:8577-8589`), so `listChannels` shows those
+abandoned or aborted opening's state as its actor stops (`fiber/network.rs:9716-9728`), so `listChannels` shows those
 two closures only until then, and after it the channel is absent.
 
 ### The balance
@@ -934,7 +981,7 @@ when omitted: fiber has no default, and a tenant's invoice without an expiry fai
 
 The final delta is fiber's `DEFAULT_FINAL_TLC_EXPIRY_DELTA`, the one its own suite sends. Left out, fiber's `new_invoice`
 writes its minimum, two thirds of its default commitment delay (160 minutes in a release build), and fiber fails a
-received TLC once its expiry is within two thirds of the channel's delay and 60 seconds of now (`channel.rs:3559-3592`):
+received TLC once its expiry is within two thirds of the channel's delay and 60 seconds of now (`channel.rs:3369-3437`):
 a payment under that delta would arrive with no margin left to release it. It is not an option: a delta shorter than the
 release's margin ([The invoice step](#the-invoice-step)) would leave every payment of the invoice unreleasable.
 
@@ -955,7 +1002,7 @@ and one never watched is never released. A retry allocates another index, so ano
 
 Fiber signs a tenant's invoice with a key of the tenant's that the LSP generated and keeps (`tenant_pubkey`,
 `rpc/invoice.rs:107-118`), not with the LSP's, and writes a trampoline route hint to the LSP, its feature bit and the
-final delta on every tenant invoice (`rpc/invoice.rs:184-197`). `checkTenantInvoice` holds the string to that shape and to
+final delta on every tenant invoice (`rpc/invoice.rs:211-222`, `:446-463`). `checkTenantInvoice` holds the string to that shape and to
 what the device asked, before the host is handed it; every failure is `invoice_rejected`, naming the field or the
 attribute, in this order:
 
@@ -992,7 +1039,7 @@ they just signed. It reads the activity list and, when no invoice is watched, ca
 
 - **`Open`**: nothing, and the invoice stays watched. Fiber itself answers an `Open` invoice past its expiry as `Expired`.
 - **`Received`**: fiber's word that a payment of the invoice is committed in both of the tenant's commitments
-  (`channel.rs:1337-1366`). The first time, the receive is recorded `pending` in the history (the amount the hold invoice
+  (`channel.rs:1443-1470`). The first time, the receive is recorded `pending` in the history (the amount the hold invoice
   record keeps, the node's string and its description), `PAYMENT_PENDING` goes out, then the status is marked, and the release is
   tried on every tick the invoice stays `Received`:
   1. The record is read (`readHoldInvoice`).
@@ -1023,7 +1070,7 @@ and the invoice never ends as `PAYMENT_EXPIRED`. Any other
 refusal, `algorithm_mismatch` among them, never resolves on its own and is a `poll_failed`. A waiting release ends the
 invoice when it can no longer be paid: past its expiry and with no view of any channel it lists still showing a TLC of it
 (`listsHoldInvoiceTlc`), it is `PAYMENT_EXPIRED` and no longer watched. Fiber keeps an invoice whose TLC failed
-`Received` for good (`network.rs:4568-4573`), so nothing else would end it. The expiry is fiber's `is_expired`, read off
+`Received` for good (`network.rs:5131-5136`), so nothing else would end it. The expiry is fiber's `is_expired`, read off
 the string `get_invoice` returns, decoded and held to the watched hash: past it once the timestamp plus the expiry is
 strictly below the clock's reading the release took, so the exact millisecond is not past it, and an invoice without an
 expiry never is.
@@ -1037,7 +1084,7 @@ pays it, and an `Expired` or `Cancelled` one whose preimage it released, since t
 settled again should fiber report it `Received`.
 
 A settlement fiber answers with `-32000` and "Invoice is already paid" (`SDK_INVOICE_ALREADY_PAID_ERROR`,
-`network.rs:4990`), which it does once the fulfil is applied, is the settlement done: `Paid` confirms it on the next tick.
+`network.rs:5613`), which it does once the fulfil is applied, is the settlement done: `Paid` confirms it on the next tick.
 Any other refusal, under that code with another message included, is a `poll_failed`.
 
 The events are at least once, as everywhere: each is emitted only while the run stands and before its mark or its drop,
@@ -1073,8 +1120,8 @@ stays `Open` until it expires, so it ends `PAYMENT_EXPIRED` and the node never c
 `PAYMENT_EXPIRED` settles with no event, because a cancel of an invoice no longer watched tells nothing. Otherwise
 `PAYMENT_CANCELLED` is the invoice step's, from fiber's `Cancelled`, which also comes for an invoice cancelled by whoever holds
 the tenant's token, and it survives a restart: it is read from the node's state, not held by the instance. The operator cannot
-cancel a tenant's invoice: the tenant's store is namespaced (`lsp/runtime.rs:191-192`, `rpc/invoice.rs:264-271`), and fiber's
-only writer of `Cancelled` is `fiber/network.rs:5038`.
+cancel a tenant's invoice: the tenant's store is namespaced (`lsp/runtime.rs:191-192`, `rpc/invoice.rs:322-334`), and fiber's
+only writer of `Cancelled` is `fiber/network.rs:5661`.
 
 ## Sending a payment
 
@@ -1101,7 +1148,7 @@ invoice to what the device pays. Every failure is `invoice_unpayable`, naming th
 4. No `udtScript`: only CKB is paid.
 5. `payeePublicKey` is present: the node routes to it, and the decoder held the signature to it.
 6. The invoice has not run out: it is refused once its timestamp plus its expiry is at or before the device's clock, a
-   millisecond stricter than fiber's `is_expired` (`fiber-types/src/invoice.rs:865-878`), whose own check runs after the
+   millisecond stricter than fiber's `is_expired` (`fiber-types/src/invoice.rs:880-893`), whose own check runs after the
    device's. An invoice without an expiry never runs out, as in fiber.
 
 That is all a payment needs: no hint, feature or hash algorithm is asked of the invoice, unlike the device's own
@@ -1119,10 +1166,10 @@ copies the rules of what the device pays.
 
 `maxFeeShannons` is the most the payment may pay in fees. Left out, it is fiber's own default, 0.5% of the amount rounded
 up as fiber rounds it (`DEFAULT_SDK_MAX_FEE_PER_MILLE` over `SDK_MAX_FEE_RATE_DENOMINATOR`, fiber's `DEFAULT_MAX_FEE_RATE`
-and `calculate_fee_with_base`, `fee.rs:151-175`). The budget the device approves is the amount plus that fee, and
+and `calculate_fee_with_base`, `fee.rs:156-180`). The budget the device approves is the amount plus that fee, and
 `send_payment` carries the same fee as `max_fee_amount`, so the node routes within what the device signs: under
-trampoline the first hop carries the amount plus the whole fee fiber settles on (`graph.rs:1647-1653`), at most the
-budget. Fiber takes `min(max_fee_amount, 0.5%)` whatever the host asks (`payment.rs:450-456`), so a budget above 0.5% is
+trampoline the first hop carries the amount plus the whole fee fiber settles on (`graph.rs:1609-1615`), at most the
+budget. Fiber takes `min(max_fee_amount, 0.5%)` whatever the host asks (`payment.rs:463-469`), so a budget above 0.5% is
 approved as asked and spent no further than fiber's cap: the intent is then loose, never short. `max_fee_rate` is not
 sent. Under trampoline fiber also refuses a budget below `ceil(amount / 1000)`, what the trampoline asks for forwarding
 ("max_fee_amount is too low for trampoline routing"), so such a budget, 0 included, fails the route as
@@ -1131,7 +1178,7 @@ sent. Under trampoline fiber also refuses a budget below `ceil(amount / 1000)`, 
 
 ### The trampoline
 
-A tenant's graph holds its own channels and nothing of the gossip (`graph.rs:548-557`), so the one node it reaches on its
+A tenant's graph holds its own channels and nothing of the gossip (`graph.rs:554-565`), so the one node it reaches on its
 own is the LSP. `send_payment` therefore carries `trampoline_hops` with the facade's `lspPubkey` alone, whatever trampoline
 hint the invoice carries, so the payment leaves through the device's own LSP; an invoice whose payee is the LSP is paid
 directly, with no hops ([rpc.md](./rpc.md): an empty list is not written, and fiber then takes the invoice's hint).
@@ -1206,16 +1253,16 @@ an `SdkError` with the `RpcError` as its cause and a message opening "the node r
 of `SDK_PAYMENT_REFUSAL_TEMPLATES` whose text the message is, each matched by its code, `-32000`, and its whole message,
 with a decimal number wherever fiber writes one:
 
-| Code                   | Fiber's answer (`Send payment error: Failed to build route, ` before each, but the last of each row)                                                                                                                                                                                                            |
+| Code                   | Fiber's answer (`Build payment route error: Failed to build route, ` before each, but the last of each row)                                                                                                                                                                                                     |
 | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `insufficient_balance` | "Insufficient balance: max outbound liquidity N is insufficient, required amount: N", its "total outbound liquidity" form for MPP, and "Insufficient balance: route hop amount N exceeds outbound liquidity N" (`graph.rs:505-506, 1335-1350, 1491-1497`)                                                       |
-| `no_route`             | "PathFind error: no path found", "Path find failed for min_tlc_value error: N", "Insufficient balance: route hop amount N exceeds channel capacity N" (`graph.rs:497, 505-508, 1483-1489`), and "Send payment error: Failed to build enough routes for MPP payment" (`payment.rs:1355, 1515`)                   |
-| `fee_budget_too_low`   | The three "Graph other error: max_fee_amount is too low for trampoline routing: …" forms, the floor, the first hop's fee and a hop's zero fee (`graph.rs:509-510, 1592-1595, 1642-1645, 1669-1672, 1684-1687`), and "Send payment error: max_fee_amount is too low for selected route" (`payment.rs:1484-1490`) |
+| `insufficient_balance` | "Insufficient balance: max outbound liquidity N is insufficient, required amount: N", its "total outbound liquidity" form for MPP, and "Insufficient balance: route hop amount N exceeds outbound liquidity N" (`graph.rs:511-512, 1300-1312, 1453-1460`)                                                       |
+| `no_route`             | "PathFind error: no path found", "Path find failed for min_tlc_value error: N", "Insufficient balance: route hop amount N exceeds channel capacity N" (`graph.rs:503-504, 511-514, 1445-1451, 1462-1464`), and "Send payment error: Failed to build enough routes for MPP payment" (`payment.rs:1711, 1863`)    |
+| `fee_budget_too_low`   | The three "Graph other error: max_fee_amount is too low for trampoline routing: …" forms, the floor, the first hop's fee and a hop's zero fee (`graph.rs:515-516, 1552-1558, 1603-1608, 1631-1634, 1645-1649`), and "Send payment error: max_fee_amount is too low for selected route" (`payment.rs:1832-1837`) |
 
 Any other answer of the node's, a near twin of these included, is `payment_rejected`: a text not matched exactly is
 never given a guessed code. A tenant's route failures reach the RPC as written: only the LSP's forwarding carries a
-`trampoline_context` (`lsp/mod.rs:77-93`), the one case fiber collapses them to `TemporaryNodeFailure`
-(`payment.rs:1401-1406`). A route failure (no balance, no path, a fee below the trampoline's floor, a payment to the
+`trampoline_context` (`fiber/delivery.rs:117-131`), the one case fiber collapses them to `TemporaryNodeFailure`
+(`payment.rs:2026-2039`). A route failure (no balance, no path, a fee below the trampoline's floor, a payment to the
 tenant's own node, whose key the device cannot tell from a payee's) leaves a `Failed` row on the node that nobody
 watches: the error is its report, and no event follows. A retry of the same invoice records the intent
 again with its new budget, since the policy reopens a closed intent nothing was charged to. A close or a forget that fails
@@ -1223,11 +1270,11 @@ comes through as the storage's own error instead, the rest left to the step, whi
 found" and ends the payment.
 
 Three of fiber's answers say a session under the hash already exists (`SDK_PAYMENT_SESSION_EXISTS_ERRORS`): "Payment session
-already exists, stop start new payment actor for `Hash256(0x…)`" while the payment's actor still runs
-(`fiber/network.rs:5688-5695`), "InvalidParameter: Payment session already exists: `Hash256(0x…)` with payment session status:
-…" for a stored session that has not failed (`fiber/payment.rs:2207-2211`), and "InvalidParameter: Payment session
-`Hash256(0x…)` has attempts that are in flight state, can not retry" for a failed one with an attempt still out
-(`:2217-2221`). Each is matched by its code, `-32000`, and its whole message around this very hash, in fiber's `Hash256`
+already exists for PaymentSessionKey { payment_hash: `Hash256(0x…)`, upstream_tlc_key: None }" while the payment's actor
+still runs (`fiber/network.rs:6376-6386, 6414-6416`), "InvalidParameter: Payment session already exists: `Hash256(0x…)` with
+payment session status: …" for a stored session that has not failed (`fiber/payment.rs:2751-2759`), and "InvalidParameter:
+Payment session `Hash256(0x…)` has outstanding channel work, can not retry" for a failed one with channel work still out
+(`:2765-2774`). Each is matched by its code, `-32000`, and its whole message around this very hash, in fiber's `Hash256`
 form: the node runs a payment under it, so the intent and the watch are kept for the step to report, and the refusal is
 `payment_session_exists`. The same texts under another hash or another code, and the stored session's under `Failed`, which
 fiber sends again, are plain refusals.
@@ -1246,15 +1293,15 @@ its way, and read on the next tick; any other is held in `reading` and asked `ge
 `poll_failed`. Its status:
 
 - **`Created`** or **`Inflight`**: nothing, and the payment stays watched with its intent open. Fiber answers the send
-  itself `Created`, since the node does not wait for the add (`network.rs:5095-5097`), and the payment is `Inflight` once
-  the add is out, before the device has signed it (`channel.rs:4541-4568`): a payment whose TLC the device refuses stays
+  itself `Created`, since the node does not wait for the add (`payment.rs:2833-2839`), and the payment is `Inflight` once
+  the add is out, before the device has signed it (`channel.rs:4591-4627`): a payment whose TLC the device refuses stays
   `Inflight`, and watched.
 - **`Success`**: the intent closed, if there is one, the record `completed` with fiber's `fee`, `PAYMENT_SENT` with it as
   `feeShannons`, then the payment no longer watched.
 - **`Failed`**: the intent closed, the record `failed`, `PAYMENT_FAILED` with fiber's `failed_error` verbatim, an empty one included, or
   `SDK_PAYMENT_UNEXPLAINED_FAILURE_REASON` when fiber gives none, then the payment no longer watched.
-- **Not found**: fiber's "InvalidParameter: Payment session not found: `Hash256(0x…)`" for this very hash, under `-32000`
-  (`SDK_PAYMENT_NOT_FOUND_ERROR`, `network.rs:5591-5606`), says the node holds no session of it: the send never ran. The
+- **Not found**: fiber's "InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: `Hash256(0x…)`,
+  upstream_tlc_key: None }" for this very hash, under `-32000` (`SDK_PAYMENT_NOT_FOUND_ERROR`, `network.rs:6260-6273`), says the node holds no session of it: the send never ran. The
   intent closed, if there is one, the record `failed`, `PAYMENT_FAILED` with `SDK_PAYMENT_NEVER_SENT_REASON`, then the
   payment no longer watched. A request that reaches the node late finds the intent closed and its add refused: the safe
   side. A watch with no record stopped before the record was written, so before the node heard of it: it is closed with
@@ -1282,14 +1329,14 @@ says, which is no proof: the preimage fiber keeps for a paid payment is not read
 through `transfer`'s own preparation, the same reading of the string, the options and the clock, the same check of the
 invoice with the same errors, the same budget (the one given, or fiber's 0.5% by default) and the same hops, and then asks
 the node `send_payment` with `dry_run: true`. Fiber runs the route finding on a session it never stores and answers without
-sending an attempt or a TLC (`payment.rs:2205-2234`), so nothing is signed; the device holds no hash, records no intent,
+sending an attempt or a TLC (`payment.rs:2743-2793`), so nothing is signed; the device holds no hash, records no intent,
 watches nothing and asks for no tick. The estimate is the dry run's `fee`, as fiber answers it.
 
 Under trampoline, every payee but the LSP itself, that fee is the whole budget: fiber hands it to the first trampoline
-(`graph.rs:1648-1755`), and the LSP, forwarding, takes its own channel's fee rate out of it, pays the route to the payee
-with the rest and keeps what the route leaves (`payment.rs:1541-1576`). So a trampoline payment is charged exactly its
+(`graph.rs:1610-1717`), and the LSP, forwarding, takes its own channel's fee rate out of it, pays the route to the payee
+with the rest and keeps what the route leaves (`payment.rs:1889-1924`). So a trampoline payment is charged exactly its
 budget, and the estimate is the price the host shows. A budget below fiber's floor, `estimate_trampoline_fee(amount, 1,
-hops)` (`graph.rs:1759-1781`), `ceil(amount / 1000)` for the one hop the device sends through, is refused by the dry run
+hops)` (`graph.rs:1721-1743`), `ceil(amount / 1000)` for the one hop the device sends through, is refused by the dry run
 as `fee_budget_too_low`; one at the floor or above it that does not cover the LSP's rate and its route to the payee is
 sent, fails at the LSP and ends in `PAYMENT_FAILED`, nothing charged. To the LSP itself, paid directly, the estimate is the
 route's fee the dry run answers, which may change before the send.
@@ -1354,10 +1401,10 @@ to the user's lock, the close script the registration pinned. `getChannelClosing
 2. The channel's record and its index, through `resolveSdkChannelRecord`: `unknown_channel` for one this device never
    registered.
 3. The fee. Both close scripts are read back from their pins through `common`'s `decodeMoleculeScript`, and the rate is
-   the host's or, without one, the pinned `commitmentFeeRate`, which is fiber's own default (`fiber/channel.rs:2838-2844`).
+   the host's or, without one, the pinned `commitmentFeeRate`, which is fiber's own default (`fiber/channel.rs:11800-11804`).
    The device's fee is digest's `calculateShutdownTxFee` over them, fiber's: `floor(rate * size / 1000)`, the size that
    of fiber's mock close over both scripts and the network's `fundingLockCellDepsCount` zeroed cell deps, the count fiber
-   sizes the close with (`fee.rs:65-70`), as it sizes the commitment ([digest.md](./digest.md)). With both scripts pinned
+   sizes the close with (`fee.rs:71-76`), as it sizes the commitment ([digest.md](./digest.md)). With both scripts pinned
    it is the fee the close takes, and above `MAX_SHUTDOWN_FEE_SHANNONS`, 1 CKB, it is `close_fee_too_high`: the policy
    refuses a close whose output falls more than that short of the device's balance ([policy.md](./policy.md)), so fiber
    would ask for a signature the device never gives, and a close never times out (below). On testnet over two 20-byte
@@ -1400,7 +1447,7 @@ longer than a lock's; at a u64's whole rate the two 20-byte locks above still ma
 The close writes the request alone, once the node took the close; the channel's watch is the one the opening set, kept
 until the channel step lists the channel `Closed`. A failure of the request tells nothing on its own: fiber's lost actor
 reply ("Messaging failed because channel is closed"), a transport failure, or its refusal of a second shutdown while the
-channel closes ("Trying to send shutdown message while in invalid state ShuttingDown") may come of a close that runs, and
+channel closes ("V2 cooperative shutdown requires a ready channel") may come of a close that runs, and
 its not found of a close that is confirmed. So the listing decides: a channel closing or closed settles the call, and the
 next tick signs the close if fiber built it; a channel still ready lets the failure through, with nothing written and no
 tick, as for a pending TLC or a fee rate below the commitment's. A `closeChannel` on a channel whose close is confirmed,
@@ -1433,86 +1480,80 @@ writes nothing. In order:
 1. The channel's record, through `readSdkChannelRecord`, the id's form first: a `TypeError`, then `unknown_channel`.
 2. The fee, through `checkSdkCloseFee`, the check `closeChannel` runs, at the pinned commitment fee rate, fiber's default:
    the same pins, the same `TypeError` for one missing, the same `close_fee_too_high` past 1 CKB. It is fiber's own fee on
-   the close the device starts, `check_shutdown_fee_rate`'s and `build_shutdown_tx`'s (`fiber/channel.rs:7730-7784`,
-   `:11355-11362`): `floor(rate * size / 1000)` over the mock close of both scripts.
+   the close the device starts, `check_shutdown_fee_rate`'s and `build_shutdown_tx`'s (`fiber/channel.rs:7586-7636`,
+   `:10017-10024`): `floor(rate * size / 1000)` over the mock close of both scripts.
 3. `list_channels` with no filter, the node's channels not closed, the channel found under the name its record holds:
-   absent, or in any state but `ChannelReady`, the only one fiber closes cooperatively from (`:2813-2834`), it is
+   absent, or in any state but `ChannelReady`, the only one fiber closes cooperatively from (`:11786-11788`), it is
    `channel_not_ready`, naming the state.
-4. The reserve under the pinned layout. A ready channel has it, since the device signed its first commitment, so its
-   absence is a broken store, a `TypeError` naming `lockLayout`; read only after the state, since a channel still opening
-   may not have it yet.
-5. `returnedShannons`: the local balance less the offered TLCs, at least zero, plus the reserve, less the fee. Fiber's
-   close pays the device `to_local_amount + local_reserved_ckb_amount` less its fee (`build_shutdown_tx`, `:11438-11446`)
-   once every TLC settled; an offered TLC stays in the local balance until it is fulfilled (`:8376-8407`) and a received
-   one joins it only then, so with TLCs in flight the figure is the least the close pays, and with none it is exact.
+4. `returnedShannons`: the local balance less the offered TLCs, at least zero, plus the reserve, less the fee. Fiber's
+   close pays the device `to_local_amount + local_reserved_ckb_amount` less its fee (`build_shutdown_tx`, `:10100-10108`)
+   once every TLC settled; an offered TLC stays in the local balance until it is fulfilled (`:8162-8193`) and a received
+   one joins it only then, so with TLCs in flight the figure is the least the close pays, and with none it is exact. The
+   reserve is the one the registration pinned.
 
-On testnet over two 20-byte locks, a local balance of 620 CKB and the full payment hash layout's 100 CKB reserve return
+On testnet over two 20-byte locks, a local balance of 620 CKB and the 100 CKB reserve return
 71,999,999,472 shannons, the fee 528. It quotes a close the device starts: one the peer starts costs the device nothing
 ([The close the peer starts](#the-close-the-peer-starts)). The node's errors and the store's pass through unwrapped.
 
 ### Forcing the close
 
 `forceCloseChannel(channelId)` asks the node for a force close: `shutdown_channel` with `force: true` and nothing else,
-since fiber refuses `force` beside a `close_script` or a `fee_rate` (`rpc/channel.rs:694-700`), which is why it is a method
+since fiber refuses `force` beside a `close_script` or a `fee_rate` (`rpc/channel.rs:867-873`), which is why it is a method
 of its own and not an option of `closeChannel`; then a tick at once (`pollNow`). It settles once the node took the request.
 The device signs nothing for a force close, so it needs no record: it reads none and writes nothing. The channel id is checked by the rpc client's encoder, before anything is sent; a
 channel in a state fiber refuses to close, or one it does not hold, is the node's own error, passed through unwrapped.
 
 A channel with no record is not watched, so its close tells no `CHANNEL_CLOSED`; the host reads it from `listChannels`. Nor is it
-the way out of a lost store: the node closes the channel, but nothing signs the watchtower's spend (`src/sdk/watchtower-step.ts:84`,
-`:123`), so the device's balance stays on the commitment's cell until a device holding the channel's record signs it
-(`rpc/watchtower.rs:458`, `:499-513`). What follows a force close is the watchtower step's ([The watchtower step](#the-watchtower-step)), for a channel the
+the way out of a lost store: the node closes the channel, but nothing signs the watchtower's spend (`src/sdk/watchtower-step.ts:107`,
+`:151`), so the device's balance stays on the commitment's cell until a device holding the channel's record signs it
+(`rpc/watchtower.rs:699-713`). What follows a force close is the watchtower step's ([The watchtower step](#the-watchtower-step)), for a channel the
 device registered, with the host's approval of the spend ([The options](#the-options)).
 
 ### What fiber does with it
 
-Fiber serves a tenant's `shutdown_channel` as any node's (`rpc/channel.rs:289-299`) and checks nothing of the tenant's
+Fiber serves a tenant's `shutdown_channel` as any node's (`rpc/channel.rs:425-440`) and checks nothing of the tenant's
 own: with no script it pays the open's, with no rate it takes the commitment's, and it refuses either beside `force`
-(`:694-700`). Its checks, in order, the network actor's lookup and then `handle_shutdown_command`'s
-(`fiber/channel.rs:2805-2846`), each an `RpcError`:
+(`:867-873`). Its checks, in order, the network actor's lookup and then `handle_shutdown_command`'s
+and `shutdown_v2`'s (`fiber/channel.rs:2270-2278`, `:11775-11807`), each an `RpcError`:
 
-- **A channel it holds no actor for**: "Channel not found error: `Hash256(0x…)`" (`fiber/network.rs:8265-8282`), which is
+- **A channel it holds no actor for**: "Channel not found error: `Hash256(0x…)`" (`fiber/network.rs:9258-9275`), which is
   also what a second `closeChannel` meets once the close is confirmed, since the channel's actor stops.
 - **The peer offline**: "Invalid state: Cannot cooperatively shutdown channel `Hash256(0x…)` while peer is offline", the
-  prefix and the id's form those of fiber's `ProcessingChannelError` (`:5836`).
-- **A channel not `ChannelReady`**: "Invalid state: Trying to send shutdown message while in invalid state …", the state
-  in its debug form; a second `closeChannel` while the first close runs meets it.
+  prefix and the id's form those of fiber's `ProcessingChannelError` (`fiber/channel.rs:5995-5996`).
+- **A channel not `ChannelReady`**: "Invalid state: V2 cooperative shutdown requires a ready channel"; a second
+  `closeChannel` while the first close runs meets it.
 - **An outbound TLC not yet committed**, its add still `LocalAnnounced` before the peer's `revoke_and_ack`: "Invalid
-  state: Unable to process shutdown command, as there are pending outbound tlcs". TLCs already committed, either way, do
+  state: Pending outbound TLCs prevent shutdown". TLCs already committed, either way, do
   not stop the close: both sides exchange their shutdowns, and the channel stays `closing` until every TLC settles, the
-  device signing their rounds as usual, and only then asks for the close (`:9324-9393`).
-- **The fee** (`check_shutdown_fee_rate`, `:7730-7784`): a rate below the commitment fee rate, and a fee the device's
+  device signing their rounds as usual, and only then asks for the close (`fiber/channel.rs:11894-12012`).
+- **The fee** (`check_shutdown_fee_rate`, `:7586-7636`): a rate below the commitment fee rate, and a fee the device's
   balance cannot pay. Fiber sets no other bound.
 
-Each side pays its own fee, its rate times the size of the same mock close (`channel.rs:11355-11370`). A fiber node
-answers the other side's shutdown on its own, with the open's script and a rate of 0 (`:11937-11958`), when that
-shutdown's rate is at least the commitment fee rate (`:8934-8938`), so only the side that started the close pays for it:
+Each side pays its own fee, its rate times the size of the same mock close (`channel.rs:10017-10032`). A fiber node
+answers the other side's shutdown on its own, with the open's script and a rate of 0 (`:11868-11874`), when that
+shutdown's rate is at least the commitment fee rate (`:11857-11862`), so only the side that started the close pays for it:
 a close the device asks for comes out of the device's output alone, and one the peer starts out of the peer's. Below the
 commitment fee rate, which only the peer's shutdown can carry since fiber refuses it from the device's side, the node
-does not answer: the channel stays `closing`, no `SendClosingSigned` comes, and only a force close ends it. When both
-sides send their shutdown at once, neither answers the other's, and each pays its own rate.
-
-A fiber bug can stall a close the device asks for at a rate of its own. On a reconnection while the channel is
-`ShuttingDown` and the peer's shutdown has not arrived, fiber sends the device's shutdown again with the open's script and
-the commitment fee rate, not the rate stored for the close (`channel.rs:10842-10855`). With a host `feeRate` other than
-the commitment's, the two sides then build different closes and the close stalls until a force close; the default rate
-is unaffected.
+refuses the shutdown and records nothing: the channel stays `ready` on the device's side, and the peer, left without an
+answer, force-closes it once its wait for a response runs out (`:10918-10931`, `:4370-4378`). When both sides send their
+shutdown at once, neither answers the other's, and each pays its own rate.
 
 ### The close the peer starts
 
 The peer can start the close too, and fiber's answer to it is automatic when the peer's rate is at least the commitment
 fee rate, the device's share at a rate of 0, so the device sees it only as the `SendClosingSigned` request the signing
-step reads; below that rate the channel stays `closing` until a force close (above). It is signed under the same policy as any close:
+step reads; below that rate fiber refuses it and the channel stays `ready` (above). It is signed under the same policy as any close:
 the slot, the pins (the funding output, the peer's funding key and both close scripts), no TLC in either view, and the
 device's output short of its balance by no more than 1 CKB, which at a rate of 0 it is not at all. Refusing it would only
 stall the channel. `CHANNEL_CLOSED` reports it, the channel watched since its opening.
 
 Fiber stores the peer's shutdown as it comes and never holds its script to the open's `remote_shutdown_script`
-(`channel.rs:1946-1950`), so a peer can ask for its share to be paid elsewhere. The close then states another script than
-the pin and the device refuses it, as fiber's own device SDK does (`fiber-lsp-sdk/src/commitment.rs:849-953`):
+(`channel.rs:11863-11876`), so a peer can ask for its share to be paid elsewhere. The close then states another script than
+the pin and the device refuses it, as fiber's own device SDK does (`fiber-lsp-sdk/src/commitment.rs:968-1072`):
 `SIGNING` reports it `refused` with `policy_refusal`, naming `remoteCloseScript` and both values, once, while the device refuses it on
-every tick. A shutdown
-that does not complete never times out in fiber (`channel.rs:6729-6731`): the channel stays `closing`, a `closeChannel`
+every tick. A close the
+device refuses never times out in fiber, which stops waiting on the peer while the device's own signature is awaited
+(`channel.rs:6539-6545`): the channel stays `closing`, a `closeChannel`
 meets fiber's invalid state, and only a force close, the host's `forceCloseChannel`, the node's or the peer's, ends it, which the watchtower step then
 follows ([The watchtower step](#the-watchtower-step)).
 
@@ -1529,11 +1570,12 @@ the device's channels, after which the device calls the node for nothing about i
 ## What is published
 
 `src/index.ts` exports the facade, `FiberLspSdk`, with its options, network and event types, `SdkError` with its codes,
-the event type list, the network names and the default poll interval, the nonce reuse mode, the watchtower option
+the event type list, the network names, the default poll interval and the default wait for an opening's first two
+commitments (`DEFAULT_INITIAL_COMMITMENTS_TIMEOUT_MS`), the watchtower option
 (`SdkWatchtowerOptions`), `deriveTenantId`, the registration's two forms (`SdkTenantRegistrationRequest`, `SdkTenantRegistration`), the opening's
 forms (`SdkChannelOpening`, `SdkSignFundingInputs`, `SdkOpenedChannel`, and the rpc client's `TenantChannelOpeningContext`
 the opening hands back), the opening's and the close's state (`SdkChannelOpeningStatus` with `SdkChannelOpeningState` and
-`SDK_CHANNEL_OPENING_STATES`, `SdkChannelClosingStatus` with `SdkChannelClosingState` and `SDK_CHANNEL_CLOSING_STATES`), `computeSdkChannelReserves` with `SdkChannelReserves`, the listing's (`SdkChannelInfo`, `SdkChannelState`,
+`SDK_CHANNEL_OPENING_STATES`, `SdkChannelClosingStatus` with `SdkChannelClosingState` and `SDK_CHANNEL_CLOSING_STATES`), `computeSdkChannelReserve`, the listing's (`SdkChannelInfo`, `SdkChannelState`,
 `SDK_CHANNEL_STATES`, `SdkChannelClosure`, `SDK_CHANNEL_CLOSURES`), the evidence
 (`SdkChannelEvidence`), the invoice's (`SdkInvoice`, `SdkInvoiceOptions`, which `createInvoice` takes and returns through
 the class), the payment's (`SdkPayment`, `SdkTransferOptions`, which `transfer` takes and returns, `SdkFeeEstimate`,
@@ -1546,11 +1588,11 @@ the facade reads stay unpublished), `computeSdkInvoiceExpiryMs`, `readSdkPayable
 which `closeChannel` takes, and `SdkChannelCloseEstimate`, which `estimateChannelClose` returns), and what `SIGNING` and `WATCHTOWER_SIGNING` name (`SigningEventOutcome`,
 `ChannelSigningTransition`, `WatchtowerKeyPurpose`, `SignerRefusal`); the operator's side ([The operator's
 side](#the-operators-side)): `LspOperatorClient` with `LspOperatorClientOptions`, `LspRegisteredTenant` and the rpc
-client's `LspNodeStatus` that `getStatus` returns, the registration's
+client's `LspNodeStatus` that `getStatus` returns and `RevokeTenantTokensResult` that `revokeTenantTokens` returns, the registration's
 params `RegisterTenantParams`, `computeTenantId`, `verifyTenantRegistration` and the window's two constants,
 `TENANT_REGISTRY_MAX_SIGNED_AT_AGE_MS` and `TENANT_REGISTRY_MAX_SIGNED_AT_FUTURE_SKEW_MS`; the injection interfaces of the modules behind it,
-`ISignerStorage`, `IAsyncSignerStorage`, `ITimer`, `IFetchLike` and their event and response types; the rpc client's
-three with the `RpcMethod` they name, which a wallet meets as causes, and fiber's two codes a wallet reads on them,
+`ISignerStorage`, `IAsyncSignerStorage`, `ITimer`, `IFetchLike`, `IRandomBytes` and their event and response types; the
+rpc client's four errors with the `RpcMethod` they name, which a wallet meets as causes, and fiber's two codes a wallet reads on them,
 `RPC_CALL_FAILED_CODE` and `RPC_UNAUTHORIZED_CODE`; `decodeInvoice`, `encodeInvoice` and `findInvoiceAttribute` with
 the invoice types and `InvoiceError`, since a wallet has to show what it is about to pay ([invoice.md](./invoice.md));
 `isCompressedPoint`, the check of a key the options take; and the chain's types the options and the operations
@@ -1583,8 +1625,9 @@ through the facade alone, or, for the operator's two calls, through `LspOperator
 | File                                     | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `src/sdk/fiber-lsp-sdk.ts`               | `FiberLspSdk`: the options checked, the wiring, `connect`, `disconnect`, the events, the registration, the token, the opening's three methods, the listing, the balance, the evidence, `createInvoice`, `cancelInvoice`, `transfer`, `estimateTransferFee`, `getPayment`, `listPayments`, `closeChannel`, `estimateChannelClose`, `forceCloseChannel`, `setWatchtowerApproval`                                                                                                                                                                                                                                                                         |
-| `src/sdk/lsp-operator-client.ts`         | `LspOperatorClient`: the operator's client of the node, the options and the registration checked, `lsp_register_tenant`, the answered tenant held to the key's, its two refusals classified, `lsp_get_status`, the token in a private field                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `src/sdk/channel-opening.ts`             | `prepareSdkChannelOpen`, `submitSdkFundingTx` and `openSdkChannel`: the arguments, the request, the resume under the key or the arguments, the key's conflict and its kept result, the check's verdict, the frozen tx's hash, the pins, the refusals and the drop, the signed tx kept, the submission's checks and fiber's repeat as delivered; `computeSdkChannelReserves`, the device's reserve over a lock under each layout                                                                                                                                                                                                                        |
+| `src/sdk/lsp-operator-client.ts`         | `LspOperatorClient`: the operator's client of the node, the options and the registration checked, `lsp_register_tenant`, the answered tenant held to the key's, its two refusals classified, `lsp_get_status`, `lsp_revoke_tenant_tokens` with the answered tenant held to the one asked, the node's refusal of the token as `unauthorized`, the token in a private field                                                                                                                                                                                                                                                                              |
+| `src/sdk/channel-opening.ts`             | `prepareSdkChannelOpen`, `submitSdkFundingTx` and `openSdkChannel`: the arguments, the request, the resume under the key or the arguments, the key's conflict and its kept result, the check's verdict, the frozen tx's hash, the pins, the refusals and the drop, the signed tx kept, the submission's checks and the material's nonces stored first, the wait for the first two commitments, fiber's repeat as delivered and its early refusal as `initial_commitments_pending`; `computeSdkChannelReserve`, the device's reserve over a lock                                                                                                        |
+| `src/sdk/initial-commitments.ts`         | `waitForSdkInitialCommitments`: the poller's tick, the kept state read until the node lists both first commitments signed or the tx taken, the recheck and the deadline, `initial_commitments_pending`                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `src/sdk/utils/opening-check.utils.ts`   | `checkTenantOpening`: the node's answer held to what was asked, each failure `opening_rejected`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `src/sdk/pending-opening.ts`             | `PendingOpeningStore`: the pending opening's record in both versions, read, matched, read by key, written, named, signed, settled and dropped; `assertSdkOpeningKey`, `assertUserLockCellDeps`, `isPendingOpeningAskedWith`, `pendingOpeningSignedTx`                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `src/sdk/channel-opening-status.ts`      | `readSdkChannelOpening`: the opening under a key, its state from the record or both listings, settled once ready or closed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
@@ -1620,9 +1663,10 @@ through the facade alone, or, for the operator's two calls, through `LspOperator
 | `src/sdk/utils/poll-step.utils.ts`       | What the steps share under their run: each channel, invoice or payment in turn (`answerEachPolled`), the guarded event, the `poll_failed` report, the refusal of another channel's status                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `src/sdk/utils/request-id.utils.ts`      | `encodeSdkRequestId`, a request id as both signing events carry it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `src/sdk/utils/runtime-timer.utils.ts`   | The timer over the runtime's `setTimeout` and `clearTimeout`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `src/sdk/utils/runtime-random.utils.ts`  | The randomness source over the runtime's `crypto.getRandomValues`, read once and called on its own `crypto`, or `randomness_unavailable`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `src/sdk/utils/network.utils.ts`         | The network option resolved to its five values                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `src/sdk/utils/activity-record.utils.ts` | The activity record's guard, ids and statuses per kind                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `src/sdk/utils/failure.utils.ts`         | An `SdkError`'s message from what failed and its cause; the guarded emit and the `poll_failed` report                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `src/sdk/utils/failure.utils.ts`         | An `SdkError`'s message from what failed and its cause; the guarded emit and the `poll_failed` report, the node's refusal of the token as `unauthorized` (`sdkUnauthorized`, `liftSdkUnauthorized`)                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `src/policy/signer-store.ts`             | `getRecord` and `updateRecord`, the store's records of another module's format, used by the allocator, the activity and the pending opening                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `src/common/utils/assert.utils.ts`       | `assertTimerDelayMs`, `assertScriptTemplate`, `assertCompressedPoint`, `assertFunction`, `assertCellDep`, `assertCellDeps` and `assertPositiveDecimalShannons`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `src/common/utils/copy.utils.ts`         | The copies of a script, a template, an out point, a cell dep and a transaction, which the network and the opening take                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -1639,9 +1683,17 @@ in-memory storage and a `fetch` double. Beyond a happy path per feature:
 - **Construction**: every option refused with the error naming the field (the seed's length and type, the url, the LSP
   key's length and type, the poll interval below one, fractional and past the timer ceiling, an unknown network, a
   development chain with no funding lock or a short code hash on either lock, an unknown currency, no funding lock cell
-  deps count or no epoch length, a token with a space); the edges accepted (the default interval, the ceiling, no token,
-  both presets, each with its own funding lock, a development chain, its two locks copied, no clock); nothing scheduled or read before `connect()`; the timer defaulting to the runtime's, read once, and
-  refused when the runtime has none; `fetch` the same.
+  deps count or no epoch length, a token with a space, a randomness source that is not a function or `null`, a wait for
+  the first two commitments `null`, of 0, fractional and past the timer ceiling); the edges accepted (the default
+  interval, the ceiling, no token, both presets, each with its own funding lock, a development chain, its two locks
+  copied, no clock, no randomness source, the default wait, a wait of 1 ms and one at the ceiling); nothing scheduled or
+  read before `connect()`; the timer defaulting to the runtime's, read once, and refused when the runtime has none;
+  `fetch` the same; the randomness source defaulting to the runtime's, `randomness_unavailable` when it has none, and
+  the runtime's never read when the host passes one, which the signer is handed; the wait's thirty-second default and
+  the host's in the context.
+- **The node's refusal of the token**: `listChannels`, `getBalance` and `prepareChannelOpen` each `unauthorized`, the
+  `RpcUnauthorizedError` as cause; another refusal passed through as itself; a tick whose three calls the node refuses
+  for the token reporting three `unauthorized` errors.
 - **`connect()` and the poller**: ticking at the call, then at the interval; starting nothing twice; stopping at
   `disconnect()` with no timer left behind, and starting over at the next `connect()`; `disconnect()` a no-op before any
   `connect()`, idempotent, and not throwing when the host's cancel does.
@@ -1650,21 +1702,20 @@ in-memory storage and a `fetch` double. Beyond a happy path per feature:
 - **Signing through the facade**, over a channel registered from the signing vectors and one tick of `connect()`: the
   testnet preset, whose commitment lock and cell deps the vectors were built under, signs with the exact submission
   body; so does the same network given as a development chain, and one whose code hash bytes the host zeroes after
-  construction; mainnet and a cell deps count of 3 are refused as `malformed` with nothing submitted; a slot's second
-  session is a `warning` under `allow` and refused by default and under `refuse`; `"ALLOW"`, `null` and `1` refused as
-  the nonce reuse mode.
+  construction; mainnet and a cell deps count of 3 are refused as `malformed` with nothing submitted; the next material
+  drawn from the host's randomness source.
 - **The watchtower through the facade**: the approval refused when it is not an object, and handed to the policy engine
   as a copy, or none; `setWatchtowerApproval` judging a spend by an approval set after construction, handing the
   policy the new approval over the constructor's, and asking for a tick; the watchtower step run after the signing step in the same tick, after one that signed with each
   step's event in the steps' order, and after one that failed; every spend refused without an approval, nothing
   submitted, and judged by the approval when there is one.
-- **The opening and the listing through the facade**: an opening asked under the clock's index with what the node froze
-  handed back; the funding cell refused as `opening_rejected` under the mainnet preset and under a development chain's
+- **The opening and the listing through the facade**, the signing step's first two commitments recorded at the
+  opening's tick: an opening asked under the clock's index with what the node froze handed back; the funding cell refused as `opening_rejected` under the mainnet preset and under a development chain's
   other funding lock, and accepted on one that names testnet's; the signed tx submitted, and refused for an unregistered
   channel as `unknown_channel`; the one-call opening through the host's signer, which is handed a copy of the frozen tx and whose witnesses
   are the only thing of its answer that reaches the node; the cell deps passed from both entry
   points, and cell deps that are not a list and a missing signer refused with nothing written or sent; the listing with
-  `hasRecord`, the registered opening's funding tx hash and peer's script, and the unregistered closed channel's close
+  `hasRecord`, the registered opening's pinned reserve, funding tx hash and peer's script, and the unregistered closed channel's close
   hash and closure; the balance over it, counting only the ready channels this device registered; and the channel step polled before the signing steps, announcing the opened channel ready and dropping
   its pending opening.
 - **The invoice through the facade**: a hold invoice of the seed's preimage hash under the network's currency, checked,
@@ -1686,14 +1737,15 @@ id and transition); a status for another channel refused as `malformed` without 
 told once over the ticks a request stays pending, again under another code, for another request and for the same request id
 on another channel, again to a new instance, and on every tick when the status names no request or is another channel's; a
 refusal an abandoned run dropped left to the next run, and one counted as told when the host's listener stops the poll
-or throws; the second session a `warning` under `allow` and a third refused; nothing pending, and no call
+or throws; a nonce that already signed another content refused; nothing pending, and no call
 at all while no channel is watched; a status refused by the node, a status read that fails in transport, a submission refused, a submission result
 it cannot read, a dispatch fault and a corrupt alias, each a `poll_failed` naming the channel with the next channel
 still answered; a failed submission sent again with the same bytes on the next tick; an activity list it cannot read
 failing the step with no call; the run abandoned during the status read, the signature, the submission, a refusal, a mismatched answer and a
 failing read, acting on nothing and polling no further channel, with the next tick submitting the same bytes; and an
 emitter that throws leaving the step running. `utils/failure.utils.spec.ts` pins the guarded emit and the `poll_failed`
-report with its cause.
+report with its cause, the node's refusal of the token reported as `unauthorized` and an `RpcError` of the same code that
+is not one kept `poll_failed`, and the lift to `unauthorized` passing any other error through as itself.
 
 `watchtower-step.spec.ts` pins the watchtower step the same way, with the real dispatch and policy over the vectors'
 spends and the scripted node: each spend of the device submitted with the vectors' signature, marked applied before its
@@ -1761,7 +1813,8 @@ released, a hash being read or sent by another call refused touching no storage,
 tick between the watch and the answer kept off the hash. Each refusal of the intent with its watch kept or dropped, a twin
 of another intent and of a hold invoice refused as `invoice_unpayable` with `readDebitIntent` reading nothing. The node's
 answer: each of fiber's refusal texts as its code, with numbers of every size, and its near twins as `payment_rejected`,
-the `RpcError` as cause, the intent closed and the hash unwatched, and a retry reopening the intent with its new budget; a
+the `RpcError` as cause, the intent closed and the hash unwatched, the node's refusal of the token as `unauthorized` the
+same way, and a retry reopening the intent with its new budget; a
 transport failure, an unreadable answer, fiber's lost actor reply and any other failure, a thrown non-error included, as
 `payment_unresolved` with what was thrown as cause, the intent open and the hash watched; each of the five texts of
 fiber's three session-exists answers `payment_session_exists` with the `RpcError` as cause, and the look-alikes (another hash, the `Failed` status, the hash in another form, another code) plain refusals; a route failure
@@ -1844,18 +1897,15 @@ Coverage of the module is 100% on all four metrics, and the assertions were chec
 | forget() removes nothing                                                    | 125               |
 | The host's fetch is ignored for the runtime's                               | 112               |
 | The expiry is read in milliseconds                                          | 87                |
-| Every signature is announced as a warning                                   | 86                |
 | connect() does not start the poller                                         | 81                |
 | A poll failure is reported under another code                               | 73                |
 | A poll failure carries no cause                                             | 67                |
 | The facade's poller has no signing step                                     | 67                |
 | The presets state one cell dep                                              | 65                |
-| A reused session is announced as signed                                     | 64                |
 | Steps run concurrently, not one at a time                                   | 63                |
 | The dispatch gets another commitment lock than the network's                | 59                |
 | The dispatch gets another cell deps count than the network's                | 59                |
 | The host's timer is ignored for the runtime's                               | 56                |
-| The nonce reuse mode is not passed to the engine                            | 53                |
 | The budget leaves out the fee                                               | 51                |
 | A signed request's id is announced bare                                     | 41                |
 | The payment is a dry run                                                    | 40                |
@@ -2135,7 +2185,8 @@ unknown hash type refused.
 
 `channel-evidence.spec.ts` pins the projection over records written literally: a channel that signed nothing read as
 empty, every hash and signature as `0x` hex with the revocations' and the claims' order kept, a spend claimed and never
-signed left out, one view's commitment without the other's, the channel read under its old and its new name, copies
+signed left out (each view's commitment over the signing vectors' cell and settlement body, which the evidence never
+reads), one view's commitment without the other's, the channel read under its old and its new name, copies
 that change neither the record nor the next read, nothing written; and the refusals: an unknown channel as
 `unknown_channel`, a name resolving to no record, a store failure passed through, and every malformed id.
 `channel-evidence.flow.spec.ts` reads it over the tenant node double: after the open, the two commitments and nothing
@@ -2145,7 +2196,7 @@ with a TLC each way in flight, every spend the watchtower took in the device's c
 signature whose answer was lost kept as not applied until the restarted device hears fiber took it.
 
 `signing-step.spec.ts` carries the dispatch's deadline on the two commitment transitions and none on the revocations
-and the close, the field present on a signature, a warned second session and a refusal and absent from each without
+and the close, the field present on a signature and a refusal and absent from each without
 one, 0 as 0 and `u64::MAX` as the nearest number. `signing-step.flow.spec.ts` follows a payment received through its
 fulfil and the close, with fiber's deadline, the double's TLC expiry less two thirds of the pinned delay, on the add
 round's two commitments and on nothing else.
@@ -2185,7 +2236,8 @@ The tenant's surface (the registration, the token, the evidence, the network's e
 `channel-opening.spec.ts` pins the three operations over a scripted node, an in-memory storage and the real policy and
 dispatch. The preparation: the request with the device's material, the user's lock as both scripts and fiber's default
 delay and fee rate, and an answer at another delay or fee rate refused with nothing registered; the node's id, the frozen
-tx's hash (the one the pinned out point and the submission's answer hold), the tx and the context handed back; the opening recorded under a fresh index before the node is asked, then named, registered, pinned,
+tx's hash (the one the pinned out point and the submission's answer hold), the tx and the context handed back; the opening recorded under a fresh index, and its nonces, drawn from the randomness source, in a record named by the
+temporary id, before the node is asked, then named, registered, pinned,
 watched and listed as the device's, in that order, before the tx is handed out, and the channel served by the signing
 step from then on and not before; a watchtower tick started at each of 41 microtask offsets into the pin's last writes
 leaves the channel listed. The
@@ -2211,31 +2263,49 @@ watched, when the channel cannot be listed, the same call then listing it once; 
 dropped once aborted and reopened without a conflict. The cell deps sent as fiber writes them and recorded, resumed with the same, and sent from
 the one-call opening too; the caller's lock and cell deps copied. Each conflict (other terms, another funding cell, a
 channel registered under another index, a resumed index holding another amount or serving another channel) is
-`opening_conflict` with the policy's refusal as cause; a drop the store refuses keeps `opening_rejected`,
-`opening_conflict`, `funding_build_failed` and `opening_not_accepted`, cause included, telling the failure in the message; a corrupt channel record or alias comes through
-as itself with the opening kept, named. Each argument is refused with nothing written or sent (the amount absent, a
+`opening_conflict` with the policy's refusal as cause, an index holding another opening's record refused so before the
+node is asked; a drop the store refuses keeps `opening_rejected`,
+`opening_conflict`, `funding_build_failed` and `opening_not_accepted`, cause included, telling the failure in the message; a corrupt channel record or
+the temporary id's alias comes through as itself before the node is asked, the opening kept unnamed, and a corrupt alias
+of the channel's id after it, the opening kept named. The first two commitments: the poller asked for one tick once the
+channel is pinned, watched and listed; the tx handed out only once the node lists both signed, the kept state read again
+at each recheck; `initial_commitments_pending` past the deadline, the opening kept named and the channel listed, and the same
+call resuming it; the one-call opening never calling the signer before them. Each argument is refused with nothing written or sent (the amount absent, a
 number, a bigint, empty, negative, fractional or hex, below the least reserve and at a u64's whole capacity as the
 policy's `RangeError`; the lock absent, null, with a short code hash, an unknown hash type, or args absent or in hex),
-and the edges are asked (the least reserve, one below a u64). The reserves: the two the opening registers, 99 and 100 CKB
-over a 20-byte lock; a lock of no args, of the legacy lock's 57 bytes, of the full payment hash lock's 58 and of 59, each
-at its edge; the args alone counted, whatever the code hash and hash type; each field of the lock refused by name, absent
+and the edges are asked (the least reserve, one below a u64). The reserve: the one the opening registers, 100 CKB over a
+20-byte lock; a lock of no args, of the commitment lock's 58 bytes, of 59 and of 60, each at its edge; the args alone counted, whatever the code hash and hash type; each field of the lock refused by name, absent
 or of another form. The submission: the tx submitted when its raw part is the
 frozen one, writing nothing; a refusal naming both funding cells; `unknown_channel`; no funding cell pinned, or an out
 point without its capacity, as `funding_tx_altered`; a pin failure short of a conflict as itself; its own copy submitted
-however the caller writes to its object during the checks; the node's refusal and a lost answer through unwrapped, the
-opening kept; each argument refused, the channel id first, the hash's refusal kept as the cause. The one-call opening:
+however the caller writes to its object during the checks; fiber's refusal of a tx before the first two commitments as
+`initial_commitments_pending`, the same words under another code or behind another prefix through unwrapped; the node's
+refusal and a lost answer through unwrapped, the opening kept; each argument refused, the channel id first, the hash's refusal kept as the cause. The one-call opening:
 the host signing a copy, unbound, and the frozen tx submitted under its witnesses, whatever the signer wrote to the copy
 or to the witnesses it resolved; the host's refusal through, with the opening kept and resumed, a signer that throws as
 well as one that rejects; and a signer's answer that is not a list of byte arrays refused as `signFundingInputs result`,
 nothing submitted.
 
+`initial-commitments.spec.ts` pins the wait over the kept states and the timer double: settled at once when the node
+listed the channel `SigningCommitment` with both bits, after one tick of the poller, which runs before the first read;
+settled on both bits alone, in the other order and beside a flag fiber may add, and on `AwaitingTxSignatures`,
+`AwaitingChannelReady` and `ChannelReady`; rechecked every 250 ms while nothing is listed for the channel, both bits are
+listed under another channel or another state, or the node lists the opening awaiting its funding, only the peer's bit,
+only the device's, the composite alone, no flag, the opening aborted or a state fiber may add, settling at the read after
+both are signed; `initial_commitments_pending` with its message once the deadline passed, the last read at the deadline
+itself, which settles when both were signed just before it; and the last recheck cut to a deadline of 1 ms, 249, 250 and 251. `utils/runtime-random.utils.spec.ts` pins the default
+source: the runtime's `getRandomValues` called on its own `crypto` with a fresh array of the length asked, the array
+handed back whatever it returns, read once at construction, the real runtime's drawing distinct bytes, and a runtime
+with no `crypto`, a `null` one, a string, one without `getRandomValues` and one whose `getRandomValues` is not a
+function each `randomness_unavailable`.
+
 `utils/opening-check.utils.spec.ts` pins the check over a literal answer: accepted, with the terms and the capacity it
-returns and keys of its own; both reserves under the legacy layout, and either layout on a script whose args are as
-long as both layouts' lock args; each amount at exactly its reserve; a funding cell of a u64's whole capacity; outputs of
+returns and keys of its own; a peer's shutdown script of 59 bytes of args, a reserve 1 CKB over the least, and a user's
+lock of 58 and of 59; each amount at exactly its reserve; a funding cell of a u64's whole capacity; outputs of
 any kind after it; and the funding lock's args whichever key sorts first. Then one refusal per field: another channel id
 and the id of the device's funding key; the settlement key off the curve, under the uncompressed prefix and the device's
 own; the delay, the fee rate and the local amount one either side; each reserve one either side, the device's at
-nothing, and the two under different layouts either way; the peer below its reserve and the device below its own; output
+nothing, and each at the reserve over 57 bytes of args, fewer than the commitment lock's; the peer below its reserve and the device below its own; output
 0 missing, typed, without data and with data; the funding key off the curve and the device's own; output 0's lock under
 the mainnet funding lock, the commitment lock, another hash type, other args, longer args and none; the capacity past a
 u64 and one either side; and an answer for another network's funding lock. An answer wrong everywhere names each field
@@ -2263,7 +2333,9 @@ for every other state (each opening state, `ShuttingDown` after ready, `Stale`, 
 watched. A channel the listing leaves out: looked for among the pending channels once per tick, after the listed ones,
 and settled there as a listed one (an aborted opening closed, one still opening left); kept watched when neither listing
 shows it; no pending read when every watched channel is listed, and one settled once when both list it. Channels nobody
-watches are ignored in both, and the pending opening is kept when another channel turns ready or closed, when its own is
+watches are ignored in both. Each watched channel's state is kept as listed, the next listing's replacing it, the pending
+listing's kept for a channel the first leaves out, none kept for a channel nobody watches, and dropped once the channel
+closed. The pending opening is kept when another channel turns ready or closed, when its own is
 in another state, and while it names none. A listing refused, unreachable or unreadable fails the step with nothing
 emitted or written, a failed pending listing after the listed ones are settled, and an unreadable activity list before
 any call; a mark or a pending opening that fails is a `poll_failed` naming the channel, the next one settled and the
@@ -2274,8 +2346,8 @@ during its own event or while settling emits, records and reads no further, the 
 `include_closed`, each channel's own balances in the node's order and the largest u128 whole, `hasRecord` telling the
 registered channels from the others, an empty listing, and the node's error, an unknown state and a store failure
 rejected as themselves. The record's fields: the reserve, the funding tx's hash and the peer's close script of a
-registered channel beside another's `null`, the record read only behind a resolved name and nothing written; the reserve
-under each pinned layout and none before one is pinned; the out point's hash whatever its index; each of the funding cell
+registered channel beside another's `null`, the record read only behind a resolved name and nothing written; the pinned
+reserve as stored; the out point's hash whatever its index; each of the funding cell
 and the terms absent as `null`, and a name whose record is gone as `null` for all three; the script a copy the next
 listing reads afresh, one that does not decode refused by the decoder, a record the store refuses and a failed read
 passed through. The node's: every `Closed` flag mapped, alone and in the pairs fiber writes
@@ -2286,12 +2358,12 @@ length refused by the rpc client.
 fee over both pinned scripts at the pinned rate and the balance and reserve less it, one default listing and the alias
 and the record read, nothing written; the fee `checkSdkCloseFee`'s at fiber's default, one past it rounded down, the
 first whole 1000 shannons and the highest let through, a rate past that refused as `closeChannel` refuses it with nothing
-listed, and the size over the network's cell deps and the peer's script; the reserve under the pinned layout, an offered
+listed, and the size over the network's cell deps and the peer's script; the pinned reserve, 101 CKB as well, an offered
 TLC taken out, a received one left out, offered TLCs at or past the balance and no balance as none, a u128 balance whole,
 and the channel found under the name its record holds. Each refusal: the channel id's six forms before the store is read,
-`unknown_channel`, each pin missing (the peer's script and the rate with nothing listed, the layout after the listing),
+`unknown_channel`, each pin missing (the peer's script and the rate with nothing listed),
 each pinned script that does not decode, a failed read of the alias or the record; `channel_not_ready` for a channel not
-listed and for each of the eight other states, a channel still opening refused before its reserve is read; and the node's
+listed and for each of the eight other states, a channel still opening among them; and the node's
 refusal, a transport failure and an unreadable answer through unwrapped.
 
 `channel-opening.flow.spec.ts` runs the facade over the tenant node double ([signing.md](./signing.md), "The opening over
@@ -2301,7 +2373,9 @@ a signer handed a copy whose changes never reach the node, the listing then show
 hash; a preparation and a submission, its frozen tx's hash handed back, the listing showing the channel opening with no
 reserve yet, ready with the record's reserve, funding tx and peer's script, closing, and closed cooperatively under the
 hash the node lists; the
-peer's commitment signed while the funding tx waits for the host, the device's after the submission; an opening fiber
+peer's commitment signed while the funding tx waits for the host, the device's after the submission; the host's signer
+called only once the node lists both commitments signed, when the device's second signature is lost and a later poll lands
+it, and while that signature is still on its way, the device's record holding both views meanwhile; an opening fiber
 aborts after the device signed the peer's commitment announced closed, dropped and gone from the listing; a lost answer
 resumed under the same index with the identical request, the listing showing the channel without a record, and so without
 the record's fields, meanwhile; an opening whose funding tx the node failed to build dropped as `funding_build_failed`,
@@ -2425,7 +2499,6 @@ same way (`test/tests/sdk`, its flow specs included, still 100% on all four metr
 | The cell deps are not sent to the node                            | 5                 |
 | The channel is named after the pins                               | 5                 |
 | The delay is checked against the node's own                       | 5                 |
-| The device's reserve is taken under no layout                     | 5                 |
 | The drop ignores the channel it names                             | 5                 |
 | The drop returns a value                                          | 5                 |
 | The host's signer is not checked to be a function                 | 5                 |
@@ -2486,7 +2559,6 @@ same way (`test/tests/sdk`, its flow specs included, still 100% on all four metr
 | The peer may state the device's own key                           | 2                 |
 | The peer's reserve bound is not checked                           | 2                 |
 | The peer's reserve is computed over the user's lock               | 2                 |
-| The peer's reserve may take the other layout                      | 2                 |
 | The pinned remote reserve is the device's                         | 2                 |
 | The stored cell deps need not be a list                           | 2                 |
 | The stored lock is not read as a script                           | 2                 |
@@ -2978,14 +3050,19 @@ once, the approval set after construction) and `deriveTenantId`, broken the same
 `test/tests/sdk/lsp-operator-client.spec.ts` pins the operator's client over a `fetch` double: one POST of `lsp_register_tenant` to the
 url, under the operator's token, with the params in fiber's forms (the request id `0x`-prefixed, the key and the signature as bare hex, the time
 as `0x` hex), a numbered request per call of one client, the vector's registration of the device's root
-signer registered and its tenant answered; the answer read as the rpc client reads it, a tenant of another id an
+signer registered and its tenant answered with its token's expiry, the largest u64 included; the answer read as the rpc
+client reads it, an expiry absent, not hex or past a u64 refused, a tenant of another id an
 `RpcResponseError` on `response.result.tenant.tenant_id` after the call ran, the node's refusal an `RpcError`, a `fetch`
 that throws, a status out of 2xx and a body that cannot be read an `RpcTransportError` carrying the cause, and a malformed
 answer an `RpcResponseError`; fiber's consumed and four invalid-proof texts as `registration_consumed` and
 `registration_invalid` with the `RpcError` as cause, and their near twins (another code, a character off, a prefix, the
 text inside another, "targets another LSP node") plain `RpcError`s; `getStatus` as one POST of `lsp_get_status` with
 `params: []` under the operator's token, each vector's answer read, a malformed one an `RpcResponseError` naming the
-field and a refusal or a failed call the rpc client's own. The tenant check holds the id of the key as it was read before the call, so a key put in the
+field and a refusal or a failed call the rpc client's own; `revokeTenantTokens` as one POST of
+`lsp_revoke_tenant_tokens` under the operator's token, the first epoch and the largest read, an answer naming another
+tenant an `RpcResponseError` on `response.result.tenant_id`, a malformed answer refused, a malformed tenant id a
+`TypeError` with nothing sent; and the node's refusal of the token as `unauthorized` on all three methods, its
+`RpcUnauthorizedError` as cause. The tenant check holds the id of the key as it was read before the call, so a key put in the
 registration meanwhile, or the bytes sent overwritten, change neither it nor the call, and each member of the registration
 is read once. Refused with the option's name, before any call: options that are not an object, a `rpcUrl` absent, not a
 string or empty, an `operatorToken` absent, of another type, empty or with a character an authorization header cannot
@@ -3135,7 +3212,6 @@ and closure, and the channel step's outcome and `CHANNEL_CLOSED`'s closure:
 
 | Mutation                                                  | Tests that failed |
 | --------------------------------------------------------- | ----------------- |
-| The reserve is read under legacy whatever the layout      | 58                |
 | A prefix answer matches any message                       | 36                |
 | Any failure is taken for the interruption                 | 22                |
 | The estimate leaves out the reserve                       | 20                |
@@ -3176,3 +3252,36 @@ and closure, and the channel step's outcome and `CHANNEL_CLOSED`'s closure:
 | An unsigned opening listed nowhere is aborted             | 1                 |
 | The settled amount leaves out the reserve                 | 1                 |
 | The temporary id is not compared                          | 1                 |
+
+The wait for the first two commitments (`initial-commitments.ts`: the poller's tick, both bits or a later state read from
+the states the channel step keeps, the recheck and the deadline), the channel step dropping a closed channel's state, the
+default randomness source and the host's preferred over it, the watchtower step's backoff told once per change and the
+clock it hands the dispatch, and the operator's client (the token's refusal as `unauthorized` on each call, the revocation
+checked against the tenant asked, the registration's expiry) were broken the same way (`test/tests/sdk`, its flow specs
+included, still 100% on all four metrics):
+
+| Mutation                                                  | Tests that failed |
+| --------------------------------------------------------- | ----------------- |
+| The wait asks for no tick                                 | 140               |
+| Any state the node lists ends the wait                    | 124               |
+| The wait ends at once, whatever the node lists            | 121               |
+| getRandomValues is called without its crypto              | 109               |
+| The wait never times out                                  | 9                 |
+| The wait times out one recheck early                      | 7                 |
+| The same backoff is told on every tick                    | 7                 |
+| A runtime without getRandomValues is not refused          | 6                 |
+| The registration hands back no expiry                     | 6                 |
+| Their commitment signed alone ends the wait               | 4                 |
+| The states past the signing never end the wait            | 3                 |
+| The host's randomness source is ignored for the runtime's | 3                 |
+| The runtime's getRandomValues is read at each draw        | 3                 |
+| The watchtower dispatch reads the clock at 0              | 2                 |
+| A revocation answered for another tenant is accepted      | 2                 |
+| Our commitment signed alone ends the wait                 | 1                 |
+| A backoff's change of count is not told                   | 1                 |
+| A dropped channel's backoff is kept                       | 1                 |
+| Another status keeps the backoff told                     | 1                 |
+| The registration's token refusal is not unauthorized      | 1                 |
+| The revocation's token refusal is not unauthorized        | 1                 |
+| getStatus's token refusal is not unauthorized             | 1                 |
+| A closed channel's listed state is kept                   | 1                 |

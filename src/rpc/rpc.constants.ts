@@ -15,8 +15,19 @@ export const RPC_METHODS = [
     "get_watchtower_signing_status",
     "submit_watchtower_signature",
     "lsp_register_tenant",
+    "lsp_revoke_tenant_tokens",
     "lsp_get_status",
 ] as const;
+
+/**
+ * Fiber's `MAX_V2_NONCE_BATCH`: the most nonces one call may carry.
+ */
+export const RPC_MAX_V2_NONCE_BATCH = 128;
+
+/**
+ * Fiber's `MAX_V2_COMMITMENT_POINT_BATCH`: the most commitment points one call may carry.
+ */
+export const RPC_MAX_V2_COMMITMENT_POINT_BATCH = 16;
 
 /**
  * Fiber's `MAX_PAYMENT_TLC_EXPIRY_LIMIT`: 14 days.
@@ -24,7 +35,7 @@ export const RPC_METHODS = [
 export const RPC_MAX_FINAL_EXPIRY_DELTA_MS = 14n * 24n * 60n * 60n * 1000n;
 
 /**
- * Fiber's `MAX_DESCRIPTION_LENGTH`, compared with `String::len`, so in UTF-8 bytes (`invoice/invoice_impl.rs:214-219`).
+ * Fiber's `MAX_DESCRIPTION_LENGTH`, compared with `String::len`, so in UTF-8 bytes (`invoice/invoice_impl.rs:222-227`).
  */
 export const RPC_MAX_INVOICE_DESCRIPTION_BYTES = 639;
 
@@ -40,7 +51,7 @@ export const RPC_CONTENT_TYPE = "application/json";
 export const RPC_BEARER_PREFIX = "Bearer ";
 
 /**
- * Fiber's auth refusal; its message varies, so only the code identifies it.
+ * Fiber's auth refusal, an expired or revoked token included; its message varies, so only the code identifies it.
  */
 export const RPC_UNAUTHORIZED_CODE = -32999;
 
@@ -106,6 +117,6 @@ export const RPC_SUBMISSION_RESULTS = ["Applied", "AlreadyApplied"] as const;
 export const RPC_TENANT_RUNTIME_STATUSES = ["cold", "active"] as const;
 
 /**
- * Fiber's `MAX_TRAMPOLINE_HOPS_LIMIT` (`fiber/payment.rs:49`).
+ * Fiber's `MAX_TRAMPOLINE_HOPS_LIMIT` (`fiber/payment.rs:50`).
  */
 export const RPC_MAX_TRAMPOLINE_HOPS = 5;

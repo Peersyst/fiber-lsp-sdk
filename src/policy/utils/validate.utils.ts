@@ -6,6 +6,7 @@ import {
     HASH256_LENGTH,
     MESSAGE_DIGEST_LENGTH,
     PAYMENT_HASH_LENGTH,
+    PUBLIC_NONCE_LENGTH,
     RECOVERABLE_ECDSA_SIGNATURE_LENGTH,
     SCHNORR_SIGNATURE_LENGTH,
     TLC_DIRECTIONS,
@@ -23,27 +24,24 @@ import {
     isPositiveDecimalShannons,
     isUnsignedInteger,
 } from "../../common";
-import { MAX_CHANNEL_INDEX, MAX_COMMITMENT_NUMBER, MAX_INVOICE_INDEX, NONCE_CONTEXTS } from "../../derivation";
-import {
-    COMMITMENT_LOCK_LAYOUTS,
-    readCommitmentLockLayout,
-    readCommitmentLockSettled,
-    readCommitmentLockSettlementHash,
-    readSettlementBody,
-    settlementTlcEntryLength,
-} from "../../digest";
+import { MAX_CHANNEL_INDEX, MAX_COMMITMENT_NUMBER, MAX_INVOICE_INDEX } from "../../derivation";
+import { SETTLEMENT_TLC_ENTRY_LENGTH, readCommitmentLockSettled, readCommitmentLockSettlementHash, readSettlementBody } from "../../digest";
 import { WIRE_HEX_PREFIX, decodeMoleculeCellOutput } from "../../wire";
 import {
     CHANNEL_POLICY_RECORD_VERSION,
     CHANNEL_TERMS_PINS,
     FIRST_SIGHT_CHANNEL_PINS,
+    MAX_POLICY_NONCE_ROTATIONS,
     MAX_REVOKED_VERSION,
     MAX_WATCHTOWER_SPENDS,
+    NONCE_SEED_LENGTH,
     PAYMENT_RECORD_VERSION,
     POLICY_VIEWS,
     SIGNING_LANES,
 } from "../policy.constants";
+import { ChannelPolicyRecordVersionError } from "../policy.error";
 import type {
+    ChannelNonceRecord,
     ChannelPolicyRecord,
     ChannelTermsPin,
     DebitIntentRecord,
@@ -54,12 +52,10 @@ import type {
 } from "../policy.types";
 import { assertWatchtowerKeyPurpose } from "../watchtower-spend";
 
-const CONTEXTS: readonly string[] = NONCE_CONTEXTS;
 const LANES: readonly string[] = SIGNING_LANES;
 const VIEWS: readonly string[] = POLICY_VIEWS;
 const DIRECTIONS: readonly unknown[] = TLC_DIRECTIONS;
 const HASH_ALGORITHMS: readonly unknown[] = TLC_HASH_ALGORITHMS;
-const LOCK_LAYOUTS: readonly string[] = COMMITMENT_LOCK_LAYOUTS;
 const MAX_UINT64_DIGITS = UINT64_MAX.toString().length;
 
 const PIN_FORMS: Record<FirstSightChannelPin | ChannelTermsPin, (value: string) => boolean> = {
@@ -72,7 +68,6 @@ const PIN_FORMS: Record<FirstSightChannelPin | ChannelTermsPin, (value: string) 
     commitmentFeeRate: isUint64Decimal,
     remoteReservedCkbShannons: isUint64Decimal,
     remoteCloseScript: isNonEmptyHexBytes,
-    lockLayout: (value) => LOCK_LAYOUTS.includes(value),
 };
 
 /**
@@ -86,17 +81,28 @@ export function isChannelPolicyRecord(value: unknown): value is ChannelPolicyRec
         value.version === CHANNEL_POLICY_RECORD_VERSION &&
         isNonEmptyString(value.channelId) &&
         isLaneCounterMap(value.lastSignedCommitmentNumbers) &&
-        isSignedSessionMap(value.signedSessions) &&
-        isNonceReuseMap(value.nonceReuse, value.signedSessions) &&
+        isNoncePool(value.nonces) &&
         isCommitmentHashMap(value.commitmentHashes) &&
         (value.previousRemoteCommitment === undefined ||
             isPreviousRemoteCommitment(value.previousRemoteCommitment, value.commitmentHashes)) &&
         isRevocationEvidenceList(value.revocations) &&
         isChannelPins(value.pins) &&
         isViewSnapshotPair(value.views) &&
-        (value.watchtowerSpends === undefined ||
-            isWatchtowerSpendList(value.watchtowerSpends, value.commitmentHashes, value.pins.lockLayout))
+        (value.watchtowerSpends === undefined || isWatchtowerSpendList(value.watchtowerSpends, value.commitmentHashes))
     );
+}
+
+/**
+ * Throws a {@link ChannelPolicyRecordVersionError} when a stored channel record carries another format version: none is migrated.
+ * @param channelIndex The index the record is kept under.
+ * @param value The parsed record; anything without a positive integer version is left to {@link isChannelPolicyRecord}.
+ */
+export function assertChannelPolicyRecordVersion(channelIndex: number, value: unknown): void {
+    if (!isPlainObject(value)) return;
+    const { version } = value;
+    if (isUnsignedInteger(version, Number.MAX_SAFE_INTEGER) && version > 0 && version !== CHANNEL_POLICY_RECORD_VERSION) {
+        throw new ChannelPolicyRecordVersionError(channelIndex, version);
+    }
 }
 
 /**
@@ -145,27 +151,12 @@ function isChannelPins(value: unknown): value is Record<string, unknown> {
         typeof value.fundedShannons === "string" &&
         isUint64Decimal(value.fundedShannons) &&
         isNonEmptyHexBytes(value.localCloseScript) &&
-        isReserveByLayout(value.localReservedCkbShannons) &&
+        typeof value.localReservedCkbShannons === "string" &&
+        isUint64Decimal(value.localReservedCkbShannons) &&
         value.udtTypeScript === null &&
         [...FIRST_SIGHT_CHANNEL_PINS, ...CHANNEL_TERMS_PINS].every((pin) => {
             const pinned = value[pin];
             return pinned === undefined || (typeof pinned === "string" && PIN_FORMS[pin](pinned));
-        })
-    );
-}
-
-/**
- * Checks that a value holds the device's reserve under each lock layout and no other key, each a u64 in canonical decimal.
- * @param value Value to check.
- * @returns Whether the value is a reserve-by-layout map.
- */
-function isReserveByLayout(value: unknown): boolean {
-    if (!isPlainObject(value)) return false;
-    return (
-        Object.keys(value).length === COMMITMENT_LOCK_LAYOUTS.length &&
-        COMMITMENT_LOCK_LAYOUTS.every((layout) => {
-            const reserved = value[layout];
-            return typeof reserved === "string" && isUint64Decimal(reserved);
         })
     );
 }
@@ -236,13 +227,13 @@ function isViewTlc(value: unknown): boolean {
 }
 
 /**
- * Checks that a view TLC's full payment hash is `null`, or the whole hash the bound one is the prefix of.
+ * Checks that a view TLC's full payment hash is the whole hash the bound one is the prefix of.
  * @param value Value to check.
  * @param boundPaymentHash The TLC's bound payment hash, already checked.
  * @returns Whether the value is a view TLC's full payment hash.
  */
 function isViewTlcFullHash(value: unknown, boundPaymentHash: string): boolean {
-    return value === null || (isHexBytes(value, PAYMENT_HASH_LENGTH) && value.startsWith(boundPaymentHash));
+    return isHexBytes(value, PAYMENT_HASH_LENGTH) && value.startsWith(boundPaymentHash);
 }
 
 /**
@@ -277,47 +268,36 @@ function isLaneCounterMap(value: unknown): boolean {
 }
 
 /**
- * Checks that a value maps sign-once slot keys to the commitment of the session each slot served.
+ * Checks that a value is the nonce pool: each nonce, seed and bound content once, each answer naming a content signed.
  * @param value Value to check.
- * @returns Whether the value is a signed session map.
+ * @returns Whether the value is a nonce pool.
  */
-function isSignedSessionMap(value: unknown): boolean {
+function isNoncePool(value: unknown): boolean {
+    if (!Array.isArray(value) || !value.every(isChannelNonce)) return false;
+    const contents = value.flatMap(({ boundContent }) => (boundContent === null ? [] : [boundContent]));
+    const bound = new Set(contents);
+    return (
+        new Set(value.map(({ publicNonce }) => publicNonce)).size === value.length &&
+        // A seed twice is one secret nonce over two contents, which BIP-327 forbids.
+        new Set(value.map(({ seed }) => seed)).size === value.length &&
+        bound.size === contents.length &&
+        value.every(({ publishedWith }) => publishedWith === null || bound.has(publishedWith))
+    );
+}
+
+/**
+ * Checks that a value is one nonce of the pool.
+ * @param value Value to check.
+ * @returns Whether the value is a nonce record.
+ */
+function isChannelNonce(value: unknown): value is ChannelNonceRecord {
     if (!isPlainObject(value)) return false;
-    return Object.entries(value).every(([slot, commitment]) => isSignSlot(slot) && isHexBytes(commitment, MESSAGE_DIGEST_LENGTH));
-}
-
-/**
- * Checks that a key is a sign-once slot: a known context and a commitment number, separated by a colon.
- * @param value Key to check.
- * @returns Whether the key names a slot.
- */
-function isSignSlot(value: string): boolean {
-    const separator = value.indexOf(":");
-    if (separator === -1) return false;
-    const context = value.slice(0, separator);
-    const commitmentNumber = value.slice(separator + 1);
-    // Canonical decimal: one slot key per number.
-    return CONTEXTS.includes(context) && isCanonicalDecimal(commitmentNumber) && Number(commitmentNumber) <= MAX_COMMITMENT_NUMBER;
-}
-
-/**
- * Checks that a value maps served slots to the second session each served, never the first one again.
- * @param value Value to check.
- * @param signedSessions The record's sign-once registry.
- * @returns Whether the value is a nonce reuse log.
- */
-function isNonceReuseMap(value: unknown, signedSessions: unknown): boolean {
-    if (!isPlainObject(value) || !isPlainObject(signedSessions)) return false;
-    return Object.entries(value).every(([slot, entry]) => {
-        if (!isSignSlot(slot) || !isPlainObject(entry)) return false;
-        const first = signedSessions[slot];
-        return (
-            isHexBytes(entry.sessionCommitment, MESSAGE_DIGEST_LENGTH) &&
-            isHexBytes(entry.message, MESSAGE_DIGEST_LENGTH) &&
-            typeof first === "string" &&
-            first !== entry.sessionCommitment
-        );
-    });
+    return (
+        isHexBytes(value.publicNonce, PUBLIC_NONCE_LENGTH) &&
+        isHexBytes(value.seed, NONCE_SEED_LENGTH) &&
+        (value.boundContent === null || isHexBytes(value.boundContent, HASH256_LENGTH)) &&
+        (value.publishedWith === null || isHexBytes(value.publishedWith, HASH256_LENGTH))
+    );
 }
 
 /**
@@ -336,11 +316,13 @@ function isCommitmentHashMap(value: unknown): value is Record<string, unknown> {
  * @returns Whether the value is one.
  */
 function isSignedCommitment(value: unknown): boolean {
-    if (!isPlainObject(value) || !isCommitmentNumber(value.commitmentNumber) || !isHexBytes(value.txHash, MESSAGE_DIGEST_LENGTH))
-        return false;
-    // Both absent from a commitment signed before the record kept them.
-    if (value.source === undefined && value.settlementWitness === undefined) return true;
-    return isCommitmentSource(value.source, value.settlementWitness);
+    if (!isPlainObject(value)) return false;
+    return (
+        isCommitmentNumber(value.commitmentNumber) &&
+        isHexBytes(value.txHash, MESSAGE_DIGEST_LENGTH) &&
+        isCommitmentSource(value.source, value.settlementWitness) &&
+        (value.rotations === undefined || isUnsignedInteger(value.rotations, MAX_POLICY_NONCE_ROTATIONS))
+    );
 }
 
 /**
@@ -355,7 +337,9 @@ function isPreviousRemoteCommitment(value: unknown, commitmentHashes: Record<str
     return (
         isPlainObject(last) &&
         last.commitmentNumber === value.commitmentNumber + 1 &&
-        isCommitmentSource(value.source, value.settlementWitness)
+        isCommitmentSource(value.source, value.settlementWitness) &&
+        Array.isArray(value.tlcs) &&
+        value.tlcs.every(isViewTlc)
     );
 }
 
@@ -396,7 +380,7 @@ function isCommittedSettlementBody(value: unknown, args: Uint8Array): boolean {
     if (!isNonEmptyHexBytes(value)) return false;
     const body = hexToBytes(value);
     try {
-        readSettlementBody(body, readCommitmentLockLayout(args));
+        readSettlementBody(body);
     } catch {
         return false;
     }
@@ -407,18 +391,14 @@ function isCommittedSettlementBody(value: unknown, args: Uint8Array): boolean {
  * Checks that a value lists the watchtower spends claimed, one per request and one per commitment and unlock.
  * @param value Value to check.
  * @param commitmentHashes The record's signed commitments, already checked.
- * @param lockLayout The record's pinned lock layout, already checked, `undefined` before the pin.
  * @returns Whether the value is a watchtower spend list.
  */
-function isWatchtowerSpendList(value: unknown, commitmentHashes: Record<string, unknown>, lockLayout: unknown): boolean {
+function isWatchtowerSpendList(value: unknown, commitmentHashes: Record<string, unknown>): boolean {
     if (!Array.isArray(value) || value.length > MAX_WATCHTOWER_SPENDS) return false;
-    const tlcEntryLengths = COMMITMENT_LOCK_LAYOUTS.filter((layout) => lockLayout === undefined || layout === lockLayout).map(
-        settlementTlcEntryLength,
-    );
     const requestIds = new Set<string>();
     const keys = new Set<string>();
     return value.every((entry: unknown) => {
-        if (!isWatchtowerSpend(entry, commitmentHashes, tlcEntryLengths)) return false;
+        if (!isWatchtowerSpend(entry, commitmentHashes)) return false;
         const key = `${entry.view}:${entry.commitmentNumber}:${entry.tlcEntry ?? ""}`;
         if (requestIds.has(entry.requestId) || keys.has(key)) return false;
         requestIds.add(entry.requestId);
@@ -431,14 +411,9 @@ function isWatchtowerSpendList(value: unknown, commitmentHashes: Record<string, 
  * Checks that a value is a watchtower spend record.
  * @param value Value to check.
  * @param commitmentHashes The record's signed commitments, already checked.
- * @param tlcEntryLengths The lengths a TLC entry may have under the record's layout.
  * @returns Whether the value is a watchtower spend.
  */
-function isWatchtowerSpend(
-    value: unknown,
-    commitmentHashes: Record<string, unknown>,
-    tlcEntryLengths: number[],
-): value is WatchtowerSpendRecord {
+function isWatchtowerSpend(value: unknown, commitmentHashes: Record<string, unknown>): value is WatchtowerSpendRecord {
     if (!isPlainObject(value)) return false;
     return (
         isHexBytes(value.requestId, HASH256_LENGTH) &&
@@ -449,14 +424,29 @@ function isWatchtowerSpend(
         isCommitmentNumber(value.commitmentNumber) &&
         (value.tlcEntry === null
             ? value.purpose.kind === "settlement"
-            : value.purpose.kind === "tlc" && tlcEntryLengths.some((length) => isHexBytes(value.tlcEntry, length))) &&
-        isHexBytes(value.txHash, HASH256_LENGTH) &&
+            : value.purpose.kind === "tlc" && isHexBytes(value.tlcEntry, SETTLEMENT_TLC_ENTRY_LENGTH)) &&
+        isHexBytes(value.templateHash, HASH256_LENGTH) &&
         (value.remainder === null || readCommitmentLockCell(value.remainder, true) !== null) &&
+        isPayoutCell(value.payout) &&
         (value.signature === null || isHexBytes(value.signature, RECOVERABLE_ECDSA_SIGNATURE_LENGTH)) &&
         // Fiber applies a signature the device recorded before submitting it.
         typeof value.applied === "boolean" &&
         (!value.applied || value.signature !== null)
     );
+}
+
+/**
+ * Checks that a value is the payout a watchtower spend was funded into: a cell with no type and no data.
+ * @param value Value to check.
+ * @returns Whether it is.
+ */
+function isPayoutCell(value: unknown): boolean {
+    if (!isPlainObject(value) || !isNonEmptyHexBytes(value.output) || value.outputData !== "") return false;
+    try {
+        return decodeMoleculeCellOutput({ value: WIRE_HEX_PREFIX + value.output, path: "output" }).type === null;
+    } catch {
+        return false;
+    }
 }
 
 /**

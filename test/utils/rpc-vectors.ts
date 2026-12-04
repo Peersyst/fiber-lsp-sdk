@@ -40,6 +40,7 @@ export type ChannelVector = {
     channel_outpoint: OutPointVector | null;
     pubkey: string;
     funding_udt_type_script: ScriptVector | null;
+    channel_features: string;
     state: ChannelStateVector;
     local_balance: string;
     offered_tlc_balance: string;
@@ -120,6 +121,7 @@ export type InvoiceResultVector = { invoice_address: string; invoice: InvoiceVec
 export type GetInvoiceResultVector = InvoiceResultVector & { status: string };
 
 export type ChannelOpenSignerMaterialVector = {
+    v2_nonces: string[];
     funding_pubkey: string;
     tlc_base_key: string;
     first_commitment_point: string;
@@ -176,21 +178,29 @@ export type SigningStatusResultVector = { channel_id: string; status: string };
 
 export type WatchtowerKeyPurposeVector = { name: "Settlement"; commitment_number: null } | { name: "Tlc"; commitment_number: string };
 
-export type WatchtowerSignatureRequiredVector = {
+export type WatchtowerExternalFundingRequiredVector = {
     channel_id: string;
-    status: "SignatureRequired";
+    status: "ExternalFundingRequired";
     request_id: string;
     key_purpose: WatchtowerKeyPurposeVector;
     transaction: TransactionVector;
+    expires_at_ms: string;
+    required_expiry_since: string | null;
 };
 
-export type WatchtowerSigningStatusResultVector = { channel_id: string; status: "NoSignatureRequired" } | WatchtowerSignatureRequiredVector;
-
-export type NextChannelSignerMaterialVector = {
-    next_commitment_point: string;
-    next_commitment_nonce: string;
-    next_revocation_nonce: string;
+export type WatchtowerBackoffVector = {
+    channel_id: string;
+    status: "Backoff";
+    retry_after_ms: string;
+    consecutive_expired_requests: string;
 };
+
+export type WatchtowerSigningStatusResultVector =
+    { channel_id: string; status: "NoSignatureRequired" } | WatchtowerExternalFundingRequiredVector | WatchtowerBackoffVector;
+
+export type CommitmentPointVector = { commitment_number: number; point: string };
+
+export type NextChannelSignerMaterialVector = { v2_nonces: string[]; commitment_points: CommitmentPointVector[] };
 
 export type SubmitChannelSignatureParamsVector = {
     channel_id: string;
@@ -201,7 +211,12 @@ export type SubmitChannelSignatureParamsVector = {
 
 export type SubmissionResultVector = { outcome: string };
 
-export type SubmitWatchtowerSignatureParamsVector = { channel_id: string; request_id: string; signature: string };
+export type SubmitWatchtowerSignatureParamsVector = {
+    channel_id: string;
+    request_id: string;
+    signature: string;
+    signed_transaction: TransactionVector;
+};
 
 export type RegisterTenantParamsVector = { root_signer_pubkey: string; request_id: string; signed_at: string; signature: string };
 
@@ -216,7 +231,11 @@ export type LspTenantStatusVector = {
     runtime_status: string;
 };
 
-export type RegisterTenantResultVector = { tenant: LspTenantStatusVector; access_token: string };
+export type RegisterTenantResultVector = { tenant: LspTenantStatusVector; access_token: string; expires_at_ms: string };
+
+export type TenantIdParamsVector = { tenant_id: string };
+
+export type RevokeTenantTokensResultVector = { tenant_id: string; token_epoch: string };
 
 export type LspNodeStatusVector = { public_node_id: string; tenant_store_root: string; registered_tenants: string; active_tenants: string };
 
@@ -237,6 +256,7 @@ export type RpcVectorShapes = {
     get_watchtower_signing_status: { params: ChannelIdParamsVector; result: WatchtowerSigningStatusResultVector };
     submit_watchtower_signature: { params: SubmitWatchtowerSignatureParamsVector; result: SubmissionResultVector };
     lsp_register_tenant: { params: RegisterTenantParamsVector; result: RegisterTenantResultVector };
+    lsp_revoke_tenant_tokens: { params: TenantIdParamsVector; result: RevokeTenantTokensResultVector };
     // The method takes no params.
     lsp_get_status: { params: never; result: LspNodeStatusVector };
 };
@@ -330,6 +350,7 @@ function asChannel(value: unknown, path: string): ChannelVector {
         ...asStringFields(record, path, [
             "channel_id",
             "pubkey",
+            "channel_features",
             "local_balance",
             "offered_tlc_balance",
             "remote_balance",
@@ -437,6 +458,7 @@ function asOpenResult(value: unknown, path: string): OpenChannelResultVector {
 function asSignerMaterial(value: unknown, path: string): ChannelOpenSignerMaterialVector {
     const record = asRecord(value, path);
     return {
+        v2_nonces: asList(record.v2_nonces, `${path}.v2_nonces`, asString),
         channel_announcement_nonce: asNullable(record.channel_announcement_nonce, `${path}.channel_announcement_nonce`, asString),
         ...asStringFields(record, path, [
             "funding_pubkey",
@@ -484,13 +506,18 @@ function asWatchtowerSigningStatusResult(value: unknown, path: string): Watchtow
     const channel_id = asString(record.channel_id, `${path}.channel_id`);
     const status = asString(record.status, `${path}.status`);
     if (status === "NoSignatureRequired") return { channel_id, status };
-    if (status !== "SignatureRequired") throw new Error(`${path}.status is not a watchtower signing status: ${status}`);
+    if (status === "Backoff") {
+        return { channel_id, status, ...asStringFields(record, path, ["retry_after_ms", "consecutive_expired_requests"] as const) };
+    }
+    if (status !== "ExternalFundingRequired") throw new Error(`${path}.status is not a watchtower signing status: ${status}`);
     return {
         channel_id,
         status,
         request_id: asString(record.request_id, `${path}.request_id`),
         key_purpose: asWatchtowerKeyPurpose(record.key_purpose, `${path}.key_purpose`),
         transaction: asTransaction(record.transaction, `${path}.transaction`),
+        expires_at_ms: asString(record.expires_at_ms, `${path}.expires_at_ms`),
+        required_expiry_since: asNullable(record.required_expiry_since, `${path}.required_expiry_since`, asString),
     };
 }
 
@@ -609,9 +636,19 @@ const METHOD_PARSERS: {
         params: (value, path) => {
             const record = asRecord(value, path);
             return {
-                next_material: asNullable(record.next_material, `${path}.next_material`, (material, at) =>
-                    asStringFields(material, at, ["next_commitment_point", "next_commitment_nonce", "next_revocation_nonce"] as const),
-                ),
+                next_material: asNullable(record.next_material, `${path}.next_material`, (material, at) => {
+                    const entry = asRecord(material, at);
+                    return {
+                        v2_nonces: asList(entry.v2_nonces, `${at}.v2_nonces`, asString),
+                        commitment_points: asList(entry.commitment_points, `${at}.commitment_points`, (point, pointAt) => {
+                            const pair = asRecord(point, pointAt);
+                            return {
+                                commitment_number: asNumber(pair.commitment_number, `${pointAt}.commitment_number`),
+                                point: asString(pair.point, `${pointAt}.point`),
+                            };
+                        }),
+                    };
+                }),
                 ...asStringFields(record, path, ["channel_id", "request_id", "partial_signature"] as const),
             };
         },
@@ -619,7 +656,13 @@ const METHOD_PARSERS: {
     },
     get_watchtower_signing_status: { params: asChannelIdParams, result: asWatchtowerSigningStatusResult },
     submit_watchtower_signature: {
-        params: (value, path) => asStringFields(value, path, ["channel_id", "request_id", "signature"] as const),
+        params: (value, path) => {
+            const record = asRecord(value, path);
+            return {
+                signed_transaction: asTransaction(record.signed_transaction, `${path}.signed_transaction`),
+                ...asStringFields(record, path, ["channel_id", "request_id", "signature"] as const),
+            };
+        },
         result: asSubmissionResult,
     },
     lsp_register_tenant: {
@@ -628,9 +671,13 @@ const METHOD_PARSERS: {
             const record = asRecord(value, path);
             return {
                 tenant: asTenantStatus(record.tenant, `${path}.tenant`),
-                access_token: asString(record.access_token, `${path}.access_token`),
+                ...asStringFields(record, path, ["access_token", "expires_at_ms"] as const),
             };
         },
+    },
+    lsp_revoke_tenant_tokens: {
+        params: (value, path) => asStringFields(value, path, ["tenant_id"] as const),
+        result: (value, path) => asStringFields(value, path, ["tenant_id", "token_epoch"] as const),
     },
     lsp_get_status: {
         params: asNoParams,

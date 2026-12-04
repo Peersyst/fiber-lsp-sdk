@@ -1,4 +1,4 @@
-import { RpcError, RpcResponseError, RpcTransportError } from "../../../src/rpc";
+import { RPC_UNAUTHORIZED_CODE, RpcError, RpcResponseError, RpcTransportError, RpcUnauthorizedError } from "../../../src/rpc";
 import { WireError } from "../../../src/wire";
 
 describe("RpcTransportError", () => {
@@ -28,6 +28,23 @@ describe("RpcError", () => {
         expect(error.message).toBe("invoice not found");
         expect(error.method).toBe("settle_invoice");
         expect(error.code).toBe(-32000);
+    });
+});
+
+describe("RpcUnauthorizedError", () => {
+    it("is the RpcError of fiber's auth refusal, its code fixed and its message verbatim", () => {
+        const error = new RpcUnauthorizedError("lsp_get_status", "Unauthorized: Biscuit authorization timed out");
+        expect(error).toBeInstanceOf(RpcError);
+        expect(error.name).toBe("RpcUnauthorizedError");
+        expect(error.message).toBe("Unauthorized: Biscuit authorization timed out");
+        expect(error.method).toBe("lsp_get_status");
+        expect(error.code).toBe(RPC_UNAUTHORIZED_CODE);
+    });
+
+    it("is caught apart from any other refusal of the node", () => {
+        expect(new RpcError("lsp_get_status", RPC_UNAUTHORIZED_CODE, "Unauthorized")).not.toBeInstanceOf(RpcUnauthorizedError);
+        expect(new RpcUnauthorizedError("send_payment", "x")).not.toBeInstanceOf(RpcTransportError);
+        expect(new RpcUnauthorizedError("send_payment", "x")).not.toBeInstanceOf(RpcResponseError);
     });
 });
 

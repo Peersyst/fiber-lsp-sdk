@@ -27,14 +27,6 @@ const UDT_SCRIPT_PIN =
 
 const CKB_CAPACITY_PINS = {
     liquidCapacityShannons: "80500000000",
-    fundingCapacityShannons: "96700000000",
-    localReservedCkbShannons: "9900000000",
-    remoteReservedCkbShannons: "6300000000",
-};
-
-// The full-hash cases: the device's reserve one byte larger, and the funding cell with it.
-const CKB_FULL_HASH_CAPACITY_PINS = {
-    liquidCapacityShannons: "80500000000",
     fundingCapacityShannons: "96800000000",
     localReservedCkbShannons: "10000000000",
     remoteReservedCkbShannons: "6300000000",
@@ -43,7 +35,7 @@ const CKB_FULL_HASH_CAPACITY_PINS = {
 const PINS: ChannelPins = {
     fundedShannons: "71900000000",
     localCloseScript: LOCAL_CLOSE_SCRIPT_PIN,
-    localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: "10000000000" },
+    localReservedCkbShannons: "10000000000",
     udtTypeScript: null,
     fundingOutPoint: `${FUNDING_TX_HASH}:0`,
     commitmentFeeRate: "1000",
@@ -52,9 +44,9 @@ const PINS: ChannelPins = {
 
 describe("fundingCellPins", () => {
     it("writes the out point as its hash and index, and the capacity as given", () => {
-        expect(fundingCellPins({ txHash: hexToBytes(FUNDING_TX_HASH), index: 4294967295 }, "96700000000")).toEqual<StatedChannelPins>({
+        expect(fundingCellPins({ txHash: hexToBytes(FUNDING_TX_HASH), index: 4294967295 }, "96800000000")).toEqual<StatedChannelPins>({
             fundingOutPoint: `${FUNDING_TX_HASH}:4294967295`,
-            fundingCapacityShannons: "96700000000",
+            fundingCapacityShannons: "96800000000",
         });
     });
 });
@@ -121,7 +113,7 @@ describe("channelTermsPins", () => {
 });
 
 describe("statedChannelPins", () => {
-    it("reads what a commitment states: the funding cell, the peer's keys, the delay, the rate, the reserves, the asset and the layout", () => {
+    it("reads what a commitment states: the funding cell, the peer's keys, the delay, the rate, the reserves and the asset", () => {
         const input = toCommitmentTxInput(caseOf(digest.commitment_cases, "ckb, no tlcs, for remote"), digest.remote);
         expect(statedChannelPins({ kind: "commitment_tx", input })).toEqual<StatedChannelPins>({
             ...CKB_CAPACITY_PINS,
@@ -131,46 +123,41 @@ describe("statedChannelPins", () => {
             commitmentDelayEpoch: "1099511627777",
             commitmentFeeRate: "1000",
             udtTypeScript: null,
-            lockLayout: "legacy",
         });
     });
 
-    it("reads the full-hash layout a commitment is written under, with the reserve it states under it", () => {
-        const input = toCommitmentTxInput(caseOf(digest.commitment_cases, "ckb, three tlcs, for remote, full payment hash"), digest.remote);
+    it("reads the funding out point and the rate a commitment states, whatever they are", () => {
+        const input = toCommitmentTxInput(caseOf(digest.commitment_cases, "ckb, three tlcs, for remote"), digest.remote);
         expect(statedChannelPins({ kind: "commitment_tx", input })).toEqual<StatedChannelPins>({
-            ...CKB_FULL_HASH_CAPACITY_PINS,
+            ...CKB_CAPACITY_PINS,
             fundingOutPoint: `${FUNDING_TX_HASH}:3`,
             remoteFundingPubkey: REMOTE_FUNDING_PUBKEY,
             remoteTlcBasePubkey: REMOTE_TLC_BASE_PUBKEY,
             commitmentDelayEpoch: "1099511627777",
             commitmentFeeRate: "1537",
             udtTypeScript: null,
-            lockLayout: "fullPaymentHash",
         });
     });
 
-    // A conflict names the first value that differs: the layout decides the reserve, so it is read right after the asset.
-    it("states the asset first and the layout second", () => {
+    // The asset is read before the values it decides.
+    it("states the asset first", () => {
         const input = toCommitmentTxInput(caseOf(digest.commitment_cases, "ckb, no tlcs, for remote"), digest.remote);
-        expect(Object.keys(statedChannelPins({ kind: "commitment_tx", input })).slice(0, 2)).toEqual(["udtTypeScript", "lockLayout"]);
+        expect(Object.keys(statedChannelPins({ kind: "commitment_tx", input }))[0]).toBe("udtTypeScript");
         const revocation = toRevocationInput(caseOf(digest.revocation_cases, "ckb, send side"), digest.remote);
-        expect(Object.keys(statedChannelPins({ kind: "revocation", input: revocation })).slice(0, 2)).toEqual([
-            "udtTypeScript",
-            "lockLayout",
-        ]);
+        expect(Object.keys(statedChannelPins({ kind: "revocation", input: revocation }))[0]).toBe("udtTypeScript");
     });
 
     it("reads the UDT script of a UDT commitment, and its funding cell's capacity in CKB beside its liquid amount", () => {
         const input = toCommitmentTxInput(caseOf(digest.commitment_cases, "udt, two tlcs, for remote"), digest.remote);
         expect(statedChannelPins({ kind: "commitment_tx", input })).toMatchObject<StatedChannelPins>({
             liquidCapacityShannons: "800000000000000000000",
-            fundingCapacityShannons: "16200000000",
+            fundingCapacityShannons: "16300000000",
             udtTypeScript: UDT_SCRIPT_PIN,
         });
     });
 
     // Its outputs are what both fees left, so neither a capacity nor a reserve can be read off them.
-    it("reads what a close states, the scripts it pays both sides to included, and no capacity, reserve or layout", () => {
+    it("reads what a close states, the scripts it pays both sides to included, and no capacity or reserve", () => {
         const input = toClosingTxInput(caseOf(digest.shutdown_cases, "ckb"), digest.remote);
         expect(statedChannelPins({ kind: "closing_tx", input })).toEqual<StatedChannelPins>({
             fundingOutPoint: `${FUNDING_TX_HASH}:0`,
@@ -193,7 +180,7 @@ describe("statedChannelPins", () => {
         });
     });
 
-    it("reads what a revocation the device sends states, its layout included, leaving its payout out: it is the peer's script", () => {
+    it("reads what a revocation the device sends states, leaving its payout out: it is the peer's script", () => {
         const input = toRevocationInput(caseOf(digest.revocation_cases, "ckb, send side"), digest.remote);
         expect(statedChannelPins({ kind: "revocation", input })).toEqual<StatedChannelPins>({
             ...CKB_CAPACITY_PINS,
@@ -201,19 +188,6 @@ describe("statedChannelPins", () => {
             commitmentDelayEpoch: "1099511627777",
             commitmentFeeRate: "1000",
             udtTypeScript: null,
-            lockLayout: "legacy",
-        });
-    });
-
-    it("reads the full-hash layout a revocation is sized under", () => {
-        const input = toRevocationInput(caseOf(digest.revocation_cases, "ckb, send side, full payment hash"), digest.remote);
-        expect(statedChannelPins({ kind: "revocation", input })).toEqual<StatedChannelPins>({
-            ...CKB_FULL_HASH_CAPACITY_PINS,
-            remoteFundingPubkey: REMOTE_FUNDING_PUBKEY,
-            commitmentDelayEpoch: "1099511627777",
-            commitmentFeeRate: "1000",
-            udtTypeScript: null,
-            lockLayout: "fullPaymentHash",
         });
     });
 
@@ -221,19 +195,18 @@ describe("statedChannelPins", () => {
         const input = toRevocationInput(caseOf(digest.revocation_cases, "udt, receive side"), digest.remote);
         expect(statedChannelPins({ kind: "revocation", input })).toEqual<StatedChannelPins>({
             liquidCapacityShannons: "800000000000000000000",
-            fundingCapacityShannons: "16200000000",
-            localReservedCkbShannons: "9900000000",
+            fundingCapacityShannons: "16300000000",
+            localReservedCkbShannons: "10000000000",
             remoteReservedCkbShannons: "6300000000",
             remoteFundingPubkey: REMOTE_FUNDING_PUBKEY,
             commitmentDelayEpoch: "1099511627777",
             commitmentFeeRate: "1000",
             udtTypeScript: UDT_SCRIPT_PIN,
-            lockLayout: "legacy",
             localCloseScript: LOCAL_CLOSE_SCRIPT_PIN,
         });
     });
 
-    it("reads what an announcement states, its capacity being the liquid one and no layout", () => {
+    it("reads what an announcement states, its capacity being the liquid one", () => {
         const input = toChannelAnnouncementInput(caseOf(digest.announcement_cases, "ckb"), digest.remote);
         expect(statedChannelPins({ kind: "channel_announcement", input })).toEqual<StatedChannelPins>({
             fundingOutPoint: `${FUNDING_TX_HASH}:0`,
@@ -286,65 +259,17 @@ describe("findChannelPinConflict", () => {
         expect(findChannelPinConflict(PINS, { commitmentFeeRate: undefined })).toBeNull();
     });
 
-    it("finds another layout than the one pinned", () => {
-        expect(findChannelPinConflict({ ...PINS, lockLayout: "fullPaymentHash" }, { lockLayout: "legacy" })).toEqual({
-            field: "lockLayout",
-            pinned: "fullPaymentHash",
-            stated: "legacy",
-        });
-    });
-
     describe("the device's reserve", () => {
-        it.each([
-            ["legacy", "9900000000"],
-            ["fullPaymentHash", "10000000000"],
-        ])("holds a statement declaring the %s layout to the reserve computed under it", (layout, reserved) => {
-            expect(findChannelPinConflict(PINS, { lockLayout: layout, localReservedCkbShannons: reserved })).toBeNull();
+        it("holds a statement to the reserve registration computed", () => {
+            expect(findChannelPinConflict(PINS, { localReservedCkbShannons: "10000000000" })).toBeNull();
         });
 
-        it.each([
-            ["legacy", "10000000000", "9900000000"],
-            ["fullPaymentHash", "9900000000", "10000000000"],
-        ])(
-            "finds the other layout's reserve under a statement declaring %s, naming the value computed under it",
-            (layout, stated, pinned) => {
-                expect(findChannelPinConflict(PINS, { lockLayout: layout, localReservedCkbShannons: stated })).toEqual({
-                    field: "localReservedCkbShannons",
-                    pinned,
-                    stated,
-                });
-            },
-        );
-
-        // The statement's layout decides, even against a pinned one: its own conflict is named first by the statement's order.
-        it("reads the reserve under the layout the statement declares before the one pinned", () => {
-            const pins = { ...PINS, lockLayout: "legacy" };
-            expect(findChannelPinConflict(pins, { localReservedCkbShannons: "10000000000", lockLayout: "fullPaymentHash" })).toEqual({
-                field: "lockLayout",
-                pinned: "legacy",
-                stated: "fullPaymentHash",
+        it.each(["9999999999", "10000000001", "9900000000"])("finds the reserve %s, naming the one registration computed", (stated) => {
+            expect(findChannelPinConflict(PINS, { localReservedCkbShannons: stated })).toEqual({
+                field: "localReservedCkbShannons",
+                pinned: "10000000000",
+                stated,
             });
-            expect(findChannelPinConflict(pins, { lockLayout: "fullPaymentHash", localReservedCkbShannons: "9900000000" })).toEqual({
-                field: "lockLayout",
-                pinned: "legacy",
-                stated: "fullPaymentHash",
-            });
-        });
-
-        // Only a commitment and a revocation state the reserve, and both state the layout that sizes it.
-        it.each([
-            ["no pinned layout", PINS],
-            ["a pinned layout", { ...PINS, lockLayout: "legacy" }],
-        ])("throws on a reserve stated without its layout, under %s", (_, pins) => {
-            expect(() => findChannelPinConflict(pins, { localReservedCkbShannons: "9900000000" })).toThrow(
-                new TypeError("a reserve is stated without the lock layout that sizes it"),
-            );
-        });
-
-        it("names the layout before the reserve when both differ", () => {
-            expect(
-                findChannelPinConflict({ ...PINS, lockLayout: "fullPaymentHash" }, { lockLayout: "legacy", localReservedCkbShannons: "0" }),
-            ).toEqual({ field: "lockLayout", pinned: "fullPaymentHash", stated: "legacy" });
         });
     });
 });
@@ -360,11 +285,11 @@ describe("withChannelPins", () => {
         });
     });
 
-    it("pins the layout once, as any first-sight value", () => {
-        const pinned = withChannelPins(PINS, { lockLayout: "fullPaymentHash" }, FIRST_SIGHT_CHANNEL_PINS);
-        expect(pinned).toEqual<ChannelPins>({ ...PINS, lockLayout: "fullPaymentHash" });
-        expect(withChannelPins(pinned, { lockLayout: "fullPaymentHash" }, FIRST_SIGHT_CHANNEL_PINS)).toBe(pinned);
-        expect(withChannelPins(pinned, { lockLayout: "legacy" }, FIRST_SIGHT_CHANNEL_PINS)).toBe(pinned);
+    it("pins a first-sight value once", () => {
+        const pinned = withChannelPins(PINS, { commitmentDelayEpoch: "1" }, FIRST_SIGHT_CHANNEL_PINS);
+        expect(pinned).toEqual<ChannelPins>({ ...PINS, commitmentDelayEpoch: "1" });
+        expect(withChannelPins(pinned, { commitmentDelayEpoch: "1" }, FIRST_SIGHT_CHANNEL_PINS)).toBe(pinned);
+        expect(withChannelPins(pinned, { commitmentDelayEpoch: "2" }, FIRST_SIGHT_CHANNEL_PINS)).toBe(pinned);
     });
 
     // A message is no evidence of a term: only the host's statement pins one.
@@ -389,7 +314,6 @@ describe("withChannelPins", () => {
                     commitmentFeeRate: "1001",
                     remoteCloseScript: LOCAL_CLOSE_SCRIPT_PIN,
                     commitmentDelayEpoch: "1",
-                    lockLayout: "legacy",
                 },
                 CHANNEL_TERMS_PINS,
             ),
@@ -403,12 +327,8 @@ describe("withChannelPins", () => {
 
     it("never rewrites the reserves computed at registration, whatever a statement states", () => {
         expect(withChannelPins(PINS, { localReservedCkbShannons: "10000000000" }, FIRST_SIGHT_CHANNEL_PINS)).toBe(PINS);
-        expect(
-            withChannelPins(PINS, { localReservedCkbShannons: "1", lockLayout: "legacy" }, FIRST_SIGHT_CHANNEL_PINS),
-        ).toEqual<ChannelPins>({
-            ...PINS,
-            lockLayout: "legacy",
-        });
+        expect(withChannelPins(PINS, { localReservedCkbShannons: "1" }, FIRST_SIGHT_CHANNEL_PINS)).toBe(PINS);
+        expect(withChannelPins(PINS, { localReservedCkbShannons: "1" }, CHANNEL_TERMS_PINS)).toBe(PINS);
     });
 
     // Identity lets the engine skip the write.

@@ -199,13 +199,13 @@ describe("estimateSdkTransferFee", () => {
             [
                 "a single path short of outbound liquidity",
                 "insufficient_balance",
-                "Send payment error: Failed to build route, Insufficient balance: max outbound liquidity 0 is insufficient, required amount: 250000000",
+                "Build payment route error: Failed to build route, Insufficient balance: max outbound liquidity 0 is insufficient, required amount: 250000000",
             ],
-            ["no path", "no_route", "Send payment error: Failed to build route, PathFind error: no path found"],
+            ["no path", "no_route", "Build payment route error: Failed to build route, PathFind error: no path found"],
             [
                 "a first hop's fee past the budget",
                 "fee_budget_too_low",
-                "Send payment error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: first_hop_fee=1250001 current_fee=1250000",
+                "Build payment route error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: first_hop_fee=1250001 current_fee=1250000",
             ],
             [
                 "a session already held",

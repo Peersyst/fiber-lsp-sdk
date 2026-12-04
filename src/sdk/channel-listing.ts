@@ -1,7 +1,6 @@
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { decodeMoleculeScript } from "../common";
-import { findCommitmentLockLayout } from "../digest";
-import type { ChannelPins, ChannelPolicyRecord, SignerStore } from "../policy";
+import type { ChannelPolicyRecord, SignerStore } from "../policy";
 import type { FiberRpcClient, RpcChannelState, RpcChannelStateFlag, RpcChannelStateName } from "../rpc";
 import { WIRE_HEX_PREFIX } from "../wire";
 import type { SdkChannelClosure, SdkChannelInfo, SdkChannelRegistration, SdkChannelState } from "./sdk.types";
@@ -62,16 +61,6 @@ export async function listSdkChannelRegistrations(rpc: FiberRpcClient, store: Si
 }
 
 /**
- * Reads the device's reserve under the lock layout the channel's first commitment pinned.
- * @param pins The channel's pins.
- * @returns The reserve in decimal shannons, or `null` before that commitment.
- */
-export function pinnedSdkLocalReserve(pins: ChannelPins): string | null {
-    const layout = findCommitmentLockLayout(pins.lockLayout);
-    return layout === null ? null : pins.localReservedCkbShannons[layout];
-}
-
-/**
  * Describes one channel of the node's listing, with what the device's record of it pins.
  * @param store The device's store.
  * @param registration The node's channel, its state and the index its name resolves to.
@@ -101,12 +90,12 @@ export async function describeSdkChannel(
 /**
  * Reads the channel fields the device's record pins.
  * @param record The channel's record.
- * @returns The fields, each `null` while its pin is absent.
+ * @returns The fields, the reserve always pinned and each other `null` while its pin is absent.
  */
 function recordFields({ pins }: ChannelPolicyRecord): ChannelRecordFields {
-    const { fundingOutPoint, remoteCloseScript } = pins;
+    const { localReservedCkbShannons, fundingOutPoint, remoteCloseScript } = pins;
     return {
-        localReservedCkbShannons: pinnedSdkLocalReserve(pins),
+        localReservedCkbShannons,
         // `<tx hash hex>:<index>`, a form the store checked.
         fundingTxHash: fundingOutPoint === undefined ? null : WIRE_HEX_PREFIX + fundingOutPoint.slice(0, fundingOutPoint.indexOf(":")),
         remoteCloseScript:

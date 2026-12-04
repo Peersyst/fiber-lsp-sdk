@@ -1,4 +1,4 @@
-import type { CellDep, FiberLspSdk, FiberLspSdkOptions, Script } from "@peersyst/fiber-lsp-sdk";
+import type { CellDep, FiberLspSdk, FiberLspSdkOptions, IRandomBytes, Script } from "@peersyst/fiber-lsp-sdk";
 
 /**
  * Kept as the driver sent it, so it can be compared and sent back.
@@ -30,7 +30,6 @@ export type AgentConfig = {
     lspNodeId: string;
     intervalMs: number;
     network: AgentNetwork;
-    nonceCapBypass: boolean;
 };
 
 export type AgentHashAlgorithm = "ckb_hash" | "sha256";
@@ -136,7 +135,7 @@ export type AgentEffects = {
      * Milliseconds since the epoch.
      */
     now: () => number;
-    randomBytes: (length: number) => Uint8Array;
+    randomBytes: IRandomBytes;
     sleep: (ms: number) => Promise<void>;
     exit: (code: number) => void;
     /**

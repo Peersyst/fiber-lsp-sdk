@@ -93,6 +93,7 @@ const READY_CHANNEL = {
     channel_outpoint: `0x${"a3".repeat(36)}`,
     pubkey: PEER,
     funding_udt_type_script: null,
+    channel_features: "0x1",
     state: { state_name: "ChannelReady" },
     local_balance: "0x12a05f200",
     offered_tlc_balance: "0x0",
@@ -142,8 +143,10 @@ const COMMITMENT_NONCE = `02${"d1".repeat(32)}03${"d2".repeat(32)}`;
 const NEXT_COMMITMENT_NONCE = `02${"d3".repeat(32)}03${"d4".repeat(32)}`;
 const REVOCATION_NONCE = `02${"d5".repeat(32)}03${"d6".repeat(32)}`;
 const ANNOUNCEMENT_NONCE = `02${"d7".repeat(32)}03${"d8".repeat(32)}`;
+const POOL_NONCES = [`02${"e7".repeat(32)}03${"e8".repeat(32)}`, `03${"e9".repeat(32)}02${"ea".repeat(32)}`];
 
 const SIGNER_MATERIAL: ChannelOpenSignerMaterial = {
+    v2Nonces: POOL_NONCES.map((nonce) => hexToBytes(nonce)),
     fundingPubkey: hexToBytes(FUNDING_PUBKEY),
     tlcBaseKey: hexToBytes(TLC_BASE_KEY),
     firstCommitmentPoint: hexToBytes(FIRST_POINT),
@@ -155,6 +158,7 @@ const SIGNER_MATERIAL: ChannelOpenSignerMaterial = {
 };
 
 const SIGNER_MATERIAL_WIRE = {
+    v2_nonces: POOL_NONCES.map((nonce) => `0x${nonce}`),
     base_public_keys: { funding_pubkey: FUNDING_PUBKEY, tlc_base_key: TLC_BASE_KEY },
     first_commitment_point: FIRST_POINT,
     second_commitment_point: SECOND_POINT,
@@ -473,6 +477,34 @@ describe("list_channels", () => {
             expect(channel?.createdAtMs).toBe(2n ** 64n - 1n);
         });
 
+        it("reads a channel only with fiber's V2 features, the only ones the device signs for", () => {
+            expect(decodeListChannelsResult(result({ channels: [{ ...READY_CHANNEL, channel_features: "0x1" }] }))).toHaveLength(1);
+            for (const features of ["0x0", "0x2", "0x3", "0xff"]) {
+                const listing = { channels: [{ ...READY_CHANNEL, channel_features: features }] };
+                expect(refusal(() => decodeListChannelsResult(result(listing))).message).toBe(
+                    `${RESULT}.channels[0].channel_features must be 0x1, fiber's V2 features`,
+                );
+            }
+        });
+
+        it("refuses features past fiber's U8Hex", () => {
+            const listing = { channels: [{ ...READY_CHANNEL, channel_features: "0x100" }] };
+            expect(refusal(() => decodeListChannelsResult(result(listing))).message).toBe(
+                `${RESULT}.channels[0].channel_features must be at most 255`,
+            );
+        });
+
+        it("refuses at the first field that fails, the features read after the UDT script and before the state", () => {
+            const broken = { ...READY_CHANNEL, funding_udt_type_script: "0x", channel_features: undefined, state: undefined };
+            expect(refusal(() => decodeListChannelsResult(result({ channels: [broken] }))).path).toBe(
+                `${RESULT}.channels[0].funding_udt_type_script`,
+            );
+            const featureless = { ...READY_CHANNEL, channel_features: undefined, state: undefined };
+            expect(refusal(() => decodeListChannelsResult(result({ channels: [featureless] }))).path).toBe(
+                `${RESULT}.channels[0].channel_features`,
+            );
+        });
+
         it("ignores the members it does not read, even malformed", () => {
             const loose = { ...READY_CHANNEL, pending_tlcs: "x", is_public: 1, channel_outpoint: 5, enabled: null, extra: {} };
             expect(decodeListChannelsResult(result({ channels: [loose] }))).toEqual(
@@ -493,6 +525,13 @@ describe("list_channels", () => {
             ["channels[0].pubkey", undefined],
             ["channels[0].funding_udt_type_script", undefined],
             ["channels[0].funding_udt_type_script", "0x"],
+            ["channels[0].channel_features", undefined],
+            ["channels[0].channel_features", null],
+            ["channels[0].channel_features", 1],
+            ["channels[0].channel_features", "1"],
+            ["channels[0].channel_features", "0x01"],
+            ["channels[1].channel_features", "0x0"],
+            ["channels[2].channel_features", "0x2"],
             ["channels[0].state", undefined],
             ["channels[0].state.state_name", "Opened"],
             ["channels[0].state.state_name", "channel_ready"],
@@ -505,6 +544,8 @@ describe("list_channels", () => {
             ["channels[1].state.state_flags", "COOPERATIVE|OUR_SHUTDOWN_SENT"],
             ["channels[1].state.state_flags", "COOPERATIVE|COOPERATIVE"],
             ["channels[1].state.state_flags", "ABANDONED|"],
+            ["channels[1].state.state_flags", "UNCOOPERATIVE_LOCAL| WAITING_ONCHAIN_SETTLEMENT"],
+            ["channels[1].state.state_flags", "UNCOOPERATIVE_LOCAL|WAITING_ONCHAIN_SETTLEMENT "],
             ["channels[0].local_balance", "5000000000"],
             ["channels[0].local_balance", "0x012a05f200"],
             ["channels[0].local_balance", ABOVE_U128],
@@ -656,6 +697,7 @@ describe("open_channel_with_external_funding, in the tenant's form", () => {
                 "external_channel_signer",
             ]);
             expect(Object.keys(wire.external_channel_signer)).toEqual([
+                "v2_nonces",
                 "base_public_keys",
                 "first_commitment_point",
                 "second_commitment_point",
@@ -688,6 +730,22 @@ describe("open_channel_with_external_funding, in the tenant's form", () => {
                 "external_channel_signer",
             ]);
             expect(Object.keys(wire.external_channel_signer).at(-1)).toBe("channel_announcement_nonce");
+        });
+
+        it("writes the nonce pool in its order, from one nonce up to fiber's batch of 128", () => {
+            const one = encodeOpenTenantChannelParams({
+                ...OPEN_TENANT,
+                signerMaterial: { ...SIGNER_MATERIAL, v2Nonces: [hexToBytes(COMMITMENT_NONCE)] },
+            });
+            expect(one.external_channel_signer.v2_nonces).toEqual([`0x${COMMITMENT_NONCE}`]);
+            const v2Nonces = Array.from({ length: 128 }, (_, index) => hexToBytes(POOL_NONCES[index % 2] as string));
+            const full = encodeOpenTenantChannelParams({ ...OPEN_TENANT, signerMaterial: { ...SIGNER_MATERIAL, v2Nonces } });
+            expect(full.external_channel_signer.v2_nonces).toHaveLength(128);
+            expect(full.external_channel_signer.v2_nonces.slice(0, 3)).toEqual([
+                `0x${POOL_NONCES[0]}`,
+                `0x${POOL_NONCES[1]}`,
+                `0x${POOL_NONCES[0]}`,
+            ]);
         });
 
         it("writes the funding lock's cell deps when given, between the funding lock and the two options", () => {
@@ -807,6 +865,31 @@ describe("open_channel_with_external_funding, in the tenant's form", () => {
             ],
             ["a missing material", { signerMaterial: undefined }, new TypeError("signerMaterial must be an object")],
             ["a material given as null", { signerMaterial: null }, new TypeError("signerMaterial must be an object")],
+            [
+                "a material without its nonce pool",
+                { signerMaterial: { ...SIGNER_MATERIAL, v2Nonces: undefined } },
+                new TypeError("signerMaterial.v2Nonces must be an array"),
+            ],
+            [
+                "an empty nonce pool, which fiber's node would open with nothing to sign under",
+                { signerMaterial: { ...SIGNER_MATERIAL, v2Nonces: [] } },
+                new TypeError("signerMaterial.v2Nonces must have between 1 and 128 entries"),
+            ],
+            [
+                "a nonce pool of 129, one past fiber's batch",
+                { signerMaterial: { ...SIGNER_MATERIAL, v2Nonces: Array.from({ length: 129 }, () => hexToBytes(COMMITMENT_NONCE)) } },
+                new TypeError("signerMaterial.v2Nonces must have between 1 and 128 entries"),
+            ],
+            [
+                "a pool nonce of 65 bytes",
+                { signerMaterial: { ...SIGNER_MATERIAL, v2Nonces: [hexToBytes(COMMITMENT_NONCE), new Uint8Array(65)] } },
+                new TypeError("signerMaterial.v2Nonces[1] must be 66 bytes, got 65"),
+            ],
+            [
+                "a pool nonce as hex",
+                { signerMaterial: { ...SIGNER_MATERIAL, v2Nonces: [`0x${COMMITMENT_NONCE}`] } },
+                new TypeError("signerMaterial.v2Nonces[0] must be a Uint8Array"),
+            ],
             [
                 "a funding pubkey of 32 bytes",
                 { signerMaterial: { ...SIGNER_MATERIAL, fundingPubkey: new Uint8Array(32) } },

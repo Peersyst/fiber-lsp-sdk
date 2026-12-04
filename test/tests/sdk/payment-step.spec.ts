@@ -21,7 +21,7 @@ const CHANNEL_ID = `0x${"1f".repeat(32)}`;
 const INTENT_KEY = `fiber-lsp-sdk:intent:${"3c".repeat(20)}`;
 const BUDGET = "1005000000";
 const FIBER_REASON = "Failed to build route, PathFind error: no path found";
-const NOT_FOUND = `InvalidParameter: Payment session not found: Hash256(0x${"3c".repeat(32)})`;
+const NOT_FOUND = `InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: Hash256(0x${"3c".repeat(32)}), upstream_tlc_key: None }`;
 const NEVER_SENT = "the node holds no session of the payment: it was never sent";
 const UNEXPLAINED = "the node reports the payment failed without a reason";
 const RECORD_PREFIX = "fiber-lsp-sdk:payment-history:";
@@ -327,10 +327,27 @@ describe("buildPaymentStep", () => {
         });
 
         it.each<[string, number, string]>([
-            ["another hash", -32000, `InvalidParameter: Payment session not found: Hash256(0x${"7e".repeat(32)})`],
-            ["the hash in uppercase", -32000, `InvalidParameter: Payment session not found: Hash256(0x${"3C".repeat(32)})`],
-            ["the hash bare", -32000, `InvalidParameter: Payment session not found: 0x${"3c".repeat(32)}`],
-            ["no error kind", -32000, `Payment session not found: Hash256(0x${"3c".repeat(32)})`],
+            [
+                "another hash",
+                -32000,
+                `InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: Hash256(0x${"7e".repeat(32)}), upstream_tlc_key: None }`,
+            ],
+            [
+                "the hash in uppercase",
+                -32000,
+                `InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: Hash256(0x${"3C".repeat(32)}), upstream_tlc_key: None }`,
+            ],
+            [
+                "the hash bare",
+                -32000,
+                `InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: 0x${"3c".repeat(32)}, upstream_tlc_key: None }`,
+            ],
+            ["no session key", -32000, `InvalidParameter: Payment session not found: Hash256(0x${"3c".repeat(32)})`],
+            [
+                "no error kind",
+                -32000,
+                `Payment session not found: PaymentSessionKey { payment_hash: Hash256(0x${"3c".repeat(32)}), upstream_tlc_key: None }`,
+            ],
             ["text past it", -32000, `${NOT_FOUND} `],
             ["another code", -32603, NOT_FOUND],
         ])("reports fiber's text with %s as poll_failed naming the payment, ending nothing", async (_, code, message) => {

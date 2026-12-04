@@ -45,7 +45,7 @@ async function findOrOpen(pair: PublicChannelPair, fundingShannons: bigint): Pro
 }
 
 // Throws on its own opening aborting, which no wait turns ready. Fiber deletes an aborted opening's state, so only the pending
-// listing shows it, with `is_public` always false (d8dd6d28 `fiber/network.rs:8576-8587`, `rpc/channel.rs:571-640`). Its
+// listing shows it, with `is_public` always false (b6f722f5 `fiber/network.rs:9716-9728`, `rpc/channel.rs:741-810`). Its
 // `created_at` is the funder's clock and openedAt this process's: one clock, as the nodes run here.
 async function readyChannel(pair: PublicChannelPair, openedAt: number | null): Promise<string | undefined> {
     if (openedAt !== null) {

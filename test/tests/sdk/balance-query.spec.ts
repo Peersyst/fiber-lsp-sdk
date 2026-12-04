@@ -20,6 +20,7 @@ const READY_CHANNEL = {
     channel_id: CHANNEL_ID,
     is_public: false,
     is_acceptor: false,
+    channel_features: "0x1",
     is_one_way: false,
     channel_outpoint: `0x${"a3".repeat(36)}`,
     pubkey: PEER,

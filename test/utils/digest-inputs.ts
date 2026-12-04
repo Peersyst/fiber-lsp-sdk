@@ -4,7 +4,6 @@ import type { CellOutput, OutPoint, Script, ScriptHashType, TlcDirection, TlcHas
 import type {
     ChannelAnnouncementInput,
     ClosingTxInput,
-    CommitmentLockLayout,
     CommitmentSettlementTerms,
     CommitmentTxInput,
     RevocationInput,
@@ -35,12 +34,6 @@ export function toScriptOrNull(vector: ScriptVector | null): Script | null {
 
 export function toOutPoint(vector: OutPointVector): OutPoint {
     return { txHash: hexToBytes(vector.tx_hash), index: vector.index };
-}
-
-export function toLockLayout(vector: string): CommitmentLockLayout {
-    if (vector === "legacy") return "legacy";
-    if (vector === "full_payment_hash") return "fullPaymentHash";
-    throw new Error(`the vectors carry an unknown lock layout: ${vector}`);
 }
 
 export function toTlc(vector: TlcVector): SettlementTlc {
@@ -74,7 +67,6 @@ export function toCommitmentTxInput(kase: CommitmentCaseVector, remote: RemotePu
         remoteReservedCkbShannons: BigInt(kase.remote_reserved),
         tlcs: kase.tlcs.map(toTlc),
         commitmentLock: COMMITMENT_LOCK_TESTNET,
-        lockLayout: toLockLayout(kase.lock_layout),
     };
 }
 
@@ -107,7 +99,6 @@ export function toCommitmentSettlementTerms(kase: CommitmentCaseVector, remote: 
         localReservedCkbShannons: BigInt(kase.local_reserved),
         remoteReservedCkbShannons: BigInt(kase.remote_reserved),
         commitmentLock: COMMITMENT_LOCK_TESTNET,
-        lockLayout: toLockLayout(kase.lock_layout),
     };
 }
 
@@ -169,7 +160,6 @@ export function toRevocationInput(kase: RevocationCaseVector, remote: RemotePubk
         localReservedCkbShannons: BigInt(kase.local_reserved),
         remoteReservedCkbShannons: BigInt(kase.remote_reserved),
         commitmentLock: COMMITMENT_LOCK_TESTNET,
-        lockLayout: toLockLayout(kase.lock_layout),
     };
 }
 

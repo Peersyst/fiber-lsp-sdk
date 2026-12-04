@@ -20,6 +20,7 @@ import { ChannelRegistrationError } from "./policy.error";
 import type { ChannelPolicyRecord, DebitIntentRecord, HoldInvoicePolicyRecord, SignerRecordFormat } from "./policy.types";
 import {
     assertChannelPolicyRecord,
+    assertChannelPolicyRecordVersion,
     assertDebitIntentRecord,
     assertHoldInvoicePolicyRecord,
     boundPaymentHashOf,
@@ -47,11 +48,15 @@ function assertForeignKey(key: string): void {
     if (POLICY_KEYS.some((policyKey) => key.startsWith(policyKey))) throw new TypeError(`key ${key} belongs to the policy`);
 }
 
-const CHANNEL_RECORD_FORMAT: SignerRecordFormat<ChannelPolicyRecord> = {
+// A policy record's format may refuse a stored value by its version before its shape, which reads it as corrupt.
+type StoredRecordFormat<T> = SignerRecordFormat<T> & { assertVersion?: (key: string, value: unknown) => void };
+
+const CHANNEL_RECORD_FORMAT: StoredRecordFormat<ChannelPolicyRecord> = {
     name: "channel policy record",
     is: isChannelPolicyRecord,
     assert: assertChannelPolicyRecord,
     belongsAt: () => true,
+    assertVersion: (key, value) => assertChannelPolicyRecordVersion(Number(key.slice(CHANNEL_RECORD_KEY_PREFIX.length)), value),
 };
 
 const DEBIT_INTENT_FORMAT: SignerRecordFormat<DebitIntentRecord> = {
@@ -238,7 +243,7 @@ export class SignerStore {
      */
     private async updateAt<T, Next extends T | null>(
         key: string,
-        format: SignerRecordFormat<T>,
+        format: StoredRecordFormat<T>,
         update: (current: T | null) => Next,
     ): Promise<Next> {
         return this.serialize(key, async () => {
@@ -282,10 +287,10 @@ export class SignerStore {
      * @param format The kind of record the key holds.
      * @returns The record, or `null` if the key was never written.
      */
-    private async readRecord<T>(key: string, format: SignerRecordFormat<T>): Promise<T | null> {
+    private async readRecord<T>(key: string, format: StoredRecordFormat<T>): Promise<T | null> {
         const raw = (await this.storage.get(key)) ?? null;
         if (raw === null) return null;
-        // Corruption must throw: a record read as absent would re-open sign-once slots or forget charges.
+        // Corruption must throw: a record read as absent would free bound nonces or forget charges.
         return parseRecord(key, raw, format);
     }
 
@@ -325,13 +330,14 @@ export class SignerStore {
  * @param format The kind of record the key holds.
  * @returns The parsed record.
  */
-function parseRecord<T>(key: string, raw: string, format: SignerRecordFormat<T>): T {
+function parseRecord<T>(key: string, raw: string, format: StoredRecordFormat<T>): T {
     let parsed: unknown;
     try {
         parsed = JSON.parse(raw);
     } catch {
         throw new TypeError(`stored value at ${key} is not valid JSON`);
     }
+    format.assertVersion?.(key, parsed);
     if (!format.is(parsed) || !format.belongsAt(key, parsed)) {
         throw new TypeError(`stored value at ${key} is not a ${format.name}`);
     }

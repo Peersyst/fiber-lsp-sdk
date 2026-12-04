@@ -15,7 +15,6 @@ import {
 import { MAX_COMMITMENT_NUMBER } from "../derivation";
 import type { SigningSettlement, SigningSettlementTlc } from "../digest";
 import { MAX_SETTLEMENT_TLCS, REVOCATION_LOCK_ARGS_LENGTH } from "../digest";
-import type { NonceCounter, SignSlotRef } from "../policy";
 import type { WireField } from "../wire";
 import {
     WIRE_TLC_HASH_ALGORITHMS,
@@ -28,7 +27,7 @@ import {
     decodeHexBytes,
     decodeMapped,
     decodeMoleculeCellOutput,
-    decodeOrNull,
+    decodeNull,
     decodeTransaction,
     decodeUintHex,
     decodeUintHexNumber,
@@ -37,19 +36,21 @@ import {
     readArray,
     readObject,
     readTagged,
+    requireHexBytes,
 } from "../wire";
 import { decodeKeyAggContext } from "./key-agg-context";
 import {
+    CHANNEL_NONCE_PURPOSES,
     CHANNEL_SIGNING_RULES,
-    SIGNING_STATUS_TYPES,
+    CHANNEL_SIGNING_STATUS_TYPES,
     CHANNEL_SIGNING_TRANSITIONS,
-    COMMITMENT_COUNTERS,
-    MAX_SIGNING_SLOT_NUMBER,
-    NONCE_PURPOSE_CONTEXTS,
+    MAX_POINTS_SLOT_NUMBER,
     SIGNABLE_CONTENT_KINDS,
 } from "./protocol.constants";
 import { ProtocolError } from "./protocol.error";
 import type {
+    ChannelNonceBinding,
+    ChannelNonceSlot,
     ChannelSigningContent,
     ChannelSigningRule,
     ChannelSigningStatus,
@@ -63,6 +64,7 @@ import type {
     SigningSessionEvidenceWire,
     SigningSettlementTlcWire,
     SigningSettlementWire,
+    V2NonceBindingWire,
 } from "./protocol.types";
 
 const SIGNABLE_CONTENT_TYPES = Object.keys(SIGNABLE_CONTENT_KINDS) as SignableContentTypeWire[];
@@ -91,19 +93,22 @@ export function decodeChannelSigningStatus(field: WireField): ChannelSigningStat
  * @returns The status.
  */
 function readChannelSigningStatus(field: WireField): ChannelSigningStatus {
-    const status = readTagged<ChannelSigningStatusWire>(field, SIGNING_STATUS_TYPES);
+    const status = readTagged<ChannelSigningStatusWire>(field, CHANNEL_SIGNING_STATUS_TYPES);
     if (status.tag === "NoSignatureRequired") return { kind: "none" };
     const { at } = status;
     const requestId = decodeHexBytes(at("request_id"), HASH256_LENGTH);
     const transition = decodeEnum(at("transition"), CHANNEL_SIGNING_TRANSITIONS);
     const rule: ChannelSigningRule = CHANNEL_SIGNING_RULES[transition];
     const signing = readObject<Musig2SigningContentWire>(at("content"));
+    const binding = decodeBinding(signing("v2"));
+    const slot = decodeNonceSlot(signing("slot"), transition, rule);
+    decodeNull(signing("commitment_counter"));
     return {
         kind: "required",
         requestId,
         transition,
-        slot: decodeNonceSlot(signing("slot"), transition, rule),
-        counter: decodeCounter(signing("commitment_counter"), transition, rule),
+        binding,
+        slot,
         keyAggregation: decodeKeyAggContext(signing("key_agg_ctx")),
         aggNonce: decodeAggNonce(signing("agg_nonce")),
         content: decodeSignableContent(signing("content"), transition, rule),
@@ -113,40 +118,40 @@ function readChannelSigningStatus(field: WireField): ChannelSigningStatus {
 }
 
 /**
- * Reads the nonce slot, its purpose the transition's and its next number still derivable.
- * @param field The `slot` member.
- * @param transition The request's transition.
- * @param rule What the transition must carry.
- * @returns The slot, in the device's nonce context.
+ * Reads the fresh nonce the node names for the request, which fiber's signer requires.
+ * @param field The `v2` member; fiber reads an absent one as `null`.
+ * @returns The binding.
  */
-function decodeNonceSlot(field: WireField, transition: ChannelSigningTransition, rule: ChannelSigningRule): SignSlotRef {
-    const at = readObject<NonceSlotWire>(field);
-    const purpose = at("purpose");
-    const context = decodeMapped(purpose, NONCE_PURPOSE_CONTEXTS);
-    if (context !== rule.context) {
-        malformedWireField(purpose, `must be ${encodeMapped("context", rule.context, NONCE_PURPOSE_CONTEXTS)} for ${transition}`);
-    }
-    const number = at("commitment_number");
-    const commitmentNumber = decodeUintHexNumber(number, MAX_SIGNING_SLOT_NUMBER);
-    // The announcement nonce has a single slot, fiber's `validate_nonce_slot` (`fiber-lsp-sdk/src/signer.rs:1587`).
-    if (context === "ANNOUNCEMENT" && commitmentNumber !== 0) malformedWireField(number, "must be 0 for a channel announcement");
-    return { context, commitmentNumber };
+function decodeBinding(field: WireField): ChannelNonceBinding {
+    if (field.value === undefined || field.value === null) malformedWireField(field, "must be present");
+    const at = readObject<V2NonceBindingWire>(field);
+    return {
+        channelId: requireHexBytes(at("channel_id"), HASH256_LENGTH),
+        owner: decodePubkey(at("owner")),
+        publicNonce: decodePublicNonce(at("public_nonce")),
+    };
 }
 
 /**
- * Reads the counter the slot's number came from, the transition's.
- * @param field The `commitment_counter` member.
+ * Reads the nonce slot, its purpose the transition's and its number one the answer can publish the material after.
+ * @param field The `slot` member.
  * @param transition The request's transition.
  * @param rule What the transition must carry.
- * @returns The counter, or `null` for the announcement.
+ * @returns The slot.
  */
-function decodeCounter(field: WireField, transition: ChannelSigningTransition, rule: ChannelSigningRule): NonceCounter | null {
-    const counter = decodeOrNull(field, (value) => decodeMapped(value, COMMITMENT_COUNTERS));
-    if (counter !== rule.counter) {
-        const expected = rule.counter === null ? "null" : encodeMapped("counter", rule.counter, COMMITMENT_COUNTERS);
-        malformedWireField(field, `must be ${expected} for ${transition}`);
+function decodeNonceSlot(field: WireField, transition: ChannelSigningTransition, rule: ChannelSigningRule): ChannelNonceSlot {
+    const at = readObject<NonceSlotWire>(field);
+    const purposeField = at("purpose");
+    const purpose = decodeMapped(purposeField, CHANNEL_NONCE_PURPOSES);
+    if (purpose !== rule.purpose) {
+        malformedWireField(purposeField, `must be ${encodeMapped("purpose", rule.purpose, CHANNEL_NONCE_PURPOSES)} for ${transition}`);
     }
-    return counter;
+    const number = at("commitment_number");
+    const commitmentNumber = decodeUintHexNumber(number, rule.commitmentPoints ? MAX_POINTS_SLOT_NUMBER : MAX_COMMITMENT_NUMBER);
+    if (rule.slotNumber !== null && commitmentNumber !== rule.slotNumber) {
+        malformedWireField(number, `must be ${rule.slotNumber} for ${transition}`);
+    }
+    return { purpose, commitmentNumber };
 }
 
 /**
@@ -203,11 +208,7 @@ function decodeSignableContent(field: WireField, transition: ChannelSigningTrans
  */
 function decodeEvidence(field: WireField, transition: ChannelSigningTransition, rule: ChannelSigningRule): SigningSessionEvidence {
     const at = readObject<SigningSessionEvidenceWire>(field);
-    const nonce = at("peer_public_nonce");
-    const peerPublicNonce = decodeHexBytes(nonce, PUBLIC_NONCE_LENGTH);
-    for (const [index, half] of nonceHalves(peerPublicNonce).entries()) {
-        if (!isCompressedPoint(half)) malformedWireField(nonce, `must have its ${HALF_NAMES[index]} half on the curve`);
-    }
+    const peerPublicNonce = decodePublicNonce(at("peer_public_nonce"));
     const signature = at("peer_partial_signature");
     if (!rule.peerPartialSignature) {
         if (signature.value !== null) malformedWireField(signature, `must be null for ${transition}`);
@@ -291,6 +292,19 @@ function decodeSettlementTlc(field: WireField): SigningSettlementTlc {
         localKeyPubkey,
         remoteTlcPubkey,
     };
+}
+
+/**
+ * Reads a participant's public nonce: two compressed points, neither at infinity, which only an aggregate may have.
+ * @param field Field to read.
+ * @returns The 66 bytes.
+ */
+function decodePublicNonce(field: WireField): Uint8Array {
+    const nonce = decodeHexBytes(field, PUBLIC_NONCE_LENGTH);
+    for (const [index, half] of nonceHalves(nonce).entries()) {
+        if (!isCompressedPoint(half)) malformedWireField(field, `must have its ${HALF_NAMES[index]} half on the curve`);
+    }
+    return nonce;
 }
 
 /**

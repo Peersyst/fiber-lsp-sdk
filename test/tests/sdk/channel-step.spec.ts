@@ -1,5 +1,6 @@
 import { SignerStore } from "../../../src/policy";
 import { FiberRpcClient, RpcError, RpcResponseError, RpcTransportError } from "../../../src/rpc";
+import type { RpcListedChannelState } from "../../../src/rpc";
 import type { SdkEvent } from "../../../src/sdk";
 import { ActivityTracker, PendingOpeningStore, SdkError, buildChannelStep } from "../../../src/sdk";
 import { InMemorySignerStorage } from "../../mocks/policy";
@@ -37,6 +38,7 @@ type Harness = {
     storage: InMemorySignerStorage;
     activity: ActivityTracker;
     openings: PendingOpeningStore;
+    listedStates: Map<string, RpcListedChannelState>;
     events: SdkEvent[];
     step: (run: StepRun) => Promise<void>;
 };
@@ -47,17 +49,19 @@ function harness(onEmit: (event: SdkEvent) => void = () => undefined): Harness {
     const activity = new ActivityTracker(store);
     const openings = new PendingOpeningStore(store);
     const node = new ScriptedNode();
+    const listedStates = new Map<string, RpcListedChannelState>();
     const events: SdkEvent[] = [];
     const step = buildChannelStep({
         rpc: new FiberRpcClient({ url: URL, fetch: node.fetch }),
         activity,
         openings,
+        listedStates,
         emit: (event) => {
             events.push(event);
             onEmit(event);
         },
     });
-    return { node, storage, activity, openings, events, step };
+    return { node, storage, activity, openings, listedStates, events, step };
 }
 
 async function watching(h: Harness, ...channelIds: string[]): Promise<void> {
@@ -323,6 +327,80 @@ describe("buildChannelStep", () => {
             expect(h.events).toEqual([]);
             expect(writes(h.storage)).toEqual([]);
             expect(await channelsOf(h)).toStrictEqual({ [CHANNEL_ID]: { status: null } });
+        });
+    });
+
+    describe("the listed states", () => {
+        it("keeps each watched channel's state as the node lists it, the next listing's replacing it", async () => {
+            const h = harness();
+            await watching(h, CHANNEL_ID, OTHER_ID);
+            h.node
+                .result(
+                    listing(
+                        [
+                            CHANNEL_ID,
+                            { state_name: "SigningCommitment", state_flags: "THEIR_COMMITMENT_SIGNED_SENT|COMMITMENT_SIGNED_SENT" },
+                        ],
+                        [OTHER_ID, AWAITING_READY],
+                    ),
+                )
+                .result(
+                    listing(
+                        [
+                            CHANNEL_ID,
+                            {
+                                state_name: "SigningCommitment",
+                                state_flags: "OUR_COMMITMENT_SIGNED_SENT|THEIR_COMMITMENT_SIGNED_SENT|COMMITMENT_SIGNED_SENT",
+                            },
+                        ],
+                        [OTHER_ID, AWAITING_READY],
+                    ),
+                );
+            await h.step(live());
+            expect([...h.listedStates]).toStrictEqual([
+                [
+                    CHANNEL_ID,
+                    {
+                        channelId: CHANNEL_ID,
+                        stateName: "SigningCommitment",
+                        stateFlags: ["THEIR_COMMITMENT_SIGNED_SENT", "COMMITMENT_SIGNED_SENT"],
+                    },
+                ],
+                [OTHER_ID, { channelId: OTHER_ID, stateName: "AwaitingChannelReady", stateFlags: ["OUR_CHANNEL_READY"] }],
+            ]);
+            await h.step(live());
+            expect(h.listedStates.get(CHANNEL_ID)).toStrictEqual({
+                channelId: CHANNEL_ID,
+                stateName: "SigningCommitment",
+                stateFlags: ["OUR_COMMITMENT_SIGNED_SENT", "THEIR_COMMITMENT_SIGNED_SENT", "COMMITMENT_SIGNED_SENT"],
+            });
+        });
+
+        it("keeps the state the pending listing shows for a channel the first one leaves out", async () => {
+            const h = harness();
+            await watching(h, CHANNEL_ID);
+            h.node.result(listing()).result(listing([CHANNEL_ID, AWAITING_READY]));
+            await h.step(live());
+            expect([...h.listedStates]).toStrictEqual([
+                [CHANNEL_ID, { channelId: CHANNEL_ID, stateName: "AwaitingChannelReady", stateFlags: ["OUR_CHANNEL_READY"] }],
+            ]);
+        });
+
+        it("drops a channel's state once it closed and is no longer watched", async () => {
+            const h = harness();
+            await watching(h, CHANNEL_ID);
+            h.node.result(listing([CHANNEL_ID, AWAITING_READY])).result(listing([CHANNEL_ID, COOPERATIVE]));
+            await h.step(live());
+            await h.step(live());
+            expect([...h.listedStates]).toStrictEqual([]);
+        });
+
+        it("keeps no state for a channel nobody watches", async () => {
+            const h = harness();
+            await watching(h, CHANNEL_ID);
+            h.node.result(listing([UNWATCHED_ID, READY], [CHANNEL_ID, AWAITING_READY]));
+            await h.step(live());
+            expect([...h.listedStates.keys()]).toEqual([CHANNEL_ID]);
         });
     });
 

@@ -4,6 +4,7 @@ import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/
 import { Session } from "@scure/btc-signer/musig2.js";
 import type { CellDep, OutPoint, Script, ScriptTemplate, TlcDirection, TlcHashAlgorithm, Transaction } from "../../src/common";
 import {
+    CHANNEL_FEATURES_V2,
     COMPACT_ECDSA_SIGNATURE_LENGTH,
     COMPRESSED_POINT_LENGTH,
     HASH256_LENGTH,
@@ -15,6 +16,7 @@ import {
     RECOVERABLE_ECDSA_SIGNATURE_LENGTH,
     SHANNONS_PER_CKB,
     UINT128_MAX,
+    UINT32_MAX,
     UINT64_LENGTH,
     UINT64_MAX,
     assertCompressedPoint,
@@ -24,7 +26,7 @@ import {
 } from "../../src/common";
 import type { FiberChannelKeys } from "../../src/derivation";
 import { MAX_COMMITMENT_NUMBER, blake2bHashWithSalt, derivePublicKey, getCommitmentPoint, pubkeyOf } from "../../src/derivation";
-import type { CommitmentLockLayout, CommitmentTxInput, RevocationInput } from "../../src/digest";
+import type { CommitmentTxInput, RevocationInput } from "../../src/digest";
 import {
     FUNDING_LOCK_TESTNET,
     REVOCATION_LOCK_ARGS_LENGTH,
@@ -44,11 +46,12 @@ import { buildRevocationContent } from "../../src/digest/revocation";
 import { buildClosingTx } from "../../src/digest/shutdown-tx";
 import type { Invoice, InvoiceAttribute, InvoiceCurrency, UnsignedInvoice } from "../../src/invoice";
 import { INVOICE_CURRENCIES, InvoiceError, decodeInvoice, encodeInvoice, findInvoiceAttribute } from "../../src/invoice";
-import type { PolicyView, SignSlot, WatchtowerKeyPurpose } from "../../src/policy";
+import type { PolicyView, WatchtowerKeyPurpose } from "../../src/policy";
 import { RESERVED_SHUTDOWN_FEE_SHANNONS, reservedCkbShannons } from "../../src/policy";
 import type { ChannelSigningTransition } from "../../src/protocol";
 import type {
     ChannelSigningStatusWire,
+    NoncePurposeWire,
     OnchainKeyPurposeWire,
     SignableContentWire,
     SigningSettlementTlcWire,
@@ -70,6 +73,8 @@ import type {
     OpenTenantChannelParamsWire,
     RegisterTenantParamsWire,
     RegisterTenantResultWire,
+    RevokeTenantTokensParamsWire,
+    RevokeTenantTokensResultWire,
     RpcChannelIdParamsWire,
     RpcChannelStateName,
     RpcChannelStateWire,
@@ -87,8 +92,8 @@ import type {
     SubmitWatchtowerSignatureParamsWire,
     TenantChannelOpeningContextWire,
 } from "../../src/rpc";
-import { RPC_CALL_FAILED_CODE } from "../../src/rpc";
-import type { HexWire, WireField } from "../../src/wire";
+import { RPC_CALL_FAILED_CODE, RPC_MAX_V2_COMMITMENT_POINT_BATCH, RPC_MAX_V2_NONCE_BATCH, RPC_UNAUTHORIZED_CODE } from "../../src/rpc";
+import type { BareHexWire, HexWire, WireField } from "../../src/wire";
 import {
     WireError,
     decodeAnyHexBytes,
@@ -110,25 +115,33 @@ import {
     encodeUintHexNumber,
     readArray,
     readObject,
+    readPair,
     requireHexBytes,
 } from "../../src/wire";
 import type { SentCall } from "../mocks/rpc";
-import { toLockLayout, toOutPoint, toScript } from "./digest-inputs";
+import { toOutPoint, toScript } from "./digest-inputs";
 import { invoiceJson } from "./invoice-json";
 import { signInvoice } from "./invoice-signing";
 import { hashAlgorithmOf } from "./invoice-typed";
-import { signPeerHalf } from "./peer-musig";
+import { signPeerHalfV2 } from "./peer-musig";
 import { hashPreimage } from "./preimage-hash";
 import { SIGNING_MILLISECONDS_PER_EPOCH, signingCommitmentLock } from "./signing-channel";
 import type { SigningVectors } from "./signing-vectors";
-import type { WatchtowerCell, WatchtowerParty, WatchtowerSpendContext, WatchtowerTlc } from "./tenant-watchtower";
+import type { WatchtowerCell, WatchtowerParty, WatchtowerTemplate, WatchtowerTlc } from "./tenant-watchtower";
 import {
     SECP_PLACEHOLDER_WITNESS,
+    assertWatchtowerFundingBounds,
+    assertWatchtowerRetryWitness,
     buildWatchtowerSpend,
+    buildWatchtowerTemplate,
+    externalFundingTxHash,
     pickWatchtowerUnlock,
     trackWatchtowerTlcs,
+    validateWatchtowerFunding,
     verifyWatchtowerSignature,
+    watchtowerRemainderCell,
     watchtowerRequestId,
+    watchtowerRequestPriority,
 } from "./tenant-watchtower";
 import { HASH_ALGORITHM_WIRE, hashAlgorithmWire } from "./wire-spellings";
 
@@ -141,8 +154,19 @@ const FIXED_LENGTH_MEMBERS = ["channel_id", "request_id", "partial_signature", "
 
 const CURVE_ORDER = secp256k1.Point.Fn.ORDER;
 
-// `ProcessingChannelError::Musig2VerifyError` around musig2's `VerifyError::BadSignature`, as `channel.rs:2284` wraps it.
-const INVALID_SIGNATURE = "Invalid parameter: signature is invalid: Musig2 VerifyError: failed to verify signature: signature is invalid";
+// `ProcessingChannelError::Musig2VerifyError` around musig2's `VerifyError::BadSignature` (`fiber/channel.rs:6013-6014`), raised
+// by the submission's check of the device's half (`:13498-13505`).
+const INVALID_SIGNATURE = "Musig2 VerifyError: failed to verify signature: signature is invalid";
+
+// Fiber's bounds on the V2 public material (`fiber-types/src/channel_v2_validation.rs:214-224`).
+const MAX_V2_NONCE_POOL_SIZE = 256;
+
+const MAX_V2_COMMITMENT_POINTS_SIZE = 512;
+
+const MAX_V2_COMMITMENT_POINT_LOOKAHEAD = 16;
+
+// The opening's material adds its three named nonces to the RPC's batch (`fiber/channel.rs:13097-13104`).
+const MAX_INSTALL_NONCE_BATCH = RPC_MAX_V2_NONCE_BATCH + 3;
 
 // The cells the funding tx spends, which nothing resolves here: the user's, collected under the open's `funding_lock_script`, and
 // the LSP's.
@@ -161,7 +185,7 @@ const SECP256K1_DEP_GROUP: CellDep = {
     depType: "dep_group",
 };
 
-// Fiber's `requires_next_signer_material` (`fiber-types/src/channel_signer.rs:380-388`).
+// The transitions whose answer must carry next material (`fiber/channel.rs:13508-13517`).
 const ADVANCING_TRANSITIONS: readonly NodeTransition[] = [
     "SendCommitmentSigned",
     "CompleteReceivedCommitment",
@@ -188,8 +212,8 @@ const REGISTRY_MAX_SIGNED_AT_FUTURE_SKEW_MS = 30n * 1000n;
 const MIN_TLC_EXPIRY_DELTA_MS = (BigInt(SIGNING_MILLISECONDS_PER_EPOCH) * 2n) / 3n;
 
 // Fiber's own values, not read from `src`, so a wrong bound there cannot pass against the double: `MAX_PAYMENT_TLC_EXPIRY_LIMIT`
-// (`fiber/config.rs:58`), `DEFAULT_FINAL_TLC_EXPIRY_DELTA` (`fiber-types/src/invoice.rs:160`), a release build's
-// `CHECK_CHANNELS_INTERVAL` (`fiber/network.rs:254`) and `MAX_DESCRIPTION_LENGTH` (`fiber-types/src/invoice.rs:150`).
+// (`fiber/config.rs:58`), `DEFAULT_FINAL_TLC_EXPIRY_DELTA` (`fiber-types/src/invoice.rs:166`), a release build's
+// `CHECK_CHANNELS_INTERVAL` (`fiber/network.rs:283`) and `MAX_DESCRIPTION_LENGTH` (`fiber-types/src/invoice.rs:153`).
 const MAX_PAYMENT_TLC_EXPIRY_LIMIT_MS = 14n * 24n * 60n * 60n * 1000n;
 
 const DEFAULT_FINAL_TLC_EXPIRY_DELTA_MS = 24n * 60n * 60n * 1000n;
@@ -198,15 +222,30 @@ const CHECK_CHANNELS_INTERVAL_MS = 60_000n;
 
 const MAX_DESCRIPTION_LENGTH = 639;
 
-// The calls fiber answers without the tenant's runtime: the registration (`rpc/lsp.rs:28-32`), the channel's signing status, read
-// from the tenant's store (`lsp/service.rs:518-534`), and the watchtower's, served under the token's `RpcContext`
-// (`rpc/watchtower.rs:388-487`). A registered tenant's other calls start it through `GetTenantRpcContext` (`lsp/service.rs:506-517`).
+// The calls fiber answers without the tenant's runtime: the registration (`rpc/lsp.rs:28-33`), the channel's signing status, read
+// from the tenant's store (`lsp/service.rs:999-1015`), and the watchtower's, served under the token's `RpcContext`
+// (`rpc/watchtower.rs:510-678`). A registered tenant's other calls start it through `GetTenantRpcContext` (`lsp/service.rs:987-998`).
 const COLD_TENANT_METHODS: ReadonlySet<string> = new Set([
     "lsp_register_tenant",
+    "lsp_revoke_tenant_tokens",
     "get_channel_signing_status",
     "get_watchtower_signing_status",
     "submit_watchtower_signature",
 ]);
+
+// `WATCHTOWER_HOLD_MS` (`ckb/held_cells.rs:23`): how long a watchtower request stays open.
+const WATCHTOWER_HOLD_MS = 30n * 60n * 1000n;
+
+// The backoff after an expired request (`watchtower/actor.rs:616-619`): 5 minutes, doubled each time, at most twice the hold.
+const WATCHTOWER_BACKOFF_BASE_MS = 5n * 60n * 1000n;
+
+const WATCHTOWER_BACKOFF_MAX_MS = 2n * WATCHTOWER_HOLD_MS;
+
+// `DEFAULT_LSP_TOKEN_TTL_SECS` (`lsp_config.rs:25`): a tenant token's lifetime.
+const TOKEN_TTL_SECONDS = 30n * 24n * 60n * 60n;
+
+// The middleware's refusal of a token it does not authorize (`rpc/middleware.rs:283-323`): an unknown, expired or revoked one alike.
+const UNAUTHORIZED: RpcAnswer = { error: { code: RPC_UNAUTHORIZED_CODE, message: "Unauthorized" } };
 
 // `trampoline_route_hint` sets `TRAMPOLINE_ROUTING_OPTIONAL`, bit 5, in a fresh one-byte vector (`invoice/invoice_impl.rs:103-106`,
 // `fiber-types/src/protocol.rs:245`, `:271-277`).
@@ -215,10 +254,10 @@ const TRAMPOLINE_FEATURE_BITS = Uint8Array.of(0x20);
 // `BASIC_MPP`, bits 2 and 3 of the vector's first byte (`fiber-types/src/protocol.rs:240-248`, `:287-296`).
 const BASIC_MPP_FEATURE_MASK = 0x0c;
 
-// Fiber's payment values, spelled here like the ones above: the default fee cap, 5 per mille rounded up (`fiber/payment.rs:50-51`,
-// `fee.rs:151-175`), a trampoline's forwarding fee rate per million (`channel.rs:346`, `graph.rs:1759-1783`), the cap on trampoline
-// hops (`payment.rs:49`), a forward's expiry delta and how many a trampoline segment budgets (`config.rs:42`, `graph.rs:49`), and
-// the payment actor's status check, which stops an actor whose payment is still in flight (`payment.rs:823`, `:1161-1201`).
+// Fiber's payment values, spelled here like the ones above: the default fee cap, 5 per mille rounded up (`fiber/payment.rs:51-52`,
+// `fee.rs:156-180`), a trampoline's forwarding fee rate per million (`channel.rs:375`, `graph.rs:1721-1745`), the cap on trampoline
+// hops (`payment.rs:49`), a forward's expiry delta and how many a trampoline segment budgets (`config.rs:42`, `graph.rs:50`), and
+// the payment actor's status check, which stops an actor whose payment is still in flight (`payment.rs:921`, `:1404-1445`).
 const DEFAULT_MAX_FEE_RATE = 5n;
 
 const MAX_FEE_RATE_DENOMINATOR = 1000n;
@@ -258,10 +297,14 @@ const ROUNDS = {
     peer: ["CompleteReceivedCommitment", "SendRevokeAndAck", "SendCommitmentSigned", "CompleteReceivedRevokeAndAck"],
 } as const satisfies Record<string, readonly NodeTransition[]>;
 
-// Both shutdowns exchanged, waiting for the TLCs left (`fiber-types/src/channel.rs:102`).
+// `ChannelFeatures::V2`, the one combination fiber opens (`fiber-types/src/channel.rs:1670-1679`), which `list_channels` writes of
+// a channel's state and of a failed opening's record alike (`rpc/channel.rs:699`, `:808`).
+const CHANNEL_FEATURES_V2_WIRE = `0x${CHANNEL_FEATURES_V2.toString(16)}`;
+
+// Both shutdowns exchanged, waiting for the TLCs left (`fiber-types/src/channel.rs:101`).
 const SHUTDOWNS_EXCHANGED = "OUR_SHUTDOWN_SENT|THEIR_SHUTDOWN_SENT|AWAITING_PENDING_TLCS";
 
-// The bitflags type of each `ChannelState` variant (`fiber-types/src/channel.rs:239-265`), `null` for one without flags.
+// The bitflags type of each `ChannelState` variant (`fiber-types/src/channel.rs:238-264`), `null` for one without flags.
 const STATE_FLAGS_TYPES = {
     NegotiatingFunding: "NegotiatingFundingFlags",
     CollaboratingFundingTx: "CollaboratingFundingTxFlags",
@@ -274,7 +317,7 @@ const STATE_FLAGS_TYPES = {
     Stale: null,
 } as const satisfies Record<RpcChannelStateName, string | null>;
 
-// Composites of the flags declared before them (`fiber-types/src/channel.rs:56-118`): `list_channels` writes them, the debug form never.
+// Composites of the flags declared before them (`fiber-types/src/channel.rs:55-117`): `list_channels` writes them, the debug form never.
 const COMPOSITE_STATE_FLAGS: readonly string[] = [
     "INIT_SENT",
     "COLLABORATION_COMPLETED",
@@ -286,11 +329,11 @@ const COMPOSITE_STATE_FLAGS: readonly string[] = [
 
 type NodeTransition = Exclude<ChannelSigningTransition, "SignChannelAnnouncement">;
 
-type OpeningTransition = "CompleteReceivedCommitment" | "SendCommitmentSigned";
+type NodeSlot = { purpose: NoncePurposeWire; commitmentNumber: number };
 
-type NoncePurpose = "Commitment" | "Revocation";
-
-type NodeSlot = { purpose: NoncePurpose; commitmentNumber: number };
+// Fiber's `SigningNonceV2` of an external signer (`fiber/channel.rs:13069-13090`): a pool nonce allocated to an owner's commitment
+// number and purpose, less the seed it never holds; `context`, the session it signed, in hex.
+type NodeAllocation = { owner: "device" | "peer"; slot: NodeSlot; publicNonce: Uint8Array; context: string | null };
 
 type NodeTlc = {
     id: number;
@@ -299,11 +342,11 @@ type NodeTlc = {
     amountShannons: bigint;
     paymentHash: Uint8Array;
     expiryMs: bigint;
-    // Fiber's `created_at` (`channel.rs:9227`, `:9256`): the counters when the TLC was added.
+    // Fiber's `created_at` (`channel.rs:8932`, `:8962`): the counters when the TLC was added.
     createdAt: { local: number; remote: number };
     // Received, committed in both commitments and checked against its invoice, which holds it.
     held: boolean;
-    // Fiber's `LocalAnnounced` for an offered one, `RemoteAnnounced` for a received one (`fiber-types/src/channel.rs:169-194`):
+    // Fiber's `LocalAnnounced` for an offered one, `RemoteAnnounced` for a received one (`fiber-types/src/channel.rs:168-193`):
     // its add is not yet committed on the tenant's side.
     announced: boolean;
 };
@@ -313,7 +356,7 @@ type NodeInvoice = {
     invoice: Invoice;
     // What `new_invoice` answered.
     address: string;
-    // `Expired` is an `Open` one past its expiry, never stored (`rpc/invoice.rs:449-455`).
+    // `Expired` is an `Open` one past its expiry, never stored (`rpc/invoice.rs:530-536`).
     status: "Open" | "Received" | "Paid" | "Cancelled";
     // What `settle_invoice` stored.
     preimage: Uint8Array | null;
@@ -352,28 +395,29 @@ type PaymentData = {
     paymentHash: Uint8Array;
     target: Uint8Array;
     amountShannons: bigint;
-    // `min(max_fee_amount, cap)`, the cap when absent (`fiber/payment.rs:450-456`).
+    // `min(max_fee_amount, cap)`, the cap when absent (`fiber/payment.rs:463-469`).
     maxFeeShannons: bigint;
     // What the request asked for, the cap when absent: what an overcharge goes past.
     requestedMaxFeeShannons: bigint;
-    // The request's, else the invoice's hint (`payment.rs:408-415`).
+    // The request's, else the default through the tenant's LSP to the invoice's hint (`payment.rs:415-428`).
     trampolineHops: Uint8Array[] | null;
     hashAlgorithm: TlcHashAlgorithm;
     finalExpiryDeltaMs: bigint;
 };
 
 // A row of the tenant's payment store with its single attempt; the status as fiber derives it from the attempt
-// (`fiber-types/src/payment.rs:1098-1116`).
+// (`fiber-types/src/payment.rs:1209-1229`).
 type NodePayment = {
     paymentHash: Uint8Array;
     amountShannons: bigint;
     trampoline: boolean;
     status: RpcPaymentStatus;
     createdAtMs: bigint;
-    // Moved by a failure alone (`fiber-types/src/payment.rs:1130-1134`): an attempt's success leaves it (`fiber/payment.rs:1949-1966`).
+    // Moved by a failure here (`fiber-types/src/payment.rs:1243-1247`): an off-chain fulfil leaves it (`fiber/payment.rs:2485-2502`), and
+    // only the on-chain preimage and the restart's recovery, which the double never takes, move it on success (`:2642`, `:1512`).
     lastUpdatedAtMs: bigint;
     failedError: string | null;
-    // What the attempt's first hop carries, `null` without one or once it failed (`fiber-types/src/payment.rs:728-730`, `:994-1006`).
+    // What the attempt's first hop carries, `null` without one or once it failed (`fiber-types/src/payment.rs:819-821`, `:1084-1096`).
     sentShannons: bigint | null;
     preimage: Uint8Array | null;
 };
@@ -384,13 +428,18 @@ type NodePaymentWire = RpcPaymentWire & { payment_preimage: HexWire | null; cust
 // Each side's liquid amount, TLCs aside.
 type CommitmentState = { localShannons: bigint; remoteShannons: bigint; tlcs: NodeTlc[] };
 
-type Step = { kind: "request"; transition: NodeTransition; state: CommitmentState } | { kind: "event"; run: () => void };
+// `initial`: one of the open's two commitments, which allocate no revocation (`fiber/channel.rs:11225-11233`).
+type Step = { kind: "request"; transition: NodeTransition; state: CommitmentState; initial: boolean } | { kind: "event"; run: () => void };
 
 type PendingRequest = {
     requestId: string;
     transition: NodeTransition;
     state: CommitmentState;
+    initial: boolean;
     slot: NodeSlot;
+    binding: NodeAllocation;
+    // The nonce the status names, the binding's unless tampered.
+    boundNonce: Uint8Array;
     keyAggregation: [Uint8Array, Uint8Array];
     aggNonce: Uint8Array;
     peerPublicNonce: Uint8Array;
@@ -410,13 +459,26 @@ type BuiltContent = {
     closingTxHash: Uint8Array | null;
 };
 
-// Fiber's `ShutdownInfo` (`fiber-types/src/channel.rs:1104-1110`): what a side's shutdown states for its share of the close.
+// Fiber's `ShutdownInfo` (`fiber-types/src/channel.rs:1119-1125`): what a side's shutdown states for its share of the close.
 type ShutdownInfo = { closeScript: Script; feeRate: bigint };
 
-// The params of `shutdown_channel` (`fiber-json-types/src/channel.rs:603-617`).
+// The params of `shutdown_channel` (`fiber-json-types/src/channel.rs:636-650`).
 type ShutdownRequest = { channelId: string; closeScript: Script | null; feeRate: bigint | null; force: boolean | null };
 
-type NextMaterial = { point: Uint8Array | null; commitmentNonce: Uint8Array | null; revocationNonce: Uint8Array | null };
+// Fiber's `NextChannelSignerMaterial` (`fiber-json-types/src/channel.rs:956-979`): the V2 members, then the legacy ones, which fiber
+// still reads into the receipt.
+type NextMaterial = {
+    v2Nonces: Uint8Array[];
+    commitmentPoints: [number, Uint8Array][];
+    legacy: [Uint8Array | null, Uint8Array | null, Uint8Array | null];
+};
+
+// Fiber's legacy members, which the double reads and the SDK does not write.
+type NodeNextMaterialWire = NextChannelSignerMaterialWire & {
+    next_commitment_point?: BareHexWire | null;
+    next_commitment_nonce?: HexWire | null;
+    next_revocation_nonce?: HexWire | null;
+};
 
 type Submission = { channelId: string; requestId: string; partialSignature: Uint8Array; nextMaterial: NextMaterial | null };
 
@@ -429,7 +491,6 @@ type SignedCommitment = { forRemote: boolean; transaction: Transaction; body: Ui
 type ForceClosed = {
     forRemote: boolean;
     settlementCellDeps: CellDep[];
-    nodeLock: Script;
     medianTimeMs: bigint;
     preimages: Uint8Array[];
     tlcs: WatchtowerTlc[];
@@ -437,21 +498,23 @@ type ForceClosed = {
     live: WatchtowerCell | null;
 };
 
-// A spend fiber's watchtower built, before it waits as a request.
+// A template fiber's watchtower built for the device's side, before it waits as a request.
 type NodeSpend = {
-    requestId: string;
     purpose: WatchtowerKeyPurpose;
-    transaction: Transaction;
+    template: WatchtowerTemplate;
     commitmentNumber: number;
     tlcEntry: string | null;
     unlock: string;
-    txHash: string;
-    next: WatchtowerCell | null;
 };
 
-type WatchtowerRequest = { purpose: WatchtowerKeyPurpose; transaction: Transaction; served: TenantNodeWatchtowerServed };
+// Fiber's `PendingWatchtowerRequest` and, once `funded` holds the submitted spend as fiber normalized it, its
+// `SignedWatchtowerRequest` (`fiber-types/src/watchtower.rs:341-366`).
+type WatchtowerRequest = { spend: NodeSpend; createdAtMs: bigint; served: TenantNodeWatchtowerServed; funded: Transaction | null };
 
-type WatchtowerSubmission = { channelId: string; requestId: string; signature: Uint8Array };
+// Fiber's `LastAppliedWatchtowerSignature` (`fiber-types/src/watchtower.rs:442-456`), which outlives the request once its spend lands.
+type LastApplied = { request: WatchtowerRequest; signature: Uint8Array; fundedHash: Uint8Array };
+
+type WatchtowerSubmission = { channelId: string; requestId: string; signature: Uint8Array; signed: Transaction };
 
 // The params of the tenant's `open_channel_with_external_funding` the double reads.
 type OpenRequest = {
@@ -467,13 +530,13 @@ type OpenRequest = {
     material: ChannelOpenSignerMaterial | null;
 };
 
-// Fiber's `TenantChannelOpening` (`fiber/channel.rs:12089`); `result` is `null` while its funding tx is unbuilt.
+// Fiber's `TenantChannelOpening` (`fiber/channel.rs:10776`); `result` is `null` while its funding tx is unbuilt.
 type TenantOpening = { command: string; channelId: string; result: OpenChannelWithExternalFundingResultWire | null; terminated: boolean };
 
 // A signer's channel whose funding tx fiber failed to build: accepted, both inits exchanged, never built again.
 type RefusedOpening = { channelId: string; localShannons: bigint; remoteShannons: bigint; createdAtMs: bigint };
 
-// Fiber's `ChannelOpenRecord` (`fiber-types/src/channel.rs:1376`), which outlives an aborted channel's state.
+// Fiber's `ChannelOpenRecord` (`fiber-types/src/channel.rs:1352`), which outlives an aborted channel's state.
 type OpenRecord = {
     channelId: string;
     // The open's, reserve included.
@@ -487,11 +550,11 @@ type OpenRecord = {
 type RegistryRequest = { rootSignerPubkey: Uint8Array; requestId: Uint8Array; signedAtMs: bigint; signature: Uint8Array };
 
 // Fiber's `HostedTenantRecord` of the one tenant the double serves, less what the double does not model.
-type RegisteredTenant = { rootSignerPubkey: Uint8Array; createdAtMs: bigint };
+type RegisteredTenant = { rootSignerPubkey: Uint8Array; createdAtMs: bigint; tokenEpoch: number };
 
-// The funding of a channel the tenant's opening opened: the tx it froze, and whether the peer's commitment came before it was
-// signed.
-type ExternalFunding = { unsigned: Transaction; signedSubmitted: boolean; early: boolean };
+type IssuedToken = { epoch: number; expiresAtMs: bigint };
+
+type ExternalFunding = { unsigned: Transaction; signedSubmitted: boolean };
 
 export type TenantNodeChannel = {
     channelId: string;
@@ -510,18 +573,17 @@ export type TenantNodeChannel = {
     remoteCloseScript: Script;
     localShutdownFeeRate: bigint;
     remoteShutdownFeeRate: bigint;
-    lockLayout: CommitmentLockLayout;
     createdAtMs: bigint;
 };
 
 export type TenantNodePayment = { paymentHash: string; amountShannons: string; hashAlgorithm: TlcHashAlgorithm; expiryMs: string };
 
 // Without an expiry the TLC pays an invoice of the node's, and expires at the node's clock plus the invoice's final expiry delta:
-// the least fiber accepts once it is committed (`channel.rs:1738-1740`).
+// the least fiber accepts once it is committed (`channel.rs:1850-1852`).
 export type TenantNodeReceivedPayment = Omit<TenantNodePayment, "expiryMs"> & { expiryMs?: string };
 
-// A `TlcErrorCode` the LSP fails an offered TLC with (`fiber-types/src/payment.rs:804-830`), whose name the payment stores as its
-// `failed_error` (`:189-193`, `fiber/payment.rs:2006-2012`).
+// A `TlcErrorCode` the LSP fails an offered TLC with (`fiber-types/src/payment.rs:895-921`), whose name the payment stores as its
+// `failed_error` (`:270-274`, `fiber/payment.rs:2542-2548`).
 export type TenantNodeTlcErrorCode =
     "TemporaryNodeFailure" | "IncorrectOrUnknownPaymentDetails" | "InvoiceExpired" | "InvoiceCancelled" | "HoldTlcTimeout";
 
@@ -542,8 +604,12 @@ export type TenantNodeInvoiceTamper =
     | { kind: "uppercase" };
 
 export type TenantNodeTamper =
-    // Aggregates the device's nonce of another slot.
+    // Aggregates another of the device's published nonces than the one the binding names.
     | { kind: "aggNonce" }
+    // Binds the nonce the transition's last applied request signed with, as a node that allocated it twice would.
+    | { kind: "rebind" }
+    // Binds a nonce the device never published.
+    | { kind: "unpublishedNonce" }
     // The peer signs another message; received transitions only.
     | { kind: "peerSignature" }
     // The settlement states another device amount, reserve included; commitments only.
@@ -568,36 +634,41 @@ export type TenantNodeServed = {
     transition: NodeTransition;
     // `<purpose>@<number>`, fiber's `NonceSlot`.
     slot: string;
+    // Whose commitment the binding's nonce is allocated for.
+    owner: "device" | "peer";
+    // The nonce the binding names, lowercase hex.
+    publicNonce: string;
     // Lowercase hex.
     message: string;
     answers: RpcSubmissionResult[];
 };
 
 export type TenantNodeForceClose = {
-    // The funding lock's, which fiber adds to the commitment it broadcasts (`fiber/channel.rs:11730-11744`).
+    // The funding lock's, which fiber adds to the commitment it broadcasts (`fiber/channel.rs:10392-10404`).
     fundingCellDeps: CellDep[];
-    // The commitment lock's, ckb-auth's and the secp256k1 dep group's, which every spend carries (`watchtower/actor.rs:1806-1809`).
+    // The commitment lock's, which the template of an external signer's spend carries (`watchtower/actor.rs:3217`); the peer's own
+    // spends carry them too, its secp256k1 lock's left out: their hashes only name them in the chain's log.
     settlementCellDeps: CellDep[];
-    // The node's secp256k1 lock: its watchtower pays every spend there, and takes the fee from its cells (`actor.rs:1383-1386`).
-    nodeLock: Script;
     // The chain's median time, which tells what has expired; the tip is past every delay of the lock.
     medianTimeMs: string;
     // What the node's watchtower holds through `CreatePreimage`, lowercase hex, besides those `settle_invoice` hands it.
     preimages: string[];
     // How many commitments before the view's last one the broadcast one is. Fiber's watchtower settles one it holds the snapshot
-    // of (`watchtower/actor.rs:588-596`): the last local one, the last remote one and, until the peer revokes it, the remote one
-    // before (`fiber/onchain_tlc_reconcile.rs:128-160`).
+    // of (`watchtower/actor.rs:1135-1149`): the last local one, the last remote one and, until the peer revokes it, the remote one
+    // before; a superseded remote one of the same number too, which the double never signs (`fiber/onchain_tlc_reconcile.rs:138-185`).
     commitmentsBack: number;
 };
 
 // What the peer's shutdown states otherwise than the open's script and the commitment's fee rate.
 export type TenantNodePeerShutdown = { closeScript?: Script; feeRate?: bigint };
 
-// Each holds for every spend built once it is set.
+// Whether the peer advertises another nonce of its commitment than the one the node holds: fiber's own peer of a channel funded
+// externally keeps it (`fiber/channel.rs:7020-7023`).
+export type TenantNodeReconnect = { peerRotatesNonce?: boolean };
+
+// Each holds for every template built once it is set.
 export type TenantNodeSpendTamper =
-    // Pays the node's output to another lock.
-    | { kind: "destination"; lock: Script }
-    // Keeps so many shannons of the remainder for the node's output.
+    // Moves so many shannons of the remainder to the payout.
     | { kind: "remainder"; shannons: string }
     // Names another key than the one the unlock needs.
     | { kind: "purpose"; purpose: WatchtowerKeyPurpose };
@@ -611,10 +682,14 @@ export type TenantNodeWatchtowerServed = {
     tlcEntry: string | null;
     // As the interop vectors name the spend.
     unlock: string;
-    // CKB's `calc_tx_hash`, lowercase hex.
-    txHash: string;
+    // CKB's `calc_tx_hash` of the template, lowercase hex.
+    templateHash: string;
     // Output 0, molecule `CellOutput` in lowercase hex, when it is the remainder.
     remainder: string | null;
+    // The absolute since a timeout's funding input must carry, decimal, `null` for any other unlock.
+    requiredExpirySince: string | null;
+    // The payout as the device funded it, molecule `CellOutput` in lowercase hex, once fiber applied the signature.
+    payout: string | null;
     answers: RpcSubmissionResult[];
     // The one fiber applied, lowercase hex.
     signature: string | null;
@@ -652,7 +727,6 @@ export function tenantNodeChannelOf(vectors: SigningVectors): TenantNodeChannel 
         remoteCloseScript: toScript(channel.remote_close_script),
         localShutdownFeeRate: BigInt(channel.local_shutdown_fee_rate),
         remoteShutdownFeeRate: BigInt(channel.remote_shutdown_fee_rate),
-        lockLayout: toLockLayout(channel.lock_layout),
         // The second the device allocated the channel's index, its clock's reading.
         createdAtMs: BigInt(vectors.device.channel_index) * MILLISECONDS_PER_SECOND,
     };
@@ -677,17 +751,28 @@ export class InMemoryTenantNode {
 
     private readonly log: TenantNodeServed[] = [];
 
-    // Fiber's `CommitmentNumbers`, starting at 0 (`fiber-types/src/channel.rs:328`).
+    // Fiber's `CommitmentNumbers`, starting at 0.
     private local = 0;
 
     private remote = 0;
 
     private material: ChannelOpenSignerMaterial | null = null;
 
-    // Fiber's `local_commitment_points` and `local_public_nonces`: only what the device published.
+    // Fiber's `v2_nonce_pool`, popped from its end (`fiber/channel.rs:13069-13090`), and `v2_commitment_points`.
+    private readonly pool: Uint8Array[] = [];
+
     private readonly points = new Map<number, Uint8Array>();
 
-    private readonly nonces = new Map<string, Uint8Array>();
+    // Fiber's `v2_allocations`, in allocation order.
+    private readonly allocations: NodeAllocation[] = [];
+
+    // Fiber's `session.own` and `own_retired`: the device's nonce of its next commitment, and the two it replaced last.
+    private own: NodeAllocation | null = null;
+
+    private ownRetired: NodeAllocation[] = [];
+
+    // The cooperative close's nonce, allocated as the node advertises its shutdown (`fiber/channel.rs:11687-11701`).
+    private closing: NodeAllocation | null = null;
 
     private localShannons: bigint;
 
@@ -697,7 +782,8 @@ export class InMemoryTenantNode {
 
     private nextTlcIds: Record<TlcDirection, number> = { offered: 0, received: 0 };
 
-    // The peer messages fiber buffers behind the request in flight (`channel.rs:6346`), drained once it completes (`:2208`).
+    // The peer messages fiber buffers behind the request in flight (`fiber/channel.rs:6284-6315`), drained once it completes
+    // (`:13375-13387`).
     private readonly queue: Step[] = [];
 
     private pending: PendingRequest | null = null;
@@ -707,8 +793,6 @@ export class InMemoryTenantNode {
     private readonly tampers: TenantNodeTamper[] = [];
 
     private readonly skips: NodeTransition[] = [];
-
-    private forgetSecondSession: ((slot: SignSlot) => Promise<void>) | null = null;
 
     private parkNext: SubmitMethod | null = null;
 
@@ -721,14 +805,14 @@ export class InMemoryTenantNode {
 
     private forceClosed: ForceClosed | null = null;
 
-    // Fiber's `ChannelState` as `list_channels` writes it (`fiber-json-types/src/channel.rs:424-456`), each name whose bits
+    // Fiber's `ChannelState` as `list_channels` writes it (`fiber-json-types/src/channel.rs:440-472`), each name whose bits
     // overlap joined by `|` (`serde_utils.rs:475-506`). The handshake's states but the funding tx's collaboration and the wait for
     // its signature are not modeled.
     private channelState: RpcChannelStateWire = { state_name: "ChannelReady" };
 
     private watchRow = false;
 
-    // The tenant's openings, one per signer's TLC base key in bare hex (`fiber/network.rs:3770-3809`).
+    // The tenant's openings, one per signer's TLC base key in bare hex (`fiber/network.rs:4085-4215`).
     private readonly openings = new Map<string, TenantOpening>();
 
     // By channel id: beside the double's one channel, as fiber keeps them beside the signer's next one.
@@ -752,14 +836,15 @@ export class InMemoryTenantNode {
 
     private issuedTokens = 0;
 
+    // By the token's text. A call without one stands for the operator's, which the double serves as fiber's admin token would.
+    private readonly tokens = new Map<string, IssuedToken>();
+
     // By channel id, as fiber's store keys them.
     private readonly records = new Map<string, OpenRecord>();
 
     private external: ExternalFunding | null = null;
 
     private readonly openingTampers: TenantNodeOpeningTamper[] = [];
-
-    private commitsEarly = false;
 
     private shutdownTxHash: Uint8Array | null = null;
 
@@ -770,20 +855,23 @@ export class InMemoryTenantNode {
 
     private readonly spendTampers: TenantNodeSpendTamper[] = [];
 
-    // Names the node's cell a spend's fee comes from.
-    private sponsorLabel = "node";
-
-    // Fiber's `WatchtowerExternalSignerState` (`fiber-types/src/watchtower.rs:247-260`) less its `last_applied`, which names a
-    // request `signed_signatures` keeps too, so both answer a resubmission alike (`rpc/watchtower.rs:436-459`).
+    // Fiber's `WatchtowerExternalSignerState` (`fiber-types/src/watchtower.rs:370-387`), by request id.
     private readonly watchtowerPending = new Map<string, WatchtowerRequest>();
 
     private readonly watchtowerSigned = new Map<string, WatchtowerRequest>();
+
+    private watchtowerLastApplied: LastApplied | null = null;
+
+    private watchtowerBackoff = { consecutiveExpired: 0, retryAfterMs: 0n };
+
+    private watchtowerIssued = 0;
 
     private readonly watchtowerLog: TenantNodeWatchtowerServed[] = [];
 
     private readonly onchainLog: TenantNodeOnchainTx[] = [];
 
-    private readonly now: () => number;
+    // The flow's clock, which the device it serves reads too.
+    readonly now: () => number;
 
     // The tenant's invoice store, by payment hash in bare hex.
     private readonly invoices = new Map<string, NodeInvoice>();
@@ -824,8 +912,8 @@ export class InMemoryTenantNode {
                 // Its sender is gone: the answer reaches no one.
                 return new Promise<FetchResponseLike>(() => undefined);
             }
-            if (request.method === "get_channel_signing_status") await this.beforeThirdSession();
-            const body = JSON.stringify({ jsonrpc: "2.0", id: request.id, ...this.answer(request.method, params) });
+            const answer = this.authorizes(init.headers.authorization) ? this.answer(request.method, params) : UNAUTHORIZED;
+            const body = JSON.stringify({ jsonrpc: "2.0", id: request.id, ...answer });
             if (request.method === this.dropNext) {
                 this.dropNext = null;
                 throw new TypeError("fetch failed: the connection dropped before the answer");
@@ -846,8 +934,13 @@ export class InMemoryTenantNode {
         return { local: this.local, remote: this.remote };
     }
 
-    get published(): { nonces: string[]; points: number[] } {
-        return { nonces: [...this.nonces.keys()].sort(), points: [...this.points.keys()].sort((a, b) => a - b) };
+    // The pool's size, each allocation as `<purpose>@<number> <owner>` in allocation order, and the points' numbers.
+    get published(): { pool: number; allocated: string[]; points: number[] } {
+        return {
+            pool: this.pool.length,
+            allocated: this.allocations.map(({ slot, owner }) => `${slotKey(slot)} ${owner}`),
+            points: [...this.points.keys()].sort((a, b) => a - b),
+        };
     }
 
     get watchtowerServed(): TenantNodeWatchtowerServed[] {
@@ -863,25 +956,26 @@ export class InMemoryTenantNode {
         return structuredClone(this.lastClosingTx);
     }
 
-    openTenantChannel(material: ChannelOpenSignerMaterial, first: OpeningTransition): string {
+    openTenantChannel(material: ChannelOpenSignerMaterial): string {
         const channelId = this.negotiateTenantChannel(material);
-        this.completeTxCollaboration(first);
+        this.completeTxCollaboration();
         return channelId;
     }
 
     // The open up to the funding tx's collaboration: listed already, but fiber creates the tenant's watch row only at
-    // `RemoteTxComplete` (`event_handler.rs:41-65`, fired at `fiber/channel.rs:9698-9707`).
+    // `RemoteTxComplete` (`event_handler.rs:162-208`, fired at `fiber/channel.rs:9259-9270`).
     negotiateTenantChannel(material: ChannelOpenSignerMaterial): string {
         this.install(material, this.terms);
         this.channelState = { state_name: "CollaboratingFundingTx", state_flags: "AWAITING_REMOTE_TX_COLLABORATION_MSG" };
         return this.channel.channelId;
     }
 
-    // The two commitments of the open are signed with the channel shown `ChannelReady` already.
-    completeTxCollaboration(first: OpeningTransition): void {
+    // The peer's commitment_signed of the open, then the opener's own (`fiber/channel.rs:12788-12875`), with the channel listed
+    // `ChannelReady` already: a shortcut no fiber node takes, which shows a channel ready only once its funding confirms.
+    completeTxCollaboration(): void {
         this.collaborate();
         this.markReady();
-        this.queueOpening([first, first === "SendCommitmentSigned" ? "CompleteReceivedCommitment" : "SendCommitmentSigned"]);
+        this.queueOpening();
         this.queueChannelReady(false);
         this.drain();
     }
@@ -890,7 +984,7 @@ export class InMemoryTenantNode {
         this.buildRefusal = builderError;
     }
 
-    // Below the floor the LSP holds the open for a manual accept, answering nothing (`fiber/network.rs:2231-2239`); `null` accepts all.
+    // Below the floor the LSP holds the open for a manual accept, answering nothing (`fiber/network.rs:2093-2101`); `null` accepts all.
     setAutoAcceptFloor(netShannons: bigint | null): void {
         this.acceptFloor = netShannons;
     }
@@ -917,15 +1011,9 @@ export class InMemoryTenantNode {
         this.openingTampers.push(tamper);
     }
 
-    // The next opening's peer sends its commitment_signed before the funding tx is signed, as fiber allows
-    // (`fiber/channel.rs:4181-4190`): the device's own commitment is asked for while the opening waits.
-    receiveCommitmentEarly(): void {
-        this.commitsEarly = true;
-    }
-
-    // Fiber's external funding timeout, 300 s by default (`fiber/config.rs:97`), fired (`fiber/channel.rs:4470-4491`): the channel
-    // stops `Closed(FUNDING_ABORTED)`, the tenant's opening terminated (`fiber/network.rs:2665-2675`), its open record failed with
-    // the detail (`:2677-2709`) and its state deleted (`:8577-8590`) with its watch row (`event_handler.rs:182-191`).
+    // Fiber's external funding timeout, 300 s by default (`fiber/config.rs:97`), fired (`fiber/channel.rs:4520-4541`): the channel
+    // stops `Closed(FUNDING_ABORTED)`, the tenant's opening terminated (`fiber/network.rs:2506-2516`), its open record failed with
+    // the detail (`:2518-2555`) and its state deleted (`:9716-9729`) with its watch row (`event_handler.rs:209-218`).
     expireOpening(): void {
         if (this.material === null || this.external === null || this.external.signedSubmitted) {
             throw new Error("no opening waits for its signed funding tx");
@@ -933,7 +1021,7 @@ export class InMemoryTenantNode {
         const { channelId } = this.channel;
         const record = this.recordOf(channelId);
         record.status = "failed";
-        // The id in its display form, the state in its debug form (`fiber/channel.rs:4481-4486`).
+        // The id in its display form, the state in its debug form (`fiber/channel.rs:4531-4536`).
         const state = stateDebugOf(this.channelState);
         record.failureDetail = `[Channel Hash256(${channelId})] External funding transaction submission timed out in state ${state}`;
         for (const opening of this.openings.values()) if (opening.channelId === channelId) opening.terminated = true;
@@ -956,7 +1044,7 @@ export class InMemoryTenantNode {
     }
 
     // A received TLC an invoice holds asks for the preimage `settle_invoice` stored, as fiber's fulfil of a hold invoice's
-    // (`settle_tlc_set_command.rs:303-313`); the TLC of a payment `send_payment` made, for the preimage the peer's fulfil carries,
+    // (`settle_tlc_set_command.rs:414-424`); the TLC of a payment `send_payment` made, for the preimage the peer's fulfil carries,
     // the payment's `Success` once the removal is applied; any other is fulfilled as is.
     fulfil(paymentHash: string, preimage?: string): void {
         const tlc = this.tlcs.find((candidate) => bytesToHex(candidate.paymentHash) === paymentHash);
@@ -971,7 +1059,8 @@ export class InMemoryTenantNode {
             if (preimage === undefined || !equalBytes(hashPreimage(tlc.hashAlgorithm, hexToBytes(preimage)), tlc.paymentHash)) {
                 throw new Error(`the payment under ${paymentHash} is fulfilled with its preimage`);
             }
-            // The attempt's success completes the session (`fiber/payment.rs:1949-1966`), its preimage the payment's (`:647-650`).
+            // The attempt's success completes the session (`fiber/payment.rs:2485-2502`), its preimage the payment's
+            // (`fiber-types/src/payment.rs:1205-1207`).
             this.removeTlc(tlc, true, () => {
                 payment.status = "Success";
                 payment.preimage = hexToBytes(preimage);
@@ -980,7 +1069,7 @@ export class InMemoryTenantNode {
     }
 
     // The LSP fails the offered TLC back with the code: the payment is `Failed` once the removal is applied, as fiber's payer gives
-    // up on a trampoline's failure (`history.rs:198-220`) and on the final node's permanent ones (`:312-338`).
+    // up on a trampoline's failure (`history.rs:191-213`) and on the final node's permanent ones (`:305-332`).
     failOffered(paymentHash: string, errorCode: TenantNodeTlcErrorCode): void {
         const tlc = this.tlcs.find((candidate) => candidate.direction === "offered" && bytesToHex(candidate.paymentHash) === paymentHash);
         if (tlc === undefined) throw new Error(`no offered TLC under ${paymentHash} is in flight`);
@@ -990,9 +1079,9 @@ export class InMemoryTenantNode {
             return;
         }
         if (!payment.trampoline && errorCode === "TemporaryNodeFailure") {
-            throw new Error("fiber retries a direct payment the final node fails temporarily (`history.rs:339-344`): the double does not");
+            throw new Error("fiber retries a direct payment the final node fails temporarily (`history.rs:333-338`): the double does not");
         }
-        // `set_attempt_fail_with_error` with no other attempt active (`fiber/payment.rs:1675-1690`, `:1657-1673`).
+        // `set_attempt_fail_with_error` with no other attempt active (`fiber/payment.rs:2041-2056`, `:2003-2021`).
         this.removeTlc(tlc, false, () => {
             payment.status = "Failed";
             payment.failedError = errorCode;
@@ -1006,8 +1095,8 @@ export class InMemoryTenantNode {
         this.overcharge = BigInt(shannons);
     }
 
-    // Fiber's expiry maintenance (`channel.rs:3559-3592`): a committed received TLC expiring before the delay's two thirds and
-    // a check interval from now is failed back through the tenant's round; its invoice stays `Received` (`network.rs:4568-4573`).
+    // Fiber's expiry maintenance (`channel.rs:3348-3439`): a committed received TLC expiring before the delay's two thirds and
+    // a check interval from now is failed back through the tenant's round; its invoice stays `Received` (`network.rs:5131-5136`).
     failHeldTlc(paymentHash: string): void {
         const tlc = this.tlcs.find((candidate) => candidate.held && bytesToHex(candidate.paymentHash) === paymentHash);
         if (tlc === undefined) throw new Error(`no TLC under ${paymentHash} is held`);
@@ -1030,24 +1119,26 @@ export class InMemoryTenantNode {
         );
     }
 
-    // The peer shuts down first: fiber's node stores its shutdown as it comes (`channel.rs:1946-1950`), and answers at once with
-    // the open's script and a fee rate of 0 (`:11937-11958`), paying none of the close.
-    peerShutdown(options: TenantNodePeerShutdown = {}): void {
+    // The peer shuts down first: `receive_shutdown_v2` (`fiber/channel.rs:11809-11891`) answers at once with the open's script and
+    // a fee rate of 0, paying none of the close, or refuses the message, storing nothing; the refusal is returned, `null` when
+    // the node answers.
+    peerShutdown(options: TenantNodePeerShutdown = {}): string | null {
         const { channel } = this;
         const remote = {
             closeScript: options.closeScript ?? channel.remoteCloseScript,
             feeRate: options.feeRate ?? channel.commitmentFeeRate,
         };
+        if (this.closing !== null) throw new Error("the double takes no second shutdown of the peer's");
+        const name = this.channelState.state_name;
+        if (name !== "ChannelReady" || this.shutdownFeeRefusal("remote", remote) !== null) {
+            return "Invalid state: Invalid V2 shutdown state or fee";
+        }
+        if (this.tlcs.some((tlc) => tlc.direction === "received" && tlc.announced))
+            return "Invalid state: Pending inbound TLCs prevent shutdown";
+        if (remote.feeRate < channel.commitmentFeeRate) return "Invalid state: V2 shutdown fee does not allow automatic acceptance";
         this.requireShutdownable();
-        // `check_shutdown_fee_valid` refuses the message (`channel.rs:1940-1944`).
-        if (this.shutdownFeeRefusal("remote", remote) !== null) {
-            throw new Error("fiber's node refuses a shutdown whose fee the peer's share cannot pay");
-        }
-        // `check_valid_to_auto_accept_shutdown` (`channel.rs:8934-8938`).
-        if (remote.feeRate < channel.commitmentFeeRate) {
-            throw new Error("fiber's node answers no shutdown below the commitment fee rate: the double leaves the wait out");
-        }
         this.exchangeShutdowns({ closeScript: channel.localCloseScript, feeRate: 0n }, remote);
+        return null;
     }
 
     // The node, or the peer for the remote view, puts the view's commitment on chain; the node's watchtower then spends it.
@@ -1061,23 +1152,22 @@ export class InMemoryTenantNode {
         this.queue.length = 0;
         const [output] = commitment.transaction.outputs;
         if (output === undefined) throw new Error("a commitment holds its cell at output 0");
-        // Its on-chain hash covers the funding lock's cell deps fiber adds (`fiber/channel.rs:11730-11744`).
+        // Its on-chain hash covers the funding lock's cell deps fiber adds (`fiber/channel.rs:10392-10404`).
         const txHash = computeTxHash({ ...commitment.transaction, cellDeps: options.fundingCellDeps });
         this.forceClosed = {
             forRemote: commitment.forRemote,
             settlementCellDeps: options.settlementCellDeps,
-            nodeLock: options.nodeLock,
             medianTimeMs: BigInt(options.medianTimeMs),
-            // `settle_invoice` hands its preimage to the watchtower too (`fiber/network.rs:4994-5001`).
+            // `settle_invoice` hands its preimage to the watchtower too (`fiber/network.rs:5617-5623`).
             preimages: [...options.preimages.map(hexToBytes), ...[...this.invoices.values()].flatMap(({ preimage }) => preimage ?? [])],
             tlcs: commitment.tlcs,
             live: { outPoint: { txHash, index: 0 }, output, body: commitment.body, first: true },
         };
         this.onchainLog.push({ by: view === "local" ? "node" : "peer", what: `${view} commitment`, txHash: bytesToHex(txHash) });
-        // Named once confirmed, either close (`channel.rs:11842`).
+        // Named once confirmed, either close (`fiber/channel.rs:10506`).
         this.shutdownTxHash = txHash;
-        // From the broadcast fiber's own commitment is `ShuttingDown(WAITING_COMMITMENT_CONFIRMATION)` (`channel.rs:2802`) and,
-        // confirmed, as it is here at once, `Closed` (`:11828-11836`).
+        // From the broadcast fiber's own commitment is `ShuttingDown(WAITING_COMMITMENT_CONFIRMATION)` (`fiber/channel.rs:2337-2339`) and,
+        // confirmed, as it is here at once, `Closed`, the request in flight and the buffered messages dropped (`:10487-10505`).
         const side = view === "local" ? "UNCOOPERATIVE_LOCAL" : "UNCOOPERATIVE_REMOTE";
         this.channelState = { state_name: "Closed", state_flags: `${side}|WAITING_ONCHAIN_SETTLEMENT` };
     }
@@ -1102,6 +1192,7 @@ export class InMemoryTenantNode {
             offered: "received",
             // None, as in the interop vectors: the payee of the device's outbound TLC keeps its preimage.
             preimages: [],
+            external: false,
         };
         const pick = pickWatchtowerUnlock(cell, closed.tlcs, party, closed.medianTimeMs);
         if (pick === null) throw new Error("the peer has nothing to spend");
@@ -1111,16 +1202,11 @@ export class InMemoryTenantNode {
         const { transaction, next } = buildWatchtowerSpend(cell, pick, party, context);
         closed.live = next;
         this.onchainLog.push({ by: "peer", what: pick.label, txHash: bytesToHex(computeTxHash(transaction)) });
+        this.pruneSpent(cell);
     }
 
     passTime(medianTimeMs: string): void {
         this.requireForceClosed().medianTimeMs = BigInt(medianTimeMs);
-    }
-
-    // The node's watchtower pays the fee of every spend it builds from now on from another of its cells: the spend waiting is
-    // rebuilt under a new request, and fiber keeps the one it supersedes pending (`watchtower/actor.rs:2237-2241`).
-    fundSpendsFrom(sponsorLabel: string): void {
-        this.sponsorLabel = sponsorLabel;
     }
 
     tamperSpends(tamper: TenantNodeSpendTamper): void {
@@ -1141,13 +1227,44 @@ export class InMemoryTenantNode {
         const pending = this.pending;
         if (pending === null) throw new Error("no request is in flight");
         this.pending = null;
-        this.advance(pending.transition, pending.state);
+        this.advance(pending.transition, pending.state, pending.initial);
         this.drain();
     }
 
-    // Test-only opt-in past Fiber's nonce stall: before the device reads a slot's third session, the flow forgets its second.
-    bypassNonceCap(forgetSecondSession: (slot: SignSlot) => Promise<void>): void {
-        this.forgetSecondSession = forgetSecondSession;
+    // The peer reconnects: fiber's `on_peer_reconnected` for an external signer (`fiber/channel.rs:6993-7045`). Unless a request
+    // is in flight, the device's nonce of its next commitment is replaced by a fresh one of the pool when it already signed or
+    // stands for another number than the remote one, except while the open's first commitment is unaccepted or the node's
+    // channel_ready is out; the one it replaces is kept, with the one before, for a commitment_signed under it. A request in
+    // flight is rebound only by the peer's reestablish (`rebindPendingSend`).
+    reconnectPeer(options: TenantNodeReconnect = {}): void {
+        const { pending } = this;
+        if (pending !== null) {
+            if (options.peerRotatesNonce === true && pending.transition === "SendCommitmentSigned") this.rebindPendingSend(pending);
+            return;
+        }
+        const own = this.own;
+        if (own === null) throw new Error("the node holds no nonce of the device's next commitment");
+        const initialUnaccepted = own.slot.commitmentNumber === 1 && this.signedCommitments.local.length === 0;
+        // `may_need_ready_replay_v2` (`fiber/channel.rs:11059-11064`): the double never holds `AwaitingChannelReady`.
+        const flags = this.channelState.state_flags?.split("|") ?? [];
+        const commitmentOk = !flags.includes("DROPPING_PENDING") && !flags.includes("WAITING_COMMITMENT_CONFIRMATION");
+        const { state_name: name } = this.channelState;
+        const readyAdvertised =
+            this.local === 2 && this.remote === 2 && (name === "ChannelReady" || (name === "ShuttingDown" && commitmentOk));
+        const needsRotation = own.context !== null || own.slot.commitmentNumber !== this.remote;
+        if (initialUnaccepted || readyAdvertised || !needsRotation) return;
+        this.own = this.fresh("device", { purpose: "Commitment", commitmentNumber: this.remote });
+        this.ownRetired = [own, ...this.ownRetired].slice(0, 2);
+    }
+
+    // Fiber's `rebind_pending_send` (`fiber/channel.rs:12364-12378`): the device's commitment_signed of an open channel unsigned and
+    // the peer's nonce rotated, the node allocates the device's commitment and revocation nonces of its number afresh, cancels the
+    // request and issues it again once the reestablish ends (`:12487-12493`). The opening's states never reach it (`:12105-12219`).
+    private rebindPendingSend(pending: PendingRequest): void {
+        if (pending.initial) throw new Error("fiber rebinds no commitment_signed of the opening");
+        this.fresh("peer", { purpose: "Commitment", commitmentNumber: this.local });
+        this.fresh("peer", { purpose: "Revocation", commitmentNumber: this.local });
+        this.pending = this.issue(pending.transition, pending.state, pending.initial);
     }
 
     // The next submission lands just before the one after it, and its answer reaches no one.
@@ -1171,17 +1288,6 @@ export class InMemoryTenantNode {
         if (dropped === null) throw new Error("no call was dropped");
         this.dropped = null;
         this.answer(dropped.method, dropped.params);
-    }
-
-    private async beforeThirdSession(): Promise<void> {
-        const pending = this.pending;
-        if (this.forgetSecondSession === null || pending === null) return;
-        const slot = slotKey(pending.slot);
-        const applied = this.log.filter((request) => request.slot === slot && request.answers.includes("Applied")).length;
-        if (applied < 2) return;
-        await this.forgetSecondSession(
-            `${pending.slot.purpose === "Commitment" ? "COMMITMENT" : "REVOKE"}:${pending.slot.commitmentNumber}`,
-        );
     }
 
     private answer(method: string, params: unknown): RpcAnswer {
@@ -1219,6 +1325,8 @@ export class InMemoryTenantNode {
                 return this.shutdownChannel(params);
             case "lsp_register_tenant":
                 return this.registerTenant(params);
+            case "lsp_revoke_tenant_tokens":
+                return this.revokeTenantTokens(params);
             default:
                 return { error: { code: METHOD_NOT_FOUND_CODE, message: "Method not found" } };
         }
@@ -1227,28 +1335,29 @@ export class InMemoryTenantNode {
     private signingStatus(params: unknown): RpcAnswer {
         const channelId = readParams<RpcChannelIdParamsWire, string>(params, (at) => requireHexBytes(at("channel_id"), HASH256_LENGTH));
         if (channelId instanceof WireError) return invalidParams(params, channelId);
-        // `rpc/channel.rs:796-798`, the id in fiber's `Hash256` debug form.
+        // `rpc/channel.rs:968-971`, the id in fiber's `Hash256` debug form.
         if (!this.isChannel(channelId)) return failed(`channel Hash256(${channelId}) not found`);
         const status: ChannelSigningStatusWire = this.pending?.status ?? { type: "NoSignatureRequired" };
         return { result: { channel_id: channelId, status: structuredClone(status) } };
     }
 
-    // Fiber's `validate_and_checkpoint_signer_notification` and its continuation (`channel.rs:2221-2300`).
+    // `submit_channel_signature` (`rpc/channel.rs:979-1010`), then fiber's `validate_and_checkpoint_signer_notification`
+    // (`fiber/channel.rs:13434-13582`) and its continuation.
     private submit(params: unknown): RpcAnswer {
         const submission = readParams<SubmitChannelSignatureParamsWire, Submission>(params, readSubmission);
         if (submission instanceof WireError) return invalidParams(params, submission);
-        // Converted before the network actor sees them (`rpc/channel.rs:812-819`): musig2's scalar, then each nonce.
+        // Converted before the network actor sees them (`rpc/channel.rs:985-991`): musig2's scalar, then the material.
         if (bytesToNumberBE(submission.partialSignature) >= CURVE_ORDER) return failed("received invalid scalar bytes");
         const material = submission.nextMaterial;
-        for (const nonce of material === null ? [] : [material.commitmentNonce, material.revocationNonce]) {
-            if (nonce !== null && nonce.length !== PUBLIC_NONCE_LENGTH) {
-                return failed(`error decoding musig2::nonces::PubNonce: unexpected length ${nonce.length}`);
-            }
-        }
-        // The network actor's lookup (`network.rs:3414-3416`).
+        const conversion = material === null ? null : materialConversionRefusal(material);
+        if (conversion !== null) return failed(conversion);
+        // The network actor's lookup (`fiber/network.rs:3174-3177`).
         if (!this.isChannel(submission.channelId)) return failed(`channel Hash256(${submission.channelId}) not found`);
+        if (this.channelState.state_name === "Closed") {
+            return failed(`Invalid state: Cannot apply external signature to closed channel ${hash256Of(submission.channelId.slice(2))}`);
+        }
         const receipt = receiptOf(submission);
-        // `replay_or_pending` (`fiber-types/src/channel_signer.rs:542-560`); a request never outlives its apply here.
+        // `replay_or_pending` (`fiber-types/src/channel_signer.rs:587-605`); a request never outlives its apply here.
         if (this.lastApplied !== null) {
             if (this.lastApplied.receipt === receipt) {
                 this.lastApplied.served.answers.push("AlreadyApplied");
@@ -1263,32 +1372,25 @@ export class InMemoryTenantNode {
         if (pending.requestId !== submission.requestId) {
             return failed("Invalid state: signature request id does not match the current request");
         }
-        // Against the nonce the device published for the slot (`channel.rs:6274-6313`).
+        // Against the nonce the binding names.
         if (!this.verifiesDeviceHalf(pending, submission.partialSignature)) return failed(INVALID_SIGNATURE);
-        const refusal = this.installNextMaterial(pending, submission.nextMaterial);
-        if (refusal !== null) return failed(refusal);
+        const refusal = this.materialRefusal(pending, material) ?? this.bindingRefusal(pending);
+        if (refusal !== null) return failed(`Invalid state: ${refusal}`);
+        if (material !== null) this.installMaterial(material.v2Nonces, material.commitmentPoints);
+        pending.binding.context = bytesToHex(concatBytes(...pending.keyAggregation, pending.aggNonce, pending.message));
         this.lastApplied = { requestId: submission.requestId, receipt, served: pending.served };
         pending.served.answers.push("Applied");
-        // `finish_received_commitment_signed` (`fiber/channel.rs:2604-2629`): the peer's commitment taken while the funding waits.
-        if (pending.transition === "CompleteReceivedCommitment" && this.channelState.state_flags === "AWAITING_EXTERNAL_FUNDING") {
-            this.channelState = { state_name: "SigningCommitment", state_flags: "THEIR_COMMITMENT_SIGNED_SENT|COMMITMENT_SIGNED_SENT" };
-        }
-        // The close lands and confirms at once (`channel.rs:9414`, `:11839`).
-        if (pending.transition === "SendClosingSigned") {
-            this.channelState = { state_name: "Closed", state_flags: "COOPERATIVE" };
-            this.shutdownTxHash = pending.closingTxHash;
-        }
+        this.afterSigned(pending);
         if (pending.commitment !== null) this.signedCommitments[pending.commitment.forRemote ? "remote" : "local"].push(pending.commitment);
         this.pending = null;
-        this.advance(pending.transition, pending.state);
+        this.advance(pending.transition, pending.state, pending.initial);
         this.drain();
         return { result: { type: "Applied" } };
     }
 
     private verifiesDeviceHalf(pending: PendingRequest, partialSignature: Uint8Array): boolean {
-        const deviceNonce = this.publishedNonce(pending.slot);
         const deviceIndex = equalBytes(pending.keyAggregation[0], this.openMaterial().fundingPubkey) ? 0 : 1;
-        const nonces = deviceIndex === 0 ? [deviceNonce, pending.peerPublicNonce] : [pending.peerPublicNonce, deviceNonce];
+        const nonces = deviceIndex === 0 ? [pending.boundNonce, pending.peerPublicNonce] : [pending.peerPublicNonce, pending.boundNonce];
         return new Session(pending.aggNonce, pending.keyAggregation, pending.message).partialSigVerify(
             partialSignature,
             nonces,
@@ -1296,64 +1398,122 @@ export class InMemoryTenantNode {
         );
     }
 
-    // Fiber's `apply_next_signer_material` (`channel.rs:6127-6257`): checked whole, then installed at the slot's number plus one.
-    private installNextMaterial(pending: PendingRequest, material: NextMaterial | null): string | null {
-        const required = ADVANCING_TRANSITIONS.includes(pending.transition);
-        if (material === null) {
-            return required ? `Invalid parameter: channel signer must provide next_material for transition ${pending.transition}` : null;
-        }
-        const number = pending.slot.commitmentNumber + 1;
-        if (required) {
-            if (material.point === null) {
-                return `Invalid parameter: channel signer next_material missing next_commitment_point for commitment ${number}`;
-            }
-            if (material.commitmentNonce === null) {
-                return `Invalid parameter: channel signer next_material missing next_commitment_nonce for commitment ${number}`;
-            }
-            if (material.revocationNonce === null) {
-                return `Invalid parameter: channel signer next_material missing next_revocation_nonce for commitment ${number}`;
+    // An advancing transition's answer replenishes the pool, and a received commitment's or a revocation's names the points of
+    // the two numbers past its slot (`fiber/channel.rs:13508-13547`); then the material is checked as installed.
+    private materialRefusal(pending: PendingRequest, material: NextMaterial | null): string | null {
+        if (ADVANCING_TRANSITIONS.includes(pending.transition)) {
+            if (material === null) return "External V2 advancement requires fresh next material";
+            const number = pending.slot.commitmentNumber;
+            const named = (at: number): boolean => material.commitmentPoints.some(([held]) => held === at) || this.points.has(at);
+            const pointsRequired = pending.transition === "CompleteReceivedCommitment" || pending.transition === "SendRevokeAndAck";
+            if (material.v2Nonces.length === 0 || (pointsRequired && !(named(number + 1) && named(number + 2)))) {
+                return "External V2 material lacks fresh nonce or exact next commitment points";
             }
         }
-        if (
-            material.commitmentNonce !== null &&
-            material.revocationNonce !== null &&
-            equalBytes(material.commitmentNonce, material.revocationNonce)
-        ) {
-            return "Invalid parameter: channel signer commitment and revocation nonces must be distinct";
+        return material === null ? null : this.materialInstallRefusal(material.v2Nonces, material.commitmentPoints);
+    }
+
+    // The allocation the binding's nonce names, and its context (`fiber/channel.rs:13551-13580`, `fiber/session.rs:101-122`).
+    private bindingRefusal(pending: PendingRequest): string | null {
+        const record = this.allocations.find((allocation) => equalBytes(allocation.publicNonce, pending.boundNonce));
+        if (record === undefined) return "Missing external V2 allocation";
+        if (record.owner !== pending.binding.owner || slotKey(record.slot) !== slotKey(pending.slot)) {
+            return "External V2 allocation identity mismatch";
         }
-        const point = this.points.get(number);
-        if (material.point !== null && point !== undefined && !equalBytes(point, material.point)) {
-            return `Invalid parameter: channel signer commitment point ${number} conflicts with persisted material`;
-        }
-        const submitted: [NodeSlot, Uint8Array | null][] = [
-            [{ purpose: "Commitment", commitmentNumber: number }, material.commitmentNonce],
-            [{ purpose: "Revocation", commitmentNumber: number }, material.revocationNonce],
-        ];
-        for (const [slot, nonce] of submitted) {
-            const installed = this.nonces.get(slotKey(slot));
-            if (nonce !== null && installed !== undefined && !equalBytes(installed, nonce)) {
-                return `Invalid parameter: channel signer nonce NonceSlot { purpose: ${slot.purpose}, commitment_number: ${number} } conflicts with persisted material`;
-            }
-        }
-        if (material.point !== null) this.points.set(number, material.point);
-        for (const [slot, nonce] of submitted) if (nonce !== null) this.nonces.set(slotKey(slot), nonce);
+        const context = bytesToHex(concatBytes(...pending.keyAggregation, pending.aggNonce, pending.message));
+        if (record.context !== null && record.context !== context) return "Conflicting V2 signing context for consumed nonce";
         return null;
     }
 
-    // A commitment_signed never moves L.
-    private advance(transition: NodeTransition, state: CommitmentState): void {
-        // `finish_send_revoke_and_ack` (`channel.rs:6420`) and `finish_received_revoke_and_ack` (`:6569`).
-        if (transition === "SendRevokeAndAck") this.remote += 1;
+    // Fiber's `install_public_material_v2` (`fiber/channel.rs:13092-13181`), whole or not at all, less the point's safety check.
+    private materialInstallRefusal(nonces: readonly Uint8Array[], points: readonly [number, Uint8Array][]): string | null {
+        if (nonces.length > MAX_INSTALL_NONCE_BATCH) return "External V2 nonce batch exceeds maximum size";
+        if (points.length > RPC_MAX_V2_COMMITMENT_POINT_BATCH) return "External V2 commitment point batch exceeds maximum size";
+        if (this.pool.length + nonces.length > MAX_V2_NONCE_POOL_SIZE) return "External V2 nonce pool exceeds maximum size";
+        const known = new Set([...this.pool, ...this.allocations.map(({ publicNonce }) => publicNonce)].map((nonce) => bytesToHex(nonce)));
+        for (const nonce of nonces) {
+            const hex = bytesToHex(nonce);
+            if (known.has(hex)) return "External V2 nonce was already allocated or published";
+            known.add(hex);
+        }
+        const fresh = new Map<number, Uint8Array>();
+        for (const [number, point] of points) {
+            if (number > this.remote + MAX_V2_COMMITMENT_POINT_LOOKAHEAD)
+                return "External V2 commitment point number exceeds lookahead window";
+            const existing = this.points.get(number) ?? fresh.get(number);
+            if (existing === undefined) fresh.set(number, point);
+            else if (!equalBytes(existing, point)) return "Conflicting external V2 commitment point";
+        }
+        if (this.points.size + fresh.size > MAX_V2_COMMITMENT_POINTS_SIZE) return "External V2 commitment points exceed maximum size";
+        return null;
+    }
+
+    private installMaterial(nonces: readonly Uint8Array[], points: readonly [number, Uint8Array][]): void {
+        this.pool.push(...nonces);
+        for (const [number, point] of points) if (!this.points.has(number)) this.points.set(number, point);
+    }
+
+    // The latest allocation of the owner's number and purpose, or a fresh one (`fiber/channel.rs:13042-13067`).
+    private allocate(owner: NodeAllocation["owner"], slot: NodeSlot): NodeAllocation {
+        const held = [...this.allocations]
+            .reverse()
+            .find((allocation) => allocation.owner === owner && slotKey(allocation.slot) === slotKey(slot));
+        return held ?? this.fresh(owner, slot);
+    }
+
+    // The pool's last nonce (`fiber/channel.rs:13069-13090`); an empty pool is a broken flow here.
+    private fresh(owner: NodeAllocation["owner"], slot: NodeSlot): NodeAllocation {
+        const publicNonce = this.pool.pop();
+        if (publicNonce === undefined) throw new Error("External signer V2 nonce pool exhausted; provision fresh public material");
+        const allocation: NodeAllocation = { owner, slot, publicNonce, context: null };
+        this.allocations.push(allocation);
+        return allocation;
+    }
+
+    // The state each opening signature moves the channel to while it waits for its funding (`fiber/channel.rs:12838-12843`,
+    // `:12733-12737`); the close lands and confirms at once.
+    private afterSigned({ transition, closingTxHash }: PendingRequest): void {
+        const { state_name: name, state_flags: flags } = this.channelState;
+        if (transition === "CompleteReceivedCommitment" && name === "NegotiatingFunding" && flags === "AWAITING_EXTERNAL_FUNDING") {
+            this.channelState = { state_name: "SigningCommitment", state_flags: "THEIR_COMMITMENT_SIGNED_SENT|COMMITMENT_SIGNED_SENT" };
+        }
+        if (
+            transition === "SendCommitmentSigned" &&
+            name === "SigningCommitment" &&
+            flags === "THEIR_COMMITMENT_SIGNED_SENT|COMMITMENT_SIGNED_SENT"
+        ) {
+            this.channelState = {
+                state_name: "SigningCommitment",
+                state_flags: "OUR_COMMITMENT_SIGNED_SENT|THEIR_COMMITMENT_SIGNED_SENT|COMMITMENT_SIGNED_SENT",
+            };
+        }
+        if (transition === "SendClosingSigned") {
+            this.channelState = { state_name: "Closed", state_flags: "COOPERATIVE" };
+            this.shutdownTxHash = closingTxHash;
+        }
+    }
+
+    // What each transition's continuation allocates and counts once its signature is in: the peer's revocation of the
+    // commitment just signed (`fiber/channel.rs:11224-11231`), the device's nonce of its next commitment and R+1
+    // (`:11453-11462`), L+1 (`:11650-11652`). A commitment_signed never moves L.
+    private advance(transition: NodeTransition, state: CommitmentState, initial: boolean): void {
+        if (transition === "SendCommitmentSigned" && !initial) {
+            this.allocate("peer", { purpose: "Revocation", commitmentNumber: this.local });
+        }
+        if (transition === "SendRevokeAndAck") {
+            this.own = this.allocate("device", { purpose: "Commitment", commitmentNumber: this.remote + 1 });
+            this.ownRetired = [];
+            this.remote += 1;
+        }
         if (transition === "CompleteReceivedRevokeAndAck") this.local += 1;
-        // The peer's revoke_and_ack commits the offered adds its commitment held (`fiber-types/src/channel.rs:835-840`, called at
-        // `channel.rs:6574`); the peer's commitment only moves the received ones past `RemoteAnnounced`, to an `AnnounceWait*`
-        // status, uncommitted yet (`fiber-types/src/channel.rs:811-831`, `channel.rs:2633`).
+        // The peer's revoke_and_ack commits the offered adds its commitment held; the peer's commitment only moves the received
+        // ones past `RemoteAnnounced`, uncommitted yet.
         const direction =
             transition === "CompleteReceivedRevokeAndAck" ? "offered" : transition === "CompleteReceivedCommitment" ? "received" : null;
         for (const tlc of state.tlcs) if (tlc.direction === direction) tlc.announced = false;
     }
 
-    // One request at a time (`fiber-types/src/channel_signer.rs:508-520`).
+    // One request at a time: fiber drains the peer's messages once none waits (`fiber/channel.rs:13375-13387`).
     private drain(): void {
         while (this.pending === null) {
             const step = this.queue.shift();
@@ -1365,44 +1525,55 @@ export class InMemoryTenantNode {
             const skip = this.skips.indexOf(step.transition);
             if (skip >= 0) {
                 this.skips.splice(skip, 1);
-                this.advance(step.transition, step.state);
+                this.advance(step.transition, step.state, step.initial);
                 continue;
             }
-            this.pending = this.issue(step.transition, step.state);
+            this.pending = this.issue(step.transition, step.state, step.initial);
         }
     }
 
-    private issue(transition: NodeTransition, state: CommitmentState): PendingRequest {
+    private issue(transition: NodeTransition, state: CommitmentState, initial: boolean): PendingRequest {
         const index = this.log.length;
         const requestId = encodeHexBytes("requestId", ckbBlake2b(utf8ToBytes(`tenant node request ${index}`)), HASH256_LENGTH);
         const tamper = this.takeTamper(transition);
-        const slot = this.slotOf(transition);
+        const binding = this.bindingOf(transition);
+        const { slot } = binding;
         const keyAggregation = this.keyAggregationOf(transition);
         const built = this.contentOf(transition, slot, state, tamper);
-        const devicePublicNonce =
-            tamper?.kind === "aggNonce" ? this.publishedNonce({ purpose: "Commitment", commitmentNumber: 0 }) : this.publishedNonce(slot);
+        const ownerKey = binding.owner === "device" ? this.openMaterial().fundingPubkey : pubkeyOf(this.peerKeys.fundingKey);
+        const peerNonce = { channelId: hexToBytes(this.channel.channelId.slice(2)), owner: ownerKey, ...slot };
+        const boundNonce = this.boundNonceOf(transition, binding, tamper, { keyAggregation, message: built.message });
+        const devicePublicNonce = tamper?.kind === "aggNonce" ? this.otherPoolNonce(boundNonce) : boundNonce;
         const signed = tamper?.kind === "peerSignature" ? ckbBlake2b(built.message) : built.message;
-        // A fresh peer nonce per request, as fiber's peer draws one per session.
-        const half = signPeerHalf(this.peerKeys.fundingKey, { keyAggregation, devicePublicNonce, message: signed }, (index % 250) + 1);
+        const half = signPeerHalfV2(this.peerKeys.fundingKey, { keyAggregation, devicePublicNonce, message: signed }, peerNonce);
         const received = transition === "CompleteReceivedCommitment" || transition === "CompleteReceivedRevokeAndAck";
         const served: TenantNodeServed = {
             requestId,
             transition,
             slot: slotKey(slot),
+            owner: binding.owner,
+            publicNonce: bytesToHex(boundNonce),
             message: bytesToHex(built.message),
             answers: [],
         };
         this.log.push(served);
+        // `to_rpc_channel_signing_status` (`rpc/channel.rs:1013-1060`), the evidence as `external_signing_peer_evidence` reads it
+        // (`fiber/channel.rs:13725-13790`).
         const status: ChannelSigningStatusWire = {
             type: "SignatureRequired",
             request_id: requestId,
             transition,
             content: {
+                v2: {
+                    channel_id: this.channel.channelId,
+                    owner: encodeBareHexBytes("owner", ownerKey, COMPRESSED_POINT_LENGTH),
+                    public_nonce: encodeHexBytes("publicNonce", boundNonce, PUBLIC_NONCE_LENGTH),
+                },
                 slot: {
                     purpose: slot.purpose,
                     commitment_number: encodeUintHexNumber("slot", slot.commitmentNumber, MAX_COMMITMENT_NUMBER),
                 },
-                commitment_counter: transition === "SendRevokeAndAck" ? "Remote" : "Local",
+                commitment_counter: null,
                 key_agg_ctx: encodeAnyHexBytes("keyAggCtx", keyAggContextOf(keyAggregation)),
                 agg_nonce: encodeHexBytes("aggNonce", half.aggNonce, PUBLIC_NONCE_LENGTH),
                 content: built.content,
@@ -1419,7 +1590,10 @@ export class InMemoryTenantNode {
             requestId,
             transition,
             state,
+            initial,
             slot,
+            binding,
+            boundNonce,
             keyAggregation,
             aggNonce: half.aggNonce,
             peerPublicNonce: half.peerPublicNonce,
@@ -1431,6 +1605,57 @@ export class InMemoryTenantNode {
         };
     }
 
+    // The nonce each transition is signed with (`fiber/channel.rs:11209-11213`, `:11297-11302`, `:11435-11439`, `:11596-11606`,
+    // `:11697-11707`): the peer's commitment and the device's revocation of it allocate theirs on request, the device's commitment
+    // takes the one it advertised, the peer's revocation the one its commitment_signed allocated, the close its shutdown's.
+    private bindingOf(transition: NodeTransition): NodeAllocation {
+        switch (transition) {
+            case "SendCommitmentSigned":
+                return this.allocate("peer", { purpose: "Commitment", commitmentNumber: this.local });
+            case "CompleteReceivedCommitment": {
+                const { own } = this;
+                if (own === null || own.slot.commitmentNumber !== this.remote) throw new Error("Unexpected V2 incoming CS session/phase");
+                return own;
+            }
+            case "SendRevokeAndAck":
+                return this.allocate("device", { purpose: "Revocation", commitmentNumber: this.remote });
+            case "CompleteReceivedRevokeAndAck":
+                return this.allocate("peer", { purpose: "Revocation", commitmentNumber: this.local });
+            case "SendClosingSigned":
+                if (this.closing === null) throw new Error("the close is asked for once the node advertised its shutdown");
+                return this.closing;
+        }
+    }
+
+    private boundNonceOf(
+        transition: NodeTransition,
+        binding: NodeAllocation,
+        tamper: TenantNodeTamper | null,
+        session: { keyAggregation: Uint8Array[]; message: Uint8Array },
+    ): Uint8Array {
+        if (tamper?.kind === "rebind") {
+            const last = [...this.log].reverse().find((served) => served.transition === transition && served.answers.includes("Applied"));
+            if (last === undefined) throw new Error(`no ${transition} was applied for its nonce to be bound again`);
+            return hexToBytes(last.publicNonce);
+        }
+        if (tamper?.kind === "unpublishedNonce") {
+            // The peer's own nonce of a session the device never takes part in.
+            const elsewhere = { channelId: new Uint8Array(HASH256_LENGTH), owner: pubkeyOf(this.peerKeys.fundingKey), ...binding.slot };
+            return signPeerHalfV2(this.peerKeys.fundingKey, { ...session, devicePublicNonce: binding.publicNonce }, elsewhere)
+                .peerPublicNonce;
+        }
+        return binding.publicNonce;
+    }
+
+    // A nonce the device published that the binding does not name.
+    private otherPoolNonce(boundNonce: Uint8Array): Uint8Array {
+        const other = [...this.pool, ...this.allocations.map(({ publicNonce }) => publicNonce)].find(
+            (nonce) => !equalBytes(nonce, boundNonce),
+        );
+        if (other === undefined) throw new Error("the device published no other nonce");
+        return other;
+    }
+
     private takeTamper(transition: NodeTransition): TenantNodeTamper | null {
         const index = this.tampers.findIndex((tamper) => tamperApplies(tamper, transition));
         if (index < 0) return null;
@@ -1438,21 +1663,8 @@ export class InMemoryTenantNode {
         return tamper ?? null;
     }
 
-    // The request sites: `channel.rs:6316`, `:9875`, `:8190`, `:10370`, `:9379`.
-    private slotOf(transition: NodeTransition): NodeSlot {
-        switch (transition) {
-            case "SendRevokeAndAck":
-                return { purpose: "Revocation", commitmentNumber: this.remote };
-            case "CompleteReceivedRevokeAndAck":
-                return { purpose: "Revocation", commitmentNumber: this.local };
-            case "SendCommitmentSigned":
-            case "CompleteReceivedCommitment":
-            case "SendClosingSigned":
-                return { purpose: "Commitment", commitmentNumber: this.local };
-        }
-    }
-
-    // `order_things_for_musig2` for a funding spend (`channel.rs:11195-11209`); a revocation keeps its lock's role order (`:11287-11296`).
+    // `order_things_for_musig2` for a funding spend (`fiber/channel.rs:9973-9979`); a revocation's context puts the local key first
+    // for the peer's commitment and last for the device's (`:9981-9983`, `:11440`, `:11607`).
     private keyAggregationOf(transition: NodeTransition): [Uint8Array, Uint8Array] {
         const device = this.openMaterial().fundingPubkey;
         const peer = pubkeyOf(this.peerKeys.fundingKey);
@@ -1463,12 +1675,12 @@ export class InMemoryTenantNode {
 
     private contentOf(transition: NodeTransition, slot: NodeSlot, state: CommitmentState, tamper: TenantNodeTamper | null): BuiltContent {
         switch (transition) {
-            // The tx's version is L for the peer's commitment, R for the device's own (`channel.rs:11516`).
+            // The tx's version is L for the peer's commitment, R for the device's own (`fiber/channel.rs:8075-8081`).
             case "SendCommitmentSigned":
                 return this.commitmentContent(state, true, this.local, tamper);
             case "CompleteReceivedCommitment":
                 return this.commitmentContent(state, false, this.remote, tamper);
-            // Each revokes the version below its slot's (`channel.rs:8172`, `:10352`).
+            // Each revokes the version below its slot's (`fiber/channel.rs:13692-13706`).
             case "SendRevokeAndAck":
                 return this.revocationContent(false, slot.commitmentNumber - 1);
             case "CompleteReceivedRevokeAndAck":
@@ -1535,7 +1747,7 @@ export class InMemoryTenantNode {
         };
     }
 
-    // Fiber's `get_tlc_keys` for an external signer (`channel.rs:8770-8797`): each key from its side's published point.
+    // Fiber's `get_tlc_keys` for an external signer (`channel.rs:8488-8515`): each key from its side's published point.
     private settlementTlc(tlc: NodeTlc): SigningSettlementTlcWire {
         const localKeyPubkey = derivePublicKey(this.openMaterial().tlcBaseKey, this.publishedPoint(tlc.createdAt.remote));
         return {
@@ -1579,7 +1791,7 @@ export class InMemoryTenantNode {
         };
     }
 
-    // Fiber's `build_shutdown_tx` (`channel.rs:11342-11474`): each side's total less its own fee, over both shutdowns' scripts.
+    // Fiber's `build_shutdown_tx` (`channel.rs:10004-10136`): each side's total less its own fee, over both shutdowns' scripts.
     private closingContent(state: CommitmentState, tamper: TenantNodeTamper | null): BuiltContent {
         const { channel, shutdownInfo } = this;
         if (shutdownInfo === null) throw new Error("the close is asked for once both shutdowns are exchanged");
@@ -1626,12 +1838,11 @@ export class InMemoryTenantNode {
             localReservedCkbShannons: channel.localReservedCkbShannons,
             remoteReservedCkbShannons: channel.remoteReservedCkbShannons,
             commitmentLock: channel.commitmentLock,
-            lockLayout: channel.lockLayout,
         };
     }
 
     private addTlc(direction: TlcDirection, payment: TenantNodePayment): NodeTlc {
-        // `check_for_tlc_update` (`fiber/channel.rs:9064-9075`).
+        // `check_for_tlc_update` (`fiber/channel.rs:8768-8779`).
         if (this.channelState.state_name === "ShuttingDown") throw new Error("fiber adds no TLC to a channel shutting down");
         const tlc: NodeTlc = {
             id: this.nextTlcIds[direction],
@@ -1652,7 +1863,7 @@ export class InMemoryTenantNode {
     // What the node does once the round's last request is applied, after it, or before that last request with `beforeLast`.
     private round(initiator: keyof typeof ROUNDS, after?: () => void, beforeLast = false): void {
         const state = this.state();
-        const requests = ROUNDS[initiator].map((transition): Step => ({ kind: "request", transition, state }));
+        const requests = ROUNDS[initiator].map((transition): Step => ({ kind: "request", transition, state, initial: false }));
         const at = beforeLast ? requests.length - 1 : requests.length;
         const events: Step[] = after === undefined ? [] : [{ kind: "event", run: after }];
         this.queue.push(...requests.slice(0, at), ...events, ...requests.slice(at));
@@ -1662,7 +1873,7 @@ export class InMemoryTenantNode {
     // The side the TLC pays removes it, the peer an offered one and the tenant's node a received one: a fulfil pays its payee, a
     // fail returns it to its payer. `applied` runs where the node applies the removal: a received TLC's before the round's last
     // request, the node's revoke_and_ack; an offered one's once the peer's revoke_and_ack is applied, after the round
-    // (`channel.rs:2563-2581`, `:1337-1363`), which tells the payer (`:2011-2022`).
+    // (`fiber/channel.rs:12883-12945`, `:1443-1470`), which tells the payer once the state is saved (`:569-590`, `:12654-12669`).
     private removeTlc(tlc: NodeTlc, fulfilled: boolean, applied?: () => void): void {
         this.tlcs = this.tlcs.filter((candidate) => candidate !== tlc);
         if ((tlc.direction === "received") === fulfilled) {
@@ -1681,9 +1892,9 @@ export class InMemoryTenantNode {
         return (BigInt(this.now()) + finalExpiryDeltaOf(entry.invoice)).toString();
     }
 
-    // `apply_add_tlc_operation_with_peeled_onion_packet`'s checks of a final TLC against its invoice, in order (`channel.rs:1722-1741`,
-    // `:1785-1788`): one that fails any is failed back (`:1296-1335`), one that passes is held and its invoice `Received`
-    // (`settle_tlc_set_command.rs:217-232`, `:345-351`).
+    // `apply_add_tlc_operation_with_peeled_onion_packet`'s checks of a final TLC against its invoice, in order (`channel.rs:1834-1853`,
+    // `:1910-1913`): one that fails any is failed back (`:1402-1441`), one that passes is held and its invoice `Received`
+    // (`settle_tlc_set_command.rs:324-343`, `:459-465`).
     private holdReceived(tlc: NodeTlc, entry: NodeInvoice): void {
         if (!this.tlcs.includes(tlc)) return;
         const { invoice } = entry;
@@ -1701,7 +1912,7 @@ export class InMemoryTenantNode {
     }
 
     // `Paid` once the fulfil is applied: on the peer's commitment_signed, the node asks for its revoke_and_ack, which returns at
-    // once, then applies the settled removals (`channel.rs:2488`, `:2632-2634`, `:1264-1285`, `:1970-1976`, `:6264-6271`).
+    // once, then applies the settled removals (`fiber/channel.rs:12763`, `:12864`, `:1327-1353`, `:2147-2153`).
     private fulfilHeld(tlc: NodeTlc, entry: NodeInvoice): void {
         if (entry.preimage === null) {
             throw new Error(`the node holds no preimage of the invoice under ${bytesToHex(tlc.paymentHash)}: settle_invoice stores it`);
@@ -1715,8 +1926,8 @@ export class InMemoryTenantNode {
         return entry.status === "Open" && isInvoiceExpired(entry.invoice, BigInt(this.now())) ? "Expired" : entry.status;
     }
 
-    // `new_invoice` on a tenant's path (`rpc/invoice.rs:184-197`, `:307-422`), its checks in order, then the LSP's registration
-    // (`lsp/invoice.rs:160-238`), which refuses an invoice without expiry (`:193-195`) once its row is stored.
+    // `new_invoice` on a tenant's path (`rpc/invoice.rs:249-290`): MPP, the build's checks in order (`:366-484`), the terms the LSP
+    // registers (`lsp/invoice.rs:238-300`), then the store.
     private newInvoice(params: unknown): RpcAnswer {
         const request = readParams<NodeNewInvoiceParamsWire, InvoiceRequest>(params, readInvoiceRequest);
         if (request instanceof WireError) return invalidParams(params, request);
@@ -1735,21 +1946,25 @@ export class InMemoryTenantNode {
         if (finalExpiryDeltaMs > MAX_PAYMENT_TLC_EXPIRY_LIMIT_MS) {
             return failed(`final_expiry_delta must be less than or equal to ${MAX_PAYMENT_TLC_EXPIRY_LIMIT_MS}`);
         }
-        // `InvoiceBuilder::build`'s checks (`invoice/invoice_impl.rs:148-182`, `:193-233`).
+        // `InvoiceBuilder::build`'s checks (`invoice/invoice_impl.rs:148-190`, `:201-253`), the caps on a fallback address's length
+        // and on the data's left out.
         if (request.preimage !== null) return failed("Both payment_hash and payment_preimage are set");
         const descriptionLength = utf8ToBytes(request.description ?? "").length;
         if (descriptionLength > MAX_DESCRIPTION_LENGTH) {
             return failed(`Description with length of ${descriptionLength} is too long, max length is ${MAX_DESCRIPTION_LENGTH}`);
         }
         const { invoice, address } = this.buildInvoice(request, paymentHash, finalExpiryDeltaMs);
+        // `validate_invoice_terms`'s expiry checks (`lsp/invoice.rs:113-145`), then the store's (`rpc/invoice.rs:273-275`); the
+        // double's own invoice is signed under the LSP's hint, unless a tamper makes the node lie about it.
+        if (request.expirySeconds === null) return failed("hosted invoice must have a finite expiry");
+        if (request.expirySeconds === 0n) return failed("hosted invoice has already expired");
         const key = bytesToHex(invoice.paymentHash);
         if (this.invoices.has(key)) return failed("invoice already exists");
         this.invoices.set(key, { invoice, address, status: "Open", preimage: null });
-        if (request.expirySeconds === null) return failed("hosted invoice must have a finite expiry");
         return { result: { invoice_address: address, invoice: invoiceJson(invoice) } };
     }
 
-    // In the builder's order (`rpc/invoice.rs:341-408`): description, expiry, fallback address, the feature and the hint of the
+    // In the builder's order (`rpc/invoice.rs:408-475`): description, expiry, fallback address, the feature and the hint of the
     // tenant's path, the final expiry delta, the UDT script, the hash algorithm, then the tenant's key as payee.
     private buildInvoice(
         request: InvoiceRequest,
@@ -1813,7 +2028,7 @@ export class InMemoryTenantNode {
         return { invoice, address: uppercase ? address.toUpperCase() : address };
     }
 
-    // `get_invoice` (`rpc/invoice.rs:443-466`).
+    // `get_invoice` (`rpc/invoice.rs:524-547`).
     private getInvoice(params: unknown): RpcAnswer {
         const paymentHash = readParams<RpcPaymentHashParamsWire, Uint8Array>(params, (at) =>
             decodeHexBytes(at("payment_hash"), PAYMENT_HASH_LENGTH),
@@ -1824,7 +2039,7 @@ export class InMemoryTenantNode {
         return { result: { invoice_address: entry.address, invoice: invoiceJson(entry.invoice), status: this.invoiceStatusOf(entry) } };
     }
 
-    // `settle_invoice` (`fiber/network.rs:4957-5007`): its checks in order, then the preimage stored, which the watchtower gets too,
+    // `settle_invoice` (`fiber/network.rs:5580-5630`): its checks in order, then the preimage stored, which the watchtower gets too,
     // and the held TLC fulfilled with it. Once its TLC is gone, a repeat finds nothing to fulfil.
     private settleInvoice(params: unknown): RpcAnswer {
         const request = readParams<SettleInvoiceParamsWire, { paymentHash: Uint8Array; preimage: Uint8Array }>(params, (at) => ({
@@ -1855,9 +2070,9 @@ export class InMemoryTenantNode {
         return { result: {} };
     }
 
-    // `cancel_invoice` (`rpc/invoice.rs:469-506`, `fiber/network.rs:5010-5045`): the row looked up first, then the status checks in
-    // order (`fiber/network.rs:5021-5032`), which count an `Open` one past its expiry as `Expired` and cancel it. The cancel stores its
-    // status, then the held TLC set fails back whole (`settle_tlc_set_command.rs:134-146`, `:272`, `:336-339`); the answer is the invoice.
+    // `cancel_invoice` (`rpc/invoice.rs:550-587`, `fiber/network.rs:5633-5668`): the row looked up first, then the status checks in
+    // order (`fiber/network.rs:5644-5655`), which count an `Open` one past its expiry as `Expired` and cancel it. The cancel stores its
+    // status, then the held TLC set fails back whole (`settle_tlc_set_command.rs:144-156`, `:383`, `:450-453`); the answer is the invoice.
     private cancelInvoice(params: unknown): RpcAnswer {
         const paymentHash = readParams<RpcPaymentHashParamsWire, Uint8Array>(params, (at) =>
             decodeHexBytes(at("payment_hash"), PAYMENT_HASH_LENGTH),
@@ -1883,22 +2098,25 @@ export class InMemoryTenantNode {
         return { result: { invoice_address: entry.address, invoice: invoiceJson(entry.invoice), status: entry.status } };
     }
 
-    // `send_payment` on a tenant's path (`rpc/payment.rs:240-304`): the payment data checked by the network actor
-    // (`fiber/network.rs:3568-3586`), the payment actor's slot (`:5681-5699`) and store (`fiber/payment.rs:2198-2226`), the session
-    // (`:2228-2251`), its route (`graph.rs:1299-1365`) and the add, which the node sends without waiting for its result
-    // (`network.rs:5095-5097`): the answer says `Created`, the session is `Inflight` once the add lands (`payment.rs:1873-1880`).
-    // A dry run passes the same checks and builds the route on a session never stored, sending nothing (`payment.rs:2228-2233`).
+    // `send_payment` on a tenant's path (`rpc/payment.rs:254-318`): the payment data checked by the network actor
+    // (`fiber/network.rs:3843-3860`), the payment actor's slot (`:6368-6408`) and store (`fiber/payment.rs:2736-2781`), the session
+    // (`:2783-2840`), its route (`graph.rs:1261-1327`) and the add, which the node waits for the channel to admit, not for its
+    // result (`network.rs:5719-5745`, `:3806-3820`): the answer says `Created`, the session is `Inflight` once the add lands
+    // (`payment.rs:2386-2393`). A dry run passes the same checks and builds the route on a session never stored, sending nothing
+    // (`payment.rs:2783-2788`).
     private sendPaymentByRpc(params: unknown): RpcAnswer {
         const request = readParams<NodeSendPaymentParamsWire, PaymentRequest>(params, readPaymentRequest);
         if (request instanceof WireError) return invalidParams(params, request);
-        // Fiber's conversion refuses a hop off the curve before the network actor (`rpc/payment.rs:250-259`); the SDK never sends one.
+        // Fiber's conversion refuses a hop off the curve before the network actor (`rpc/payment.rs:264-273`); the SDK never sends one.
         request.trampolineHops?.forEach((hop, index) => assertCompressedPoint(`trampoline_hops[${index}]`, hop));
         const data = this.paymentDataOf(request);
         if (typeof data === "string") return failed(`InvalidParameter: Failed to validate payment request: "${data}"`);
         const key = bytesToHex(data.paymentHash);
         const stored = this.payments.get(key);
         if (stored !== undefined && this.actorAlive(stored)) {
-            return failed(`Payment session already exists, stop start new payment actor for ${hash256Of(key)}`);
+            // The slot's refusal reaches the RPC; its reply to the actor's own port is dropped unread (`fiber/network.rs:6376-6386`,
+            // `:6404-6416`).
+            return failed(`Payment session already exists for ${sessionKeyOf(key)}`);
         }
         // A failed one is retried with a fresh session, its attempts deleted.
         if (stored !== undefined && stored.status !== "Failed") {
@@ -1922,14 +2140,14 @@ export class InMemoryTenantNode {
         this.payments.set(key, payment);
         const refusal = this.routeRefusal(data);
         if (refusal !== null) {
-            // `build_payment_routes` fails the session with the error it returns (`payment.rs:1399-1410`, `:1753-1760`).
+            // `build_payment_routes` fails the session with the error it returns (`payment.rs:1755-1758`, `:2148-2156`).
             payment.status = "Failed";
-            payment.failedError = `Send payment error: Failed to build route, ${refusal}`;
+            payment.failedError = `Build payment route error: Failed to build route, ${refusal}`;
             return failed(payment.failedError);
         }
         const overcharge = this.overcharge;
         this.overcharge = null;
-        // Under trampoline the hop to the LSP carries the amount and the whole fee budget (`graph.rs:1647-1653`).
+        // Under trampoline the hop to the LSP carries the amount and the whole fee budget (`graph.rs:1609-1615`).
         const sentShannons =
             overcharge !== null
                 ? data.amountShannons + data.requestedMaxFeeShannons + overcharge
@@ -1948,16 +2166,16 @@ export class InMemoryTenantNode {
     }
 
     // The dry run's answer: the route's refusal as the send's, with no row failed, or the unstored session with the fee its
-    // route would pay (`payment.rs:643-646`, `fiber-types/src/payment.rs:994-1006`).
+    // route would pay (`payment.rs:734`, `fiber-types/src/payment.rs:1084-1096`).
     private dryRunPayment(payment: NodePayment, data: PaymentData): RpcAnswer {
         const refusal = this.routeRefusal(data);
-        if (refusal !== null) return failed(`Send payment error: Failed to build route, ${refusal}`);
+        if (refusal !== null) return failed(`Build payment route error: Failed to build route, ${refusal}`);
         const sentShannons = data.amountShannons + (data.trampolineHops === null ? 0n : data.maxFeeShannons);
         return { result: paymentWire({ ...payment, sentShannons }) };
     }
 
-    // `SendPaymentData::new` and its builder's `validate` (`fiber/payment.rs:383-576`, `:224-336`), their checks in order: a refusal
-    // is the message the network actor answers without a row (`network.rs:3568-3577`, `payment.rs:731-739`).
+    // `SendPaymentData::new` and its builder's `validate` (`fiber/payment.rs:391-589`, `:225-337`), their checks in order: a refusal
+    // is the message the network actor answers without a row (`network.rs:3843-3859`, `payment.rs:816-837`).
     private paymentDataOf(request: PaymentRequest): PaymentData | string {
         if (request.invoice === null) return "target_pubkey is missing";
         let invoice: Invoice;
@@ -1965,12 +2183,17 @@ export class InMemoryTenantNode {
             invoice = decodeInvoice(request.invoice);
         } catch (error) {
             if (!(error instanceof InvoiceError)) throw error;
-            // The SDK's decoder refuses some strings fiber's parser reads (`fiber-types/src/invoice.rs:971-1021`).
+            // The SDK's decoder refuses some strings fiber's parser reads (`fiber-types/src/invoice.rs:951-1001`).
             return error.path === "flag" ? "invoice is not signed" : "invoice is invalid";
         }
         if (isInvoiceExpired(invoice, BigInt(this.now()))) return "invoice is expired";
-        const hint = findInvoiceAttribute(invoice, "trampolineRouteHint");
-        const trampolineHops = request.trampolineHops ?? (hint === undefined ? null : [hint.nodeId]);
+        // The default hops through the tenant's own LSP to the hinted one, none when the hint is the payer (`payment.rs:415-428`).
+        const hint = findInvoiceAttribute(invoice, "trampolineRouteHint")?.nodeId;
+        let defaultHops: Uint8Array[] | null = null;
+        if (hint !== undefined && !equalBytes(hint, pubkeyOf(TENANT_SECRET_KEY))) {
+            defaultHops = equalBytes(hint, this.lspPubkey) ? [this.lspPubkey] : [this.lspPubkey, hint];
+        }
+        const trampolineHops = request.trampolineHops ?? defaultHops;
         const target = findInvoiceAttribute(invoice, "payeePublicKey")?.publicKey;
         if (target === undefined) return "target_pubkey is missing";
         if (invoice.amountShannons === null) return "amount is missing";
@@ -2005,8 +2228,8 @@ export class InMemoryTenantNode {
         };
     }
 
-    // `build_route`'s checks (`graph.rs:1299-1350`), then the trampoline's (`:1553-1620`), each `PathFindError` in its display form
-    // (`:493-511`). The tenant's graph holds its own channel alone (`graph.rs:548-557`, `:618-624`): only the LSP is in reach.
+    // `build_route`'s checks (`graph.rs:1261-1312`), then the trampoline's (`:1515-1582`), each `PathFindError` in its display form
+    // (`:499-517`). The tenant's graph holds its own channel alone (`graph.rs:554-565`, `:622-628`): only the LSP is in reach.
     private routeRefusal(data: PaymentData): string | null {
         const source = pubkeyOf(TENANT_SECRET_KEY);
         if (equalBytes(data.target, source)) return "Feature not enabled: allow_self_payment is not enabled, can not pay to self";
@@ -2025,12 +2248,12 @@ export class InMemoryTenantNode {
             const fees = `recommend_minimal_fee=${least}, maximal_fee=${most} current_fee=${data.maxFeeShannons}`;
             return `Graph other error: max_fee_amount is too low for trampoline routing: ${fees}`;
         }
-        // The path to the first trampoline carries the amount and the whole fee budget (`graph.rs:1604-1618`, `:2919-2930`).
+        // The path to the first trampoline carries the amount and the whole fee budget (`graph.rs:1566-1580`, `:2881-2892`).
         const reached = equalBytes(first, this.lspPubkey) && outbound >= data.amountShannons + data.maxFeeShannons;
         return reached ? null : "PathFind error: no path found";
     }
 
-    // The channel's `to_local_amount` (`channel.rs:8219-8223`, `:7787-7789`); without a channel, none (`graph.rs:1320-1348`).
+    // The channel's `to_local_amount` (`channel.rs:8013-8017`, `:7639-7641`); without a channel, none (`graph.rs:1282-1310`).
     private outboundLiquidity(): bigint {
         if (this.material === null) return 0n;
         if (this.channelState.state_name !== "ChannelReady") throw new Error("the double routes a payment over a ready channel only");
@@ -2038,13 +2261,13 @@ export class InMemoryTenantNode {
     }
 
     // The payment's actor answers a second send for its hash until it stops, on the payment's final status or the status check
-    // after it (`fiber/payment.rs:1211-1227`, `:1161-1201`).
+    // after it, once no add awaits its result (`fiber/payment.rs:1544-1564`, `:1404-1445`): the double's add has its result at once.
     private actorAlive(payment: NodePayment): boolean {
         const final = payment.status === "Success" || payment.status === "Failed";
         return !final && BigInt(this.now()) < payment.createdAtMs + PAYMENT_STATUS_CHECK_INTERVAL_MS;
     }
 
-    // `get_payment` (`rpc/payment.rs:306-321`), from the tenant's store (`fiber/network.rs:5591-5606`).
+    // `get_payment` (`rpc/payment.rs:320-338`), from the tenant's store (`fiber/network.rs:6260-6273`).
     private getPayment(params: unknown): RpcAnswer {
         const paymentHash = readParams<RpcPaymentHashParamsWire, Uint8Array>(params, (at) =>
             decodeHexBytes(at("payment_hash"), PAYMENT_HASH_LENGTH),
@@ -2052,14 +2275,16 @@ export class InMemoryTenantNode {
         if (paymentHash instanceof WireError) return invalidParams(params, paymentHash);
         const key = bytesToHex(paymentHash);
         const payment = this.payments.get(key);
-        if (payment === undefined) return failed(`InvalidParameter: Payment session not found: ${hash256Of(key)}`);
+        if (payment === undefined) return failed(`InvalidParameter: Payment session not found: ${sessionKeyOf(key)}`);
         return { result: paymentWire(payment) };
     }
 
-    // The force branch of `handle_shutdown_command` (`fiber/channel.rs:2760-2804`), or of the network actor's for a channel with no
-    // actor (`fiber/network.rs:8186-8250`): the channel's latest commitment is broadcast and the state waits for its confirmation,
-    // which `confirmForceClose` stands for. The refusals text the state in debug form; the network actor's wraps
-    // it in `Error::ChannelError` (`fiber/network.rs:8208-8217`, `errors.rs:52-53`), the channel actor's does not.
+    // The force branch of `handle_shutdown_command` (`fiber/channel.rs:2270-2340`): the request in flight is cancelled, its receipt
+    // with it (`fiber-types/src/channel_signer.rs:640-652`), the channel's latest commitment is broadcast and the state waits for its
+    // confirmation, which `confirmForceClose` stands for. A channel with no actor takes the network actor's branch
+    // (`fiber/network.rs:9161-9243`), which cancels nothing, and here only ever as a refusal of its state. The refusals text the state
+    // in debug form; the network actor's wraps it in `Error::ChannelError` (`fiber/network.rs:9200-9209`, `errors.rs:48-49`), the
+    // channel actor's does not.
     private forceShutdown(channelId: string): RpcAnswer {
         if (!this.isChannel(channelId)) return failed(`Channel not found error: Hash256(${channelId})`);
         if (!this.mayForceShutdown()) {
@@ -2067,20 +2292,24 @@ export class InMemoryTenantNode {
             return failed(`${prefix}Invalid state: Handling force shutdown command invalid state ${stateDebugOf(this.channelState)}`);
         }
         if (this.signedCommitments.local.length === 0) throw new Error("the device signed no local commitment for the node to broadcast");
+        const cancelled = this.pending;
+        this.pending = null;
+        this.queue.length = 0;
+        if (cancelled !== null && this.lastApplied?.requestId === cancelled.requestId) this.lastApplied = null;
         this.channelState = { state_name: "ShuttingDown", state_flags: "WAITING_COMMITMENT_CONFIRMATION" };
         return { result: null };
     }
 
-    // Fiber also takes an `AwaitingChannelReady` once the node's channel_ready is sent and a commitment signed
-    // (`fiber/channel.rs:2761-2786`), a state the double never holds.
+    // Fiber also takes an `AwaitingChannelReady` once the node's channel_ready is sent and a commitment signed, and an
+    // `AwaitingTxSignatures` once the submitted funding confirmed (`fiber/channel.rs:2289-2304`), states the double never holds.
     private mayForceShutdown(): boolean {
         const { state_name: name } = this.channelState;
         return name === "ChannelReady" || name === "ShuttingDown";
     }
 
-    // `shutdown_channel` (`rpc/channel.rs:690-722`, a tenant's as any node's at `:289-299`): the network actor's lookup
-    // (`fiber/network.rs:8265-8282`), then `handle_shutdown_command`'s checks in order (`fiber/channel.rs:2805-2846`) but the
-    // peer's being offline. The peer answers at once (`:11937-11958`).
+    // `shutdown_channel` (`rpc/channel.rs:863-895`, a tenant's as any node's at `:425-437`): the network actor's lookup
+    // (`fiber/network.rs:9258-9275`), then `shutdown_v2`'s checks in order (`fiber/channel.rs:11775-11807`) but the peer's being
+    // offline. The peer answers at once (`:11857-11874`).
     private shutdownChannel(params: unknown): RpcAnswer {
         const request = readParams<ShutdownChannelParamsWire, ShutdownRequest>(params, (at) => ({
             channelId: requireHexBytes(at("channel_id"), HASH256_LENGTH),
@@ -2097,18 +2326,17 @@ export class InMemoryTenantNode {
         }
         // The id in `Hash256`'s debug form (`errors.rs:38`).
         if (!this.hasActor(request.channelId)) return failed(`Channel not found error: Hash256(${request.channelId})`);
-        if (this.channelState.state_name !== "ChannelReady") {
-            return failed(`Invalid state: Trying to send shutdown message while in invalid state ${stateDebugOf(this.channelState)}`);
-        }
+        if (this.channelState.state_name !== "ChannelReady")
+            return failed("Invalid state: V2 cooperative shutdown requires a ready channel");
         if (this.tlcs.some((tlc) => tlc.direction === "offered" && tlc.announced)) {
-            return failed("Invalid state: Unable to process shutdown command, as there are pending outbound tlcs");
+            return failed("Invalid state: Pending outbound TLCs prevent shutdown");
         }
         const { channel } = this;
         const local = {
             closeScript: request.closeScript ?? channel.localCloseScript,
             feeRate: request.feeRate ?? channel.commitmentFeeRate,
         };
-        // `check_shutdown_fee_rate` (`fiber/channel.rs:7730-7784`), the rate in ckb's `FeeRate` display form.
+        // `check_shutdown_fee_rate` (`fiber/channel.rs:7586-7636`), the rate in ckb's `FeeRate` display form.
         if (local.feeRate < channel.commitmentFeeRate) {
             return failed(
                 `Invalid parameter: Fee rate ${local.feeRate} shannons/KW is less than commitment fee rate ${channel.commitmentFeeRate}`,
@@ -2120,9 +2348,9 @@ export class InMemoryTenantNode {
         return { result: null };
     }
 
-    // `check_shutdown_fee_rate`'s balance checks on a CKB channel (`fiber/channel.rs:7742-7782`), which `check_shutdown_fee_valid`
-    // makes of the peer's share without its texts (`:8890-8932`): the fee within the side's amount and reserve past its close
-    // script's occupied capacity. Fiber's amounts keep each side's offered TLCs (`:8377-8407`).
+    // `check_shutdown_fee_rate`'s balance checks on a CKB channel (`fiber/channel.rs:7598-7634`), which `check_shutdown_fee_valid`
+    // makes of the peer's share without its texts, an invalid hash type of its script aside (`:8592-8634`): the fee within the side's
+    // amount and reserve past its close script's occupied capacity. Fiber's amounts keep each side's offered TLCs (`:8163-8193`).
     private shutdownFeeRefusal(side: "local" | "remote", info: ShutdownInfo): string | null {
         const { channel } = this;
         const amount =
@@ -2136,8 +2364,8 @@ export class InMemoryTenantNode {
             // The other side's as the node holds it before its shutdown: the open's.
             remoteCloseScript: side === "local" ? channel.remoteCloseScript : channel.localCloseScript,
         });
-        // `occupied_capacity` (`fiber/channel.rs:5984-6008`), the reserve less the shutdown fee it holds.
-        const occupied = reservedCkbShannons(info.closeScript, channel.lockLayout) - RESERVED_SHUTDOWN_FEE_SHANNONS;
+        // `occupied_capacity` (`fiber/channel.rs:6176-6199`), the reserve less the shutdown fee it holds.
+        const occupied = reservedCkbShannons(info.closeScript) - RESERVED_SHUTDOWN_FEE_SHANNONS;
         if (amount < occupied) return `Local shutdown capacity is less than occupied capacity ${occupied}`;
         const available = amount - occupied;
         if (fee > available) return `Local balance is not enough to pay the fee, expect fee ${fee} <= available_max_fee ${available}`;
@@ -2145,7 +2373,7 @@ export class InMemoryTenantNode {
     }
 
     // A move's shutdown, which waits for no add in progress: fiber's command refuses only an offered TLC still `LocalAnnounced`
-    // (`fiber/channel.rs:2816-2826`) and the peer's message only a received one still `RemoteAnnounced` (`:1910-1920`); the
+    // (`fiber/channel.rs:11788-11796`) and the peer's message only a received one still `RemoteAnnounced` (`:11845-11852`); the
     // double holds either move to both.
     private requireShutdownable(): void {
         const name = this.channelState.state_name;
@@ -2153,15 +2381,17 @@ export class InMemoryTenantNode {
         if (this.tlcs.some((tlc) => tlc.announced)) throw new Error("the double shuts down only once no TLC's add is still announced");
     }
 
-    // Both shutdowns exchanged (`fiber/channel.rs:11925-11966`); the close waits for the TLCs left.
+    // Both shutdowns exchanged, the device's nonce of the close allocated (`fiber/channel.rs:11687-11773`, `:11700`); the close
+    // waits for the TLCs left.
     private exchangeShutdowns(local: ShutdownInfo, remote: ShutdownInfo): void {
+        this.closing = this.allocate("device", { purpose: "Closing", commitmentNumber: 0 });
         this.shutdownInfo = { local, remote };
         this.channelState = { state_name: "ShuttingDown", state_flags: SHUTDOWNS_EXCHANGED };
         this.closeOnceSettled();
     }
 
-    // `maybe_transfer_to_shutdown` (`fiber/channel.rs:9324-9393`): no TLC left, past the request in flight, the pending ones are
-    // dropped and the closing signature asked for.
+    // `progress_close_v2` (`fiber/channel.rs:11893-11990`): no TLC left, past the request in flight, the pending ones are dropped
+    // and the closing signature asked for.
     private closeOnceSettled(): void {
         if (this.tlcs.length > 0) return;
         const dropping: Step = {
@@ -2170,7 +2400,7 @@ export class InMemoryTenantNode {
                 this.channelState = { state_name: "ShuttingDown", state_flags: `${SHUTDOWNS_EXCHANGED}|DROPPING_PENDING` };
             },
         };
-        this.queue.push(dropping, { kind: "request", transition: "SendClosingSigned", state: this.state() });
+        this.queue.push(dropping, { kind: "request", transition: "SendClosingSigned", state: this.state(), initial: false });
         this.drain();
     }
 
@@ -2186,8 +2416,8 @@ export class InMemoryTenantNode {
         return this.material !== null && channelId === this.channel.channelId;
     }
 
-    // The network actor's channel actors: a close confirmed with nothing left to settle stops its actor
-    // (`fiber/channel.rs:4369-4380`), which leaves them (`fiber/network.rs:8556-8566`).
+    // The network actor's channel actors: a close confirmed with nothing left to settle stops its actor, unless a TLC's delivery
+    // is pending, which the double never holds (`fiber/channel.rs:4315-4337`); its stop leaves them (`fiber/network.rs:9695-9705`).
     private hasActor(channelId: string): boolean {
         const flags = this.channelState.state_flags?.split("|") ?? [];
         const stopped = this.channelState.state_name === "Closed" && !flags.includes("WAITING_ONCHAIN_SETTLEMENT");
@@ -2199,22 +2429,15 @@ export class InMemoryTenantNode {
         return this.material;
     }
 
-    // A slot the device never published is a broken flow, not an answer.
-    private publishedNonce(slot: NodeSlot): Uint8Array {
-        const nonce = this.nonces.get(slotKey(slot));
-        if (nonce === undefined) throw new Error(`the device published no nonce for ${slotKey(slot)}`);
-        return nonce;
-    }
-
     private publishedPoint(commitmentNumber: number): Uint8Array {
         const point = this.points.get(commitmentNumber);
         if (point === undefined) throw new Error(`the device published no commitment point ${commitmentNumber}`);
         return point;
     }
 
-    // Fiber's `list_channels` (`rpc/channel.rs:477-651`): the channel while its state is stored, closed (`fiber-types/src/
-    // channel.rs:297-303`) only to a call that asks for closed ones; to one that asks for pending ones, the channel while it opens
-    // (`fiber-json-types/src/convert.rs:143-158`) and each failed opening whose state is gone, as fiber makes it up.
+    // Fiber's `list_channels` (`rpc/channel.rs:644-821`): the channel while its state is stored, closed (`fiber-types/src/
+    // channel.rs:296-302`) only to a call that asks for closed ones; to one that asks for pending ones, the channel while it opens
+    // (`fiber-json-types/src/convert.rs:147-162`) and each failed opening whose state is gone, as fiber makes it up.
     private listChannels(params: unknown): RpcAnswer {
         const filter = readParams<ListChannelsParamsWire, { includeClosed: boolean; onlyPending: boolean }>(params, (at) => ({
             includeClosed: readOption(at("include_closed"), decodeBoolean) ?? false,
@@ -2243,7 +2466,7 @@ export class InMemoryTenantNode {
         return { result: { channels } };
     }
 
-    // Fiber's `to_local_amount` keeps an offered TLC until it is fulfilled (`fiber/channel.rs:8377-8407`), where the double's
+    // Fiber's `to_local_amount` keeps an offered TLC until it is fulfilled (`fiber/channel.rs:8163-8193`), where the double's
     // balance moves it at once.
     private listedChannel(): RpcChannelWire {
         const { channel, shutdownTxHash } = this;
@@ -2253,6 +2476,7 @@ export class InMemoryTenantNode {
             channel_id: channel.channelId,
             pubkey: encodeBareHexBytes("pubkey", this.lspPubkey, COMPRESSED_POINT_LENGTH),
             funding_udt_type_script: null,
+            channel_features: CHANNEL_FEATURES_V2_WIRE,
             state: structuredClone(this.channelState),
             local_balance: encodeUintHex("localBalance", this.localShannons + offered, UINT128_MAX),
             offered_tlc_balance: encodeUintHex("offeredTlcBalance", offered, UINT128_MAX),
@@ -2265,12 +2489,14 @@ export class InMemoryTenantNode {
         };
     }
 
-    // A refused opening's channel: fiber's to_local and the LSP's accepted amount (`fiber/channel.rs:7493-7545`).
+    // A refused opening's channel: fiber's to_local and the LSP's accepted amount (`fiber/channel.rs:7338-7406`,
+    // `:9012-9013`).
     private refusedChannel(refused: RefusedOpening): RpcChannelWire {
         return {
             channel_id: refused.channelId,
             pubkey: encodeBareHexBytes("pubkey", this.lspPubkey, COMPRESSED_POINT_LENGTH),
             funding_udt_type_script: null,
+            channel_features: CHANNEL_FEATURES_V2_WIRE,
             state: structuredClone(REFUSED_BUILD_STATE),
             local_balance: encodeUintHex("localBalance", refused.localShannons, UINT128_MAX),
             offered_tlc_balance: encodeUintHex("offeredTlcBalance", 0n, UINT128_MAX),
@@ -2282,12 +2508,13 @@ export class InMemoryTenantNode {
         };
     }
 
-    // An unaccepted opening's channel: its to_local and no remote amount yet (`fiber/channel.rs:7493-7545`).
+    // An unaccepted opening's channel: its to_local and no remote amount yet (`fiber/channel.rs:7338-7406`).
     private unacceptedChannel(channelId: string, localShannons: bigint): RpcChannelWire {
         return {
             channel_id: channelId,
             pubkey: encodeBareHexBytes("pubkey", this.lspPubkey, COMPRESSED_POINT_LENGTH),
             funding_udt_type_script: null,
+            channel_features: CHANNEL_FEATURES_V2_WIRE,
             state: structuredClone(UNACCEPTED_STATE),
             local_balance: encodeUintHex("localBalance", localShannons, UINT128_MAX),
             offered_tlc_balance: encodeUintHex("offeredTlcBalance", 0n, UINT128_MAX),
@@ -2299,12 +2526,13 @@ export class InMemoryTenantNode {
         };
     }
 
-    // The entry fiber makes up for a failed opening (`rpc/channel.rs:572-651`): the open's amount on the tenant's side.
+    // The entry fiber makes up for a failed opening (`rpc/channel.rs:741-821`): the open's amount on the tenant's side.
     private abortedChannel(record: OpenRecord): RpcChannelWire {
         return {
             channel_id: record.channelId,
             pubkey: encodeBareHexBytes("pubkey", this.lspPubkey, COMPRESSED_POINT_LENGTH),
             funding_udt_type_script: null,
+            channel_features: CHANNEL_FEATURES_V2_WIRE,
             state: { state_name: "Closed", state_flags: "FUNDING_ABORTED" },
             local_balance: encodeUintHex("localBalance", record.fundingShannons, UINT128_MAX),
             offered_tlc_balance: encodeUintHex("offeredTlcBalance", 0n, UINT128_MAX),
@@ -2316,9 +2544,9 @@ export class InMemoryTenantNode {
         };
     }
 
-    // `open_channel_with_external_funding` under a tenant's token (`rpc/channel.rs:317-342`): the params checked (`:1082-1096`), then
-    // the network actor's opening of the signer (`fiber/network.rs:3770-3921`). Never parked: the double freezes the funding tx
-    // within the call.
+    // `open_channel_with_external_funding` under a tenant's token (`rpc/channel.rs:454-502`): the params checked (`:1344-1358`), then
+    // the network actor's opening of the signer (`fiber/network.rs:3972-3991`, `:4085-4215`). Never parked: the double freezes the funding
+    // tx within the call.
     private openChannelByRpc(params: unknown): RpcAnswer {
         const request = readParams<OpenTenantChannelParamsWire, OpenRequest>(params, readOpenRequest);
         if (request instanceof WireError) return invalidParams(params, request);
@@ -2340,7 +2568,7 @@ export class InMemoryTenantNode {
         // A terminated opening is cleared.
         this.openings.delete(signer);
         if (this.buildRefusal !== null) return this.refuseBuild(request, material, signer, command, this.buildRefusal);
-        const netShannons = request.fundingShannons - reservedCkbShannons(request.shutdownScript, this.terms.lockLayout);
+        const netShannons = request.fundingShannons - reservedCkbShannons(request.shutdownScript);
         if (this.acceptFloor !== null && netShannons < this.acceptFloor) return this.holdUnaccepted(request, material, signer, command);
         // Fiber opens another signer's channel beside the first; the double models one channel.
         if (this.material !== null) throw new Error("the double opens one channel: another signer's opening is fiber's second one");
@@ -2353,10 +2581,7 @@ export class InMemoryTenantNode {
     private holdUnaccepted(request: OpenRequest, material: ChannelOpenSignerMaterial, signer: string, command: string): RpcAnswer {
         const channelId = tenantTemporaryChannelId(material.tlcBaseKey);
         const createdAtMs = BigInt(this.now());
-        this.unacceptedOpenings.set(
-            channelId,
-            request.fundingShannons - reservedCkbShannons(request.shutdownScript, this.terms.lockLayout),
-        );
+        this.unacceptedOpenings.set(channelId, request.fundingShannons - reservedCkbShannons(request.shutdownScript));
         this.records.set(channelId, {
             channelId,
             fundingShannons: request.fundingShannons,
@@ -2368,7 +2593,7 @@ export class InMemoryTenantNode {
         return failed("tenant opening interrupted; retry the same request: timeout");
     }
 
-    // Fiber accepts the channel, fails to build its funding tx and never builds it again (`fiber/network.rs:2766-2935`).
+    // Fiber accepts the channel, fails to build its funding tx and never builds it again (`fiber/network.rs:2972-2982`).
     private refuseBuild(
         request: OpenRequest,
         material: ChannelOpenSignerMaterial,
@@ -2379,7 +2604,7 @@ export class InMemoryTenantNode {
         this.buildRefusal = null;
         const channelId = tenantChannelId(material.tlcBaseKey, pubkeyOf(this.peerKeys.tlcBaseKey));
         const createdAtMs = BigInt(this.now());
-        const localShannons = request.fundingShannons - reservedCkbShannons(request.shutdownScript, this.terms.lockLayout);
+        const localShannons = request.fundingShannons - reservedCkbShannons(request.shutdownScript);
         this.refusedOpenings.set(channelId, { channelId, localShannons, remoteShannons: this.terms.remoteShannons, createdAtMs });
         this.records.set(channelId, {
             channelId,
@@ -2392,12 +2617,13 @@ export class InMemoryTenantNode {
         return failed(`Failed to build unsigned funding tx: ${error}`);
     }
 
-    // The channel fiber's actor opens (`fiber/channel.rs:5015-5062`), through `TxComplete` into the wait for the host's signature
-    // (`:4252-4264`), and its frozen terms (`:6029-6062`). The tenant's reserve covers the open's shutdown script
-    // (`get_funding_and_reserved_amount`, `:5048-5053`, `:5929-5969`); the LSP's is the vectors', over its own.
+    // The channel fiber's actor opens (`fiber/channel.rs:5182-5260`), through `TxComplete` into the wait for the external funding
+    // (`:4132-4150`), and its frozen terms (`:6219-6254`). The answer waits for the unsigned tx, which comes once the LSP's
+    // commitment_signed is verified, the device asked to sign it (`:12811-12835`, `:4043-4054`). The tenant's reserve covers the
+    // open's shutdown script (`get_funding_and_reserved_amount`, `:5216-5220`, `:6112-6166`); the LSP's is the vectors', over its own.
     private openExternallyFunded(request: OpenRequest, material: ChannelOpenSignerMaterial): OpenChannelWithExternalFundingResultWire {
         const { terms } = this;
-        const localReserved = reservedCkbShannons(request.shutdownScript, terms.lockLayout);
+        const localReserved = reservedCkbShannons(request.shutdownScript);
         const remoteReserved = terms.remoteReservedCkbShannons;
         if (request.fundingShannons < localReserved) throw new Error("the double opens no channel its funding cannot reserve");
         const peerFundingPubkey = pubkeyOf(this.peerKeys.fundingKey);
@@ -2441,12 +2667,9 @@ export class InMemoryTenantNode {
         });
         this.collaborate();
         this.channelState = { state_name: "NegotiatingFunding", state_flags: "AWAITING_EXTERNAL_FUNDING" };
-        this.external = { unsigned, signedSubmitted: false, early: this.commitsEarly };
-        if (this.commitsEarly) {
-            this.queueOpening(["CompleteReceivedCommitment"]);
-            this.drain();
-        }
-        this.commitsEarly = false;
+        this.external = { unsigned, signedSubmitted: false };
+        this.queueOpening();
+        this.drain();
         const result = {
             channel_id: stated.channelId,
             unsigned_funding_tx: encodeTransaction("unsignedFundingTx", unsigned),
@@ -2468,8 +2691,8 @@ export class InMemoryTenantNode {
         };
     }
 
-    // `lsp_register_tenant` (`rpc/lsp.rs:79-109`), the payload over the node's own id, then the service's checks in order
-    // (`lsp/service.rs:420-467`) and the registry's (`lsp/registry.rs:283-357`).
+    // `lsp_register_tenant` (`rpc/lsp.rs:101-136`), the payload over the node's own id, then the service's checks in order
+    // (`lsp/service.rs:898-946`) and the registry's (`lsp/registry.rs:283-357`).
     private registerTenant(params: unknown): RpcAnswer {
         const request = readParams<RegisterTenantParamsWire, RegistryRequest>(params, (at) => ({
             rootSignerPubkey: decodeBareHexBytes(at("root_signer_pubkey"), COMPRESSED_POINT_LENGTH),
@@ -2497,25 +2720,57 @@ export class InMemoryTenantNode {
         const consumed = `${bytesToHex(rootSignerPubkey)}:${bytesToHex(requestId)}`;
         if (this.consumedRequests.has(consumed)) return failed("tenant registration request was already consumed");
         // A refresh keeps the record, its creation included.
-        this.tenant ??= { rootSignerPubkey, createdAtMs: nowMs };
+        this.tenant ??= { rootSignerPubkey, createdAtMs: nowMs, tokenEpoch: 0 };
         if (!equalBytes(this.tenant.rootSignerPubkey, rootSignerPubkey)) throw new Error("the double serves one tenant");
         this.consumedRequests.add(consumed);
         this.issuedTokens += 1;
+        // `issue_tenant_token` (`lsp/service.rs:578-596`): the expiry in whole seconds, the tenant's epoch in the token, which is
+        // unpadded base64url (`lsp/token.rs:58`).
+        const expiresAtMs = (nowMs / 1000n + TOKEN_TTL_SECONDS) * 1000n;
+        const accessToken = `tenant-node-token-${this.issuedTokens}`;
+        this.tokens.set(accessToken, { epoch: this.tenant.tokenEpoch, expiresAtMs });
         const result: RegisterTenantResultWire = {
             tenant: this.tenantStatus(this.tenant),
-            access_token: `tenant node token ${this.issuedTokens}`,
+            access_token: accessToken,
+            expires_at_ms: encodeUintHex("expiresAtMs", expiresAtMs, UINT64_MAX),
         };
         return { result };
     }
 
-    // `tenant_status` (`lsp/service.rs:185-207`): a channel is bound once ready, and online until its peer disconnects
-    // (`fiber/network.rs:9696-9711`), which the double never does.
+    // `lsp_revoke_tenant_tokens` (`rpc/lsp.rs:160-176`): the id checked (`fiber-types/src/hosted_lsp.rs:32-46`), then the registry
+    // moves the tenant's epoch past every token it issued (`lsp/registry.rs:428-439`).
+    private revokeTenantTokens(params: unknown): RpcAnswer {
+        const tenantId = readParams<RevokeTenantTokensParamsWire, string>(params, (at) => decodeString(at("tenant_id")));
+        if (tenantId instanceof WireError) return invalidParams(params, tenantId);
+        if (tenantId.length === 0 || tenantId.length > 64) return failed("tenant id must contain between 1 and 64 characters");
+        if (!/^[A-Za-z0-9_-]+$/.test(tenantId)) return failed("tenant id may only contain ASCII letters, digits, '-' and '_'");
+        const { tenant } = this;
+        if (tenant === null || tenantIdOf(tenant) !== tenantId) return failed(`tenant ${tenantId} is not registered`);
+        tenant.tokenEpoch += 1;
+        const result: RevokeTenantTokensResultWire = {
+            tenant_id: tenantId,
+            token_epoch: encodeUintHexNumber("tokenEpoch", tenant.tokenEpoch, Number.MAX_SAFE_INTEGER),
+        };
+        return { result };
+    }
+
+    // The Biscuit check of a tenant token: its expiry, `$now < expires_at` in seconds (`lsp/token.rs:70-71`), and its epoch against
+    // the tenant's (`rpc/biscuit.rs:328-335`). Without a header the call is the operator's.
+    private authorizes(authorization: string | undefined): boolean {
+        if (authorization === undefined) return true;
+        const token = this.tokens.get(authorization.replace(/^Bearer /, ""));
+        if (token === undefined || this.tenant === null) return false;
+        return token.epoch >= this.tenant.tokenEpoch && BigInt(this.now()) < token.expiresAtMs;
+    }
+
+    // `tenant_status` (`lsp/service.rs:254-276`): a channel is bound once ready, and online until its peer disconnects
+    // (`fiber/network.rs:10912-10923`), which the double never does.
     private tenantStatus(tenant: RegisteredTenant): LspTenantStatusWire {
         const channels: LspTenantChannelWire[] = [...this.records.values()]
             .filter((record) => record.status === "ready")
             .map((record) => ({ channel_id: record.channelId, funding_udt_type_script: null, online: true }));
         return {
-            tenant_id: bytesToHex(blake2bHashWithSalt(tenant.rootSignerPubkey, TENANT_ID_SALT)),
+            tenant_id: tenantIdOf(tenant),
             root_signer_pubkey: encodeBareHexBytes("rootSignerPubkey", tenant.rootSignerPubkey, COMPRESSED_POINT_LENGTH),
             invoice_pubkey: encodeBareHexBytes("invoicePubkey", pubkeyOf(TENANT_SECRET_KEY), COMPRESSED_POINT_LENGTH),
             channels,
@@ -2525,8 +2780,8 @@ export class InMemoryTenantNode {
     }
 
     // Output 0 the funding cell, then the opener's change and the LSP's, as `assemble_base_tx` appends a builder's outputs after
-    // the ones it received (`ckb/funding/funding_tx.rs:552-600`), with a placeholder for each input's lock. The open's extra deps
-    // of the user's lock follow the tx's own, each once (`:714-726`).
+    // the ones it received (`ckb/funding/funding_tx.rs:575-623`), with a placeholder for each input's lock. The open's extra deps
+    // of the user's lock follow the tx's own, each once (`:748-760`).
     private fundingTx(fundingLock: Script, capacityShannons: bigint, request: OpenRequest): Transaction {
         const cellDeps = [SECP256K1_DEP_GROUP];
         for (const dep of request.fundingLockScriptCellDeps) if (!cellDeps.some((held) => sameCellDep(held, dep))) cellDeps.push(dep);
@@ -2546,8 +2801,8 @@ export class InMemoryTenantNode {
         };
     }
 
-    // `submit_signed_funding_tx` (`rpc/channel.rs:771-788`): the network actor's lookup (`fiber/network.rs:3960-3970`), then
-    // `handle_submit_external_funding_tx` (`fiber/channel.rs:4170-4220`), whose commitment signing resumes the open.
+    // `submit_signed_funding_tx`: the network actor's lookup, then `handle_submit_external_funding_tx` (`fiber/channel.rs:4001-4041`),
+    // which takes the tx only once both opening commitments are signed; the funding's confirmation is collapsed into it.
     private submitSignedFundingTx(params: unknown): RpcAnswer {
         const submission = readParams<SubmitSignedFundingTxParamsWire, { channelId: string; signed: Transaction }>(params, (at) => ({
             channelId: requireHexBytes(at("channel_id"), HASH256_LENGTH),
@@ -2559,6 +2814,18 @@ export class InMemoryTenantNode {
         const funding = this.external;
         if (funding === null) throw new Error("the double serves submit_signed_funding_tx only to a channel the tenant's opening opened");
         if (funding.signedSubmitted) return failed("Repeated processing message: Signed funding tx has already been submitted");
+        const { state_name: name, state_flags: flags } = this.channelState;
+        const bits = flags?.split("|") ?? [];
+        if (
+            name !== "SigningCommitment" ||
+            !bits.includes("OUR_COMMITMENT_SIGNED_SENT") ||
+            !bits.includes("THEIR_COMMITMENT_SIGNED_SENT")
+        ) {
+            return failed(
+                "Invalid state: Cannot submit signed external funding tx until peer CommitmentSigned is verified; state " +
+                    stateDebugOf(this.channelState),
+            );
+        }
         // The hash covers the raw transaction, the witnesses aside.
         const txHash = computeTxHash(submission.signed);
         if (!equalBytes(txHash, computeTxHash(funding.unsigned))) {
@@ -2566,33 +2833,40 @@ export class InMemoryTenantNode {
                 "Invalid parameter: Signed funding transaction raw data mismatch; only witnesses may change for external funding",
             );
         }
-        funding.signedSubmitted = true;
-        // `install_external_funding_signed_tx`, called keeping a signing state (`fiber/channel.rs:4102-4117`, `:4204`).
-        if (this.channelState.state_name !== "SigningCommitment") {
-            this.channelState = {
-                state_name: "CollaboratingFundingTx",
-                state_flags: "OUR_TX_COMPLETE_SENT|THEIR_TX_COMPLETE_SENT|COLLABORATION_COMPLETED",
-            };
+        // The opener's witness 0 signed, and some witness signed where the unsigned tx had none (`fiber/channel.rs:3894-3917`).
+        const placeholder = (witness: Uint8Array | undefined): boolean =>
+            witness === undefined || witness.length === 0 || equalBytes(witness, SECP_PLACEHOLDER_WITNESS);
+        const { witnesses } = submission.signed;
+        const signsSome = witnesses.some((witness, index) => !placeholder(witness) && placeholder(funding.unsigned.witnesses[index]));
+        if (submission.signed.inputs.length > 0 && (!signsSome || placeholder(witnesses[0]))) {
+            return failed("Invalid parameter: Signed funding transaction is missing non-placeholder external witnesses");
         }
-        this.queueOpening(funding.early ? ["SendCommitmentSigned"] : ["SendCommitmentSigned", "CompleteReceivedCommitment"]);
+        funding.signedSubmitted = true;
         this.queueChannelReady(true);
         this.drain();
         return { result: { channel_id: submission.channelId, funding_tx_hash: encodeHexBytes("fundingTxHash", txHash, HASH256_LENGTH) } };
     }
 
-    // Installed as fiber's `apply_open_signer_material` does (`channel.rs:6076-6123`); a tenant channel has no announcement. The
-    // open record is written at the open (`fiber/network.rs:7728-7734`), over any of the same id.
+    // Installed as fiber's `apply_open_signer_material` does (`fiber/channel.rs:13183-13235`): the pool, the first two points, and
+    // the device's nonce of its first commitment; a tenant channel has no announcement. The open record is written at the open
+    // (`fiber/network.rs:8612-8619`), over any of the same id.
     private install(material: ChannelOpenSignerMaterial, channel: TenantNodeChannel): void {
         if (this.material !== null) throw new Error("the node already opened its channel");
+        if (material.v2Nonces.length === 0) throw new Error("External opening requires a fresh V2 nonce pool");
+        // The named three after the batch, the commitment nonce last, so the first pop takes it.
+        const nonces = [...material.v2Nonces, material.nextCommitmentNonce, material.revocationNonce, material.commitmentNonce];
+        const points: [number, Uint8Array][] = [
+            [1, material.firstCommitmentPoint],
+            [2, material.secondCommitmentPoint],
+        ];
         this.material = material;
         this.channel = channel;
         this.localShannons = channel.localShannons;
         this.remoteShannons = channel.remoteShannons;
-        this.points.set(1, material.firstCommitmentPoint);
-        this.points.set(2, material.secondCommitmentPoint);
-        this.nonces.set(slotKey({ purpose: "Commitment", commitmentNumber: 0 }), material.commitmentNonce);
-        this.nonces.set(slotKey({ purpose: "Commitment", commitmentNumber: 1 }), material.nextCommitmentNonce);
-        this.nonces.set(slotKey({ purpose: "Revocation", commitmentNumber: 2 }), material.revocationNonce);
+        const refusal = this.materialInstallRefusal(nonces, points);
+        if (refusal !== null) throw new Error(refusal);
+        this.installMaterial(nonces, points);
+        this.own = this.fresh("device", { purpose: "Commitment", commitmentNumber: 1 });
         this.records.set(channel.channelId, {
             channelId: channel.channelId,
             fundingShannons: channel.localShannons + channel.localReservedCkbShannons,
@@ -2602,8 +2876,8 @@ export class InMemoryTenantNode {
         });
     }
 
-    // `TxComplete`: the watch row exists from here on (`event_handler.rs:41-65`, fired at `fiber/channel.rs:9698-9707`); R+1 at
-    // TxComplete (`channel.rs:9718`), L+1 entering the wait for the external funding (`:4258`).
+    // `TxComplete`: the watch row exists from here on (`event_handler.rs:162-208`, fired at `fiber/channel.rs:9259-9270`); R+1 at
+    // TxComplete (`:9273`), L+1 entering the wait for the external funding (`:4138`).
     private collaborate(): void {
         if (this.watchRow) throw new Error("the funding tx's collaboration already completed");
         this.watchRow = true;
@@ -2611,16 +2885,29 @@ export class InMemoryTenantNode {
         this.local += 1;
     }
 
-    private queueOpening(transitions: readonly OpeningTransition[]): void {
+    // The peer's commitment_signed, then the opener's own once the peer's is verified (`fiber/channel.rs:12788-12875`).
+    private queueOpening(): void {
         const state = this.state();
-        this.queue.push(...transitions.map((transition): Step => ({ kind: "request", transition, state })));
+        this.queue.push(
+            ...(["CompleteReceivedCommitment", "SendCommitmentSigned"] as const).map((transition): Step => ({
+                kind: "request",
+                transition,
+                state,
+                initial: true,
+            })),
+        );
     }
 
-    // ChannelReady moves both counters (`channel.rs:10075`); an open by RPC is shown ready only then.
+    // The node's channel_ready allocates the device's nonce of commitment 2 (`fiber/channel.rs:11066-11078`), and ChannelReady
+    // moves both counters (`:9573-9576`); an open by RPC is shown ready only then.
     private queueChannelReady(shown: boolean): void {
         this.queue.push({
             kind: "event",
             run: () => {
+                if (this.own?.slot.commitmentNumber === 1) {
+                    this.own = this.allocate("device", { purpose: "Commitment", commitmentNumber: 2 });
+                    this.ownRetired = [];
+                }
                 this.local += 1;
                 this.remote += 1;
                 if (shown) this.markReady();
@@ -2638,8 +2925,12 @@ export class InMemoryTenantNode {
         this.material = null;
         this.local = 0;
         this.remote = 0;
+        this.pool.length = 0;
         this.points.clear();
-        this.nonces.clear();
+        this.allocations.length = 0;
+        this.own = null;
+        this.ownRetired = [];
+        this.closing = null;
         this.tlcs = [];
         this.nextTlcIds = { offered: 0, received: 0 };
         this.queue.length = 0;
@@ -2654,6 +2945,8 @@ export class InMemoryTenantNode {
         this.shutdownInfo = null;
         this.watchtowerPending.clear();
         this.watchtowerSigned.clear();
+        this.watchtowerLastApplied = null;
+        this.watchtowerBackoff = { consecutiveExpired: 0, retryAfterMs: 0n };
     }
 
     private recordOf(channelId: string): OpenRecord {
@@ -2669,71 +2962,128 @@ export class InMemoryTenantNode {
         return keys;
     }
 
-    // A cooperative close deletes the tenant's watch row (`event_handler.rs:182-191`, wired at `lsp/runtime.rs:218-227`); a force
-    // close emits no `ChannelClosed` (`network.rs:8534-8540`).
+    // A cooperative close deletes the tenant's watch row (`event_handler.rs:209-218`, wired at `lsp/runtime.rs:219-240`); a force
+    // close emits no `ChannelClosed` (`network.rs:9673-9679`).
     private isWatched(channelId: string): boolean {
         return this.isChannel(channelId) && this.watchRow && this.channelState.state_flags !== "COOPERATIVE";
     }
 
-    // `get_watchtower_signing_status` (`rpc/watchtower.rs:388-409`) once the watchtower has checked the cell on chain.
+    // `get_watchtower_signing_status` (`rpc/watchtower.rs:510-534`) once the watchtower has checked the cell on chain, written as
+    // `to_rpc_watchtower_signing_status_with_backoff` does (`:689-736`).
     private watchtowerStatus(params: unknown): RpcAnswer {
         const channelId = readParams<RpcChannelIdParamsWire, string>(params, (at) => requireHexBytes(at("channel_id"), HASH256_LENGTH));
         if (channelId instanceof WireError) return invalidParams(params, channelId);
         if (!this.isWatched(channelId)) return failed("watched channel not found");
         if (this.forceClosed !== null) this.runWatchtower(this.forceClosed, true);
-        // The `first_pending` of a map ordered by request id (`fiber-types/src/watchtower.rs:266-268`).
-        const [requestId] = [...this.watchtowerPending.keys()].sort();
-        const request = this.watchtowerPending.get(requestId ?? "");
-        const status: WatchtowerSigningStatusWire =
-            request === undefined
-                ? { type: "NoSignatureRequired" }
-                : {
-                      type: "SignatureRequired",
-                      request_id: request.served.requestId,
-                      content: {
-                          key_purpose: keyPurposeWire(request.purpose),
-                          transaction: encodeTransaction("transaction", request.transaction),
-                      },
-                  };
+        const request = this.firstPending();
+        const { consecutiveExpired, retryAfterMs } = this.watchtowerBackoff;
+        let status: WatchtowerSigningStatusWire = { type: "NoSignatureRequired" };
+        if (request !== undefined) {
+            const { requiredExpirySince } = request.spend.template;
+            status = {
+                type: "ExternalFundingRequired",
+                request_id: request.served.requestId,
+                content: {
+                    key_purpose: keyPurposeWire(request.spend.purpose),
+                    transaction: encodeTransaction("transaction", request.spend.template.transaction),
+                },
+                expires_at_ms: encodeUintHex("expiresAtMs", request.createdAtMs + WATCHTOWER_HOLD_MS, UINT64_MAX),
+                ...(requiredExpirySince === null
+                    ? {}
+                    : { required_expiry_since: encodeUintHex("requiredExpirySince", requiredExpirySince, UINT64_MAX) }),
+            };
+        } else if (retryAfterMs > BigInt(this.now())) {
+            status = {
+                type: "Backoff",
+                retry_after_ms: encodeUintHex("retryAfterMs", retryAfterMs, UINT64_MAX),
+                consecutive_expired_requests: encodeUintHexNumber("consecutiveExpiredRequests", consecutiveExpired, UINT32_MAX),
+            };
+        }
         return { result: { channel_id: channelId, status } };
     }
 
-    // `submit_watchtower_signature` (`rpc/watchtower.rs:411-487`), its checks in order: a refusal writes nothing, so the request
+    // `first_pending` (`fiber-types/src/watchtower.rs:398-407`): the highest priority, the lowest request id among equals.
+    private firstPending(): WatchtowerRequest | undefined {
+        const ordered = [...this.watchtowerPending.values()].sort((a, b) => {
+            const [selfA, noExpiryA, payoutA] = watchtowerRequestPriority(a.spend.template);
+            const [selfB, noExpiryB, payoutB] = watchtowerRequestPriority(b.spend.template);
+            if (selfA !== selfB) return selfB - selfA;
+            if (noExpiryA !== noExpiryB) return noExpiryB - noExpiryA;
+            if (payoutA !== payoutB) return payoutB > payoutA ? 1 : -1;
+            return a.served.requestId < b.served.requestId ? -1 : 1;
+        });
+        return ordered[0];
+    }
+
+    // `submit_watchtower_signature` (`rpc/watchtower.rs:536-678`), its checks in order: a refusal writes nothing, so the request
     // stays pending. The device's channel always has an external signer.
     private watchtowerSubmit(params: unknown): RpcAnswer {
         const submission = readParams<SubmitWatchtowerSignatureParamsWire, WatchtowerSubmission>(params, (at) => ({
             channelId: requireHexBytes(at("channel_id"), HASH256_LENGTH),
             requestId: requireHexBytes(at("request_id"), HASH256_LENGTH),
-            // A `Vec<u8>` (`fiber-json-types/src/channel.rs:1008-1011`): any length reads, the handler refuses.
+            // A `Vec<u8>` (`fiber-json-types/src/channel.rs:1096-1099`): any length reads, the handler refuses.
             signature: decodeAnyHexBytes(at("signature")),
+            signed: decodeTransaction(at("signed_transaction")),
         }));
         if (submission instanceof WireError) return invalidParams(params, submission);
-        const { channelId, requestId, signature } = submission;
+        const { channelId, requestId, signature, signed } = submission;
         if (signature.length !== RECOVERABLE_ECDSA_SIGNATURE_LENGTH) return failed("watchtower signature must be 65 bytes");
+        const bounds = refusalOf(() => assertWatchtowerFundingBounds(signed));
+        if (bounds !== null) return failed(bounds);
+        const submittedHash = externalFundingTxHash(signed);
         if (!this.isWatched(channelId)) return failed("watched channel not found");
-        const signed = this.watchtowerSigned.get(requestId);
-        if (signed !== undefined) {
-            if (signed.served.signature !== bytesToHex(signature)) {
+        // A resubmission of what fiber applied: the same signature over the same transaction, its witness 0 as sent or as signed.
+        const repeats = (applied: Uint8Array, appliedHash: Uint8Array): boolean =>
+            equalBytes(applied, signature) &&
+            equalBytes(appliedHash, submittedHash) &&
+            refusalOf(() => assertWatchtowerRetryWitness(signed, signature)) === null;
+        const existing = this.watchtowerSigned.get(requestId);
+        const last = this.watchtowerLastApplied;
+        const applied =
+            existing?.funded != null
+                ? {
+                      request: existing,
+                      signature: hexToBytes(existing.served.signature ?? ""),
+                      hash: externalFundingTxHash(existing.funded),
+                  }
+                : last?.request.served.requestId === requestId
+                  ? { request: last.request, signature: last.signature, hash: last.fundedHash }
+                  : null;
+        if (applied !== null) {
+            if (!repeats(applied.signature, applied.hash))
                 return failed("submitted signature does not match the previously applied result");
-            }
-            signed.served.answers.push("AlreadyApplied");
+            applied.request.served.answers.push("AlreadyApplied");
             return { result: { type: "AlreadyApplied" } };
         }
         const request = this.watchtowerPending.get(requestId);
         if (request === undefined) return failed("signature request id not found in pending requests");
-        const expected = this.expectedOnchainPubkey(request.purpose);
+        if (BigInt(this.now()) >= request.createdAtMs + WATCHTOWER_HOLD_MS) return failed("watchtower signature request has expired");
+        const { template } = request.spend;
+        let funded: Transaction;
+        try {
+            funded = validateWatchtowerFunding(template.transaction, signed, template.requiredExpirySince, signature);
+        } catch (error) {
+            return failed(error instanceof Error ? error.message : String(error));
+        }
+        const expected = this.expectedOnchainPubkey(request.spend.purpose);
         if (typeof expected === "string") return failed(expected);
-        const refusal = verifyWatchtowerSignature(expected, computeTxMessage(request.transaction), signature);
+        const refusal = verifyWatchtowerSignature(expected, computeTxMessage(funded), signature);
         if (refusal !== null) return failed(refusal);
         this.watchtowerPending.delete(requestId);
+        request.funded = funded;
         this.watchtowerSigned.set(requestId, request);
+        this.watchtowerLastApplied = { request, signature, fundedHash: externalFundingTxHash(funded) };
+        const payout = funded.outputs.at(-1);
+        if (payout === undefined) throw new Error("a funded spend pays at its last output");
         request.served.answers.push("Applied");
         request.served.signature = bytesToHex(signature);
+        request.served.payout = bytesToHex(moleculeCellOutput(payout.capacityShannons, payout.lock, payout.type));
         return { result: { type: "Applied" } };
     }
 
-    // `expected_onchain_pubkey` (`fiber-types/src/watchtower.rs:305-344`) over the local, remote and pending remote snapshots: the
-    // last local commitment and the last two remote ones. Every key at a number derives alike, so its conflict check never fires.
+    // `expected_onchain_pubkey_with_settlements` (`fiber-types/src/watchtower.rs:972-1010`) over the local, remote and pending remote
+    // snapshots and the superseded remote one: the last local commitment and the last two remote ones. Every key at a number
+    // derives alike, so its conflict check never fires.
     private expectedOnchainPubkey(purpose: WatchtowerKeyPurpose): Uint8Array | string {
         const { tlcBaseKey } = this.openMaterial();
         if (purpose.kind === "settlement") return tlcBaseKey;
@@ -2746,16 +3096,74 @@ export class InMemoryTenantNode {
         return derivePublicKey(tlcBaseKey, this.publishedPoint(commitmentNumber));
     }
 
-    // Fiber's periodic check (`watchtower/actor.rs:574-899`, `:2164-2263`), collapsed: the spend of the cell on chain lands once
-    // signed and the check goes on with its remainder; one unsigned waits as a request, unless the peer's spend lands first.
+    // Fiber's periodic check (`watchtower/actor.rs:345-608`, `:1122-1400`), collapsed: requests past their hold expire and arm the backoff
+    // (`:943-995`, `:620-628`); a spend signed for the template the cell needs lands, with the requests on its cell pruned
+    // (`:2225-2275`) and the backoff cleared (`:1376-1390`), and the check goes on with its remainder; one unsigned waits as a
+    // request, reused while identical, issued under a fresh id once the backoff allows, over any of the same unlock (`:3780-4013`).
     private runWatchtower(closed: ForceClosed, waits: boolean): void {
+        const now = BigInt(this.now());
+        this.expireWatchtowerRequests(now);
         for (let spend = this.nodeSpend(closed); spend !== null; spend = this.nodeSpend(closed)) {
-            if (!this.watchtowerSigned.has(spend.requestId)) {
-                if (waits && !this.watchtowerPending.has(spend.requestId)) this.waitFor(spend);
-                return;
+            const template = spend.template.transaction;
+            const signed = [...this.watchtowerSigned.values()].find(
+                (request) => sameUnlock(request.spend.template.transaction, template) && samePurpose(request.spend.purpose, spend.purpose),
+            );
+            if (signed?.funded != null) {
+                this.land(closed, signed.spend, signed.funded);
+                continue;
             }
-            closed.live = spend.next;
-            this.onchainLog.push({ by: "node", what: spend.unlock, txHash: spend.txHash });
+            const content = contentKeyOf(spend);
+            if ([...this.watchtowerPending.values()].some((request) => contentKeyOf(request.spend) === content)) return;
+            if (!waits || now < this.watchtowerBackoff.retryAfterMs) return;
+            this.dropRequests((request) => sameUnlock(request.spend.template.transaction, template));
+            this.issueWatchtower(spend, now);
+            return;
+        }
+    }
+
+    private expireWatchtowerRequests(now: bigint): void {
+        const expired = (request: WatchtowerRequest): boolean => now >= request.createdAtMs + WATCHTOWER_HOLD_MS;
+        if (!this.dropRequests(expired)) return;
+        // `arm_external_retry_backoff`: 5 minutes doubled per expiry in a row, at most 60.
+        const backoff = this.watchtowerBackoff;
+        backoff.consecutiveExpired += 1;
+        const delay = WATCHTOWER_BACKOFF_BASE_MS * (1n << BigInt(Math.min(backoff.consecutiveExpired - 1, 5)));
+        const capped = delay < WATCHTOWER_BACKOFF_MAX_MS ? delay : WATCHTOWER_BACKOFF_MAX_MS;
+        if (now + capped > backoff.retryAfterMs) backoff.retryAfterMs = now + capped;
+    }
+
+    // Drops the pending and signed requests that match, the last applied receipt with them; says whether any went.
+    private dropRequests(matches: (request: WatchtowerRequest) => boolean): boolean {
+        let dropped = false;
+        for (const requests of [this.watchtowerPending, this.watchtowerSigned]) {
+            for (const [requestId, request] of requests) {
+                if (!matches(request)) continue;
+                requests.delete(requestId);
+                if (this.watchtowerLastApplied?.request === request) this.watchtowerLastApplied = null;
+                dropped = true;
+            }
+        }
+        return dropped;
+    }
+
+    private land(closed: ForceClosed, spend: NodeSpend, funded: Transaction): void {
+        const cell = closed.live;
+        if (cell === null) throw new Error("no commitment lock cell is left to spend");
+        const { remainder } = spend.template;
+        closed.live = remainder === null ? null : watchtowerRemainderCell(funded, remainder);
+        this.onchainLog.push({ by: "node", what: spend.unlock, txHash: bytesToHex(computeTxHash(funded)) });
+        this.pruneSpent(cell);
+        this.watchtowerBackoff = { consecutiveExpired: 0, retryAfterMs: 0n };
+    }
+
+    // `prune_spent_signing_requests`: the requests whose input 0 is a spent cell go, the last applied receipt stays.
+    private pruneSpent(cell: WatchtowerCell): void {
+        const spent = (request: WatchtowerRequest): boolean => {
+            const [input] = request.spend.template.transaction.inputs;
+            return input !== undefined && sameOutPoint(input.previousOutput, cell.outPoint);
+        };
+        for (const requests of [this.watchtowerPending, this.watchtowerSigned]) {
+            for (const [requestId, request] of requests) if (spent(request)) requests.delete(requestId);
         }
     }
 
@@ -2767,52 +3175,60 @@ export class InMemoryTenantNode {
             settlementKeyHash: blake160(this.openMaterial().tlcBaseKey),
             offered: "offered",
             preimages: closed.preimages,
+            external: true,
         };
-        const pick = pickWatchtowerUnlock(cell, closed.tlcs, party, closed.medianTimeMs);
+        const isPending = (witness: Uint8Array): boolean =>
+            [...this.watchtowerPending.values()].some(({ spend }) => {
+                const [input] = spend.template.transaction.inputs;
+                const [first] = spend.template.transaction.witnesses;
+                return (
+                    input !== undefined &&
+                    sameOutPoint(input.previousOutput, cell.outPoint) &&
+                    first !== undefined &&
+                    equalBytes(first, witness)
+                );
+            });
+        const pick = pickWatchtowerUnlock(cell, closed.tlcs, party, closed.medianTimeMs, isPending);
         if (pick === null) return null;
-        const context: WatchtowerSpendContext = {
-            cellDeps: closed.settlementCellDeps,
-            sponsorLabel: this.sponsorLabel,
-            payTo: closed.nodeLock,
-            remainderShortfallShannons: 0n,
-        };
+        const template = buildWatchtowerTemplate(cell, pick, party, closed.settlementCellDeps);
         let { purpose } = pick;
         for (const tamper of this.spendTampers) {
-            if (tamper.kind === "destination") context.payTo = tamper.lock;
-            else if (tamper.kind === "remainder") context.remainderShortfallShannons = BigInt(tamper.shannons);
-            else purpose = tamper.purpose;
+            if (tamper.kind === "purpose") purpose = tamper.purpose;
+            else shiftRemainder(template, BigInt(tamper.shannons));
         }
-        const { transaction, next } = buildWatchtowerSpend(cell, pick, party, context);
         return {
-            requestId: encodeHexBytes("requestId", watchtowerRequestId(transaction), HASH256_LENGTH),
             purpose,
-            transaction,
-            // Fiber reads it from the lock args, which every remainder keeps (`watchtower/actor.rs:1348-1349`).
+            template,
+            // Fiber reads it from the lock args, whose first 36 bytes every remainder keeps (`watchtower/actor.rs:1157-1163`,
+            // `:2534-2536`).
             commitmentNumber: readCommitmentLockVersion(cell.output.lock.args),
             tlcEntry: pick.record === null ? null : bytesToHex(pick.record),
             unlock: pick.label,
-            txHash: bytesToHex(computeTxHash(transaction)),
-            next,
         };
     }
 
-    private waitFor(spend: NodeSpend): void {
-        const { requestId, purpose, transaction, commitmentNumber, tlcEntry, unlock, txHash, next } = spend;
-        const remainder =
-            next === null ? null : bytesToHex(moleculeCellOutput(next.output.capacityShannons, next.output.lock, next.output.type));
+    // Fiber draws the id at random (`watchtower/actor.rs:3996-4013`); the double's names the template and the count issued.
+    private issueWatchtower(spend: NodeSpend, now: bigint): void {
+        const { purpose, template, commitmentNumber, tlcEntry, unlock } = spend;
+        const requestId = encodeHexBytes("requestId", watchtowerRequestId(template.transaction, this.watchtowerIssued), HASH256_LENGTH);
+        this.watchtowerIssued += 1;
+        const remainder = template.remainder === null ? null : template.remainder.output;
         const served: TenantNodeWatchtowerServed = {
             requestId,
             purpose,
             commitmentNumber,
             tlcEntry,
             unlock,
-            txHash,
-            remainder,
+            templateHash: bytesToHex(computeTxHash(template.transaction)),
+            remainder:
+                remainder === null ? null : bytesToHex(moleculeCellOutput(remainder.capacityShannons, remainder.lock, remainder.type)),
+            requiredExpirySince: template.requiredExpirySince?.toString() ?? null,
+            payout: null,
             answers: [],
             signature: null,
         };
         this.watchtowerLog.push(served);
-        this.watchtowerPending.set(requestId, { purpose, transaction, served });
+        this.watchtowerPending.set(requestId, { spend, createdAtMs: now, served, funded: null });
     }
 
     private requireForceClosed(): ForceClosed {
@@ -2821,9 +3237,56 @@ export class InMemoryTenantNode {
     }
 }
 
+// What fiber compares to reuse a pending request: the content and the expiry required (`watchtower/actor.rs:3893-3901`).
+function contentKeyOf(spend: NodeSpend): string {
+    const { purpose, template } = spend;
+    const purposeKey = purpose.kind === "settlement" ? "settlement" : `tlc@${purpose.commitmentNumber}`;
+    return `${purposeKey}:${bytesToHex(externalFundingTxHash(template.transaction))}:${template.requiredExpirySince ?? "-"}`;
+}
+
+// Fiber's `same_unlock` (`watchtower/actor.rs:3853-3856`): the same commitment input and the same witness 0.
+function sameUnlock(a: Transaction, b: Transaction): boolean {
+    const [inputA] = a.inputs;
+    const [inputB] = b.inputs;
+    const [witnessA] = a.witnesses;
+    const [witnessB] = b.witnesses;
+    if (inputA === undefined || inputB === undefined || witnessA === undefined || witnessB === undefined) return false;
+    return inputA.since === inputB.since && sameOutPoint(inputA.previousOutput, inputB.previousOutput) && equalBytes(witnessA, witnessB);
+}
+
+function samePurpose(a: WatchtowerKeyPurpose, b: WatchtowerKeyPurpose): boolean {
+    if (a.kind === "settlement" || b.kind === "settlement") return a.kind === b.kind;
+    return a.commitmentNumber === b.commitmentNumber;
+}
+
+function sameOutPoint(a: OutPoint, b: OutPoint): boolean {
+    return a.index === b.index && equalBytes(a.txHash, b.txHash);
+}
+
+function shiftRemainder(template: WatchtowerTemplate, shannons: bigint): void {
+    const { transaction, remainder } = template;
+    const [kept] = transaction.outputs;
+    const payout = transaction.outputs.at(-1);
+    if (remainder === null || kept === undefined || payout === undefined) throw new Error("the template keeps no remainder to shift");
+    const shifted = { ...kept, capacityShannons: kept.capacityShannons - shannons };
+    transaction.outputs = [shifted, { ...payout, capacityShannons: payout.capacityShannons + shannons }];
+    remainder.output = shifted;
+}
+
+function refusalOf(check: () => void): string | null {
+    try {
+        check();
+        return null;
+    } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+    }
+}
+
 function tamperApplies(tamper: TenantNodeTamper, transition: NodeTransition): boolean {
     switch (tamper.kind) {
         case "aggNonce":
+        case "rebind":
+        case "unpublishedNonce":
             return true;
         case "peerSignature":
             return transition === "CompleteReceivedCommitment" || transition === "CompleteReceivedRevokeAndAck";
@@ -2857,12 +3320,12 @@ function keyPurposeWire(purpose: WatchtowerKeyPurpose): OnchainKeyPurposeWire {
     return { type: "Tlc", commitment_number: encodeUintHexNumber("commitmentNumber", purpose.commitmentNumber, MAX_COMMITMENT_NUMBER) };
 }
 
-// `final_tlc_minimum_expiry_delta_or_default` (`fiber-types/src/invoice.rs:799-803`).
+// `final_tlc_minimum_expiry_delta_or_default` (`fiber-types/src/invoice.rs:814-818`).
 function finalExpiryDeltaOf(invoice: Invoice): bigint {
     return findInvoiceAttribute(invoice, "finalHtlcMinimumExpiryDelta")?.milliseconds ?? DEFAULT_FINAL_TLC_EXPIRY_DELTA_MS;
 }
 
-// Fiber's `tlc_expiry_delay` (`channel.rs:6012-6017`), spelled here rather than read from `src`: two thirds of the delay in
+// Fiber's `tlc_expiry_delay` (`channel.rs:6203-6208`), spelled here rather than read from `src`: two thirds of the delay in
 // f64, the epoch's number, index and length in its low 24, next 16 and next 16 bits.
 function fiberTlcExpiryDelayMs(delayEpoch: bigint): bigint {
     const number = Number(delayEpoch & 0xffffffn);
@@ -2873,37 +3336,37 @@ function fiberTlcExpiryDelayMs(delayEpoch: bigint): bigint {
     return BigInt(Math.trunc(((number + index / length) * SIGNING_MILLISECONDS_PER_EPOCH * 2) / 3));
 }
 
-// Fiber's `HashAlgorithm` defaults to ckb-hash (`fiber-types/src/invoice.rs:341-347`).
+// Fiber's `HashAlgorithm` defaults to ckb-hash (`fiber-types/src/invoice.rs:347-353`).
 function hashAlgorithmOfInvoice(invoice: Invoice): TlcHashAlgorithm {
     return findInvoiceAttribute(invoice, "hashAlgorithm")?.algorithm ?? "ckb-hash";
 }
 
-// `is_expired` (`fiber-types/src/invoice.rs:865-878`): never without an expiry.
+// `is_expired` (`fiber-types/src/invoice.rs:880-893`): never without an expiry.
 function isInvoiceExpired(invoice: Invoice, nowMs: bigint): boolean {
     const expiry = findInvoiceAttribute(invoice, "expiryTime");
     return expiry !== undefined && invoice.timestampMs + expiry.seconds * MILLISECONDS_PER_SECOND < nowMs;
 }
 
-// `allow_mpp` (`fiber-types/src/invoice.rs:842-847`).
+// `allow_mpp` (`fiber-types/src/invoice.rs:857-862`).
 function allowsMpp(invoice: Invoice): boolean {
     const [first] = findInvoiceAttribute(invoice, "feature")?.bits ?? [];
     return ((first ?? 0) & BASIC_MPP_FEATURE_MASK) !== 0;
 }
 
-// `calculate_fee_with_base`'s rounding up (`fiber/fee.rs:151-175`).
+// `calculate_fee_with_base`'s rounding up (`fiber/fee.rs:156-180`).
 function ceilDiv(numerator: bigint, denominator: bigint): bigint {
     return (numerator + denominator - 1n) / denominator;
 }
 
-// `estimate_trampoline_fee` (`graph.rs:1759-1783`): each hop's forwarding fee over what it forwards, from the payee back.
+// `estimate_trampoline_fee` (`graph.rs:1721-1745`): each hop's forwarding fee over what it forwards, from the payee back.
 function trampolineFeeOf(finalShannons: bigint, forwardHops: bigint, hopCount: number): bigint {
     let forwarded = finalShannons;
     for (let hop = 0; hop < hopCount; hop++) forwarded += ceilDiv(forwarded * TRAMPOLINE_FEE_RATE, FEE_RATE_DENOMINATOR) * forwardHops;
     return forwarded - finalShannons;
 }
 
-// The first hop's expiry from now: the payee's final delta, or the forward delta of the trampoline segments (`graph.rs:1785-1820`);
-// fiber's random privacy delta on top is left out (`graph.rs:2189-2200`).
+// The first hop's expiry from now: the payee's final delta, or the forward delta of the trampoline segments (`graph.rs:1747-1782`);
+// fiber's random privacy delta on top is left out (`graph.rs:2151-2162`).
 function firstHopExpiryDeltaMs(data: PaymentData): bigint {
     if (data.trampolineHops === null) return data.finalExpiryDeltaMs;
     const base = data.finalExpiryDeltaMs > MIN_TLC_EXPIRY_DELTA_MS ? data.finalExpiryDeltaMs : MIN_TLC_EXPIRY_DELTA_MS;
@@ -2912,7 +3375,7 @@ function firstHopExpiryDeltaMs(data: PaymentData): bigint {
 }
 
 // A direct route to the LSP pays no fee; under trampoline, the fee is what the first hop carries past the amount
-// (`fiber-types/src/payment.rs:994-1006`).
+// (`fiber-types/src/payment.rs:1084-1096`).
 function paymentWire(payment: NodePayment): NodePaymentWire {
     const { sentShannons } = payment;
     const fee = sentShannons === null || !payment.trampoline ? 0n : sentShannons - payment.amountShannons;
@@ -2928,9 +3391,19 @@ function paymentWire(payment: NodePayment): NodePaymentWire {
     };
 }
 
+// `TenantId::from_root_signer_pubkey` (`fiber-types/src/hosted_lsp.rs:48-52`).
+function tenantIdOf(tenant: RegisteredTenant): string {
+    return bytesToHex(blake2bHashWithSalt(tenant.rootSignerPubkey, TENANT_ID_SALT));
+}
+
 // `Hash256`'s display and debug forms alike (`fiber-types/src/primitives.rs:358-369`).
 function hash256Of(bareHex: string): string {
     return `Hash256(0x${bareHex})`;
+}
+
+// `PaymentSessionKey`'s debug form for an ordinary payment (`fiber-types/src/payment.rs:51-60`).
+function sessionKeyOf(bareHex: string): string {
+    return `PaymentSessionKey { payment_hash: ${hash256Of(bareHex)}, upstream_tlc_key: None }`;
 }
 
 function slotKey(slot: NodeSlot): string {
@@ -2979,15 +3452,43 @@ function readSubmission(at: (name: keyof SubmitChannelSignatureParamsWire & stri
     };
 }
 
-// Each member optional, as fiber's own type has them, so a missing one gets fiber's refusal rather than a parse error.
+// As fiber's own type has the members (`fiber-json-types/src/channel.rs:956-979`): the lists default to empty, each nonce is a
+// `Vec<u8>` of any length the conversion refuses, the legacy ones optional.
 function readNextMaterial(field: WireField): NextMaterial {
-    const at = readObject<NextChannelSignerMaterialWire>(field);
+    const at = readObject<NodeNextMaterialWire>(field);
+    const readPoint = (member: WireField): Uint8Array => decodeBareHexBytes(member, COMPRESSED_POINT_LENGTH);
     return {
-        point: readOption(at("next_commitment_point"), (member) => decodeBareHexBytes(member, COMPRESSED_POINT_LENGTH)),
-        // `Option<SliceHex>` over a `Vec<u8>` (`fiber-json-types/src/channel.rs:906-913`): any length reads, the submit refuses.
-        commitmentNonce: readOption(at("next_commitment_nonce"), decodeAnyHexBytes),
-        revocationNonce: readOption(at("next_revocation_nonce"), decodeAnyHexBytes),
+        v2Nonces: readOption(at("v2_nonces"), (member) => readArray(member).map(decodeAnyHexBytes)) ?? [],
+        commitmentPoints:
+            readOption(at("commitment_points"), (member) =>
+                readArray(member).map((pair): [number, Uint8Array] => {
+                    const [number, point] = readPair(pair);
+                    return [Number(decodeUintHex(number, UINT64_MAX)), readPoint(point)];
+                }),
+            ) ?? [],
+        legacy: [
+            readOption(at("next_commitment_point"), readPoint),
+            readOption(at("next_commitment_nonce"), decodeAnyHexBytes),
+            readOption(at("next_revocation_nonce"), decodeAnyHexBytes),
+        ],
     };
+}
+
+// `try_into_next_channel_signer_material` (`rpc/channel.rs:1271-1314`): the batch sizes, then each nonce, the legacy last.
+function materialConversionRefusal(material: NextMaterial): string | null {
+    if (material.v2Nonces.length > RPC_MAX_V2_NONCE_BATCH) {
+        return `v2_nonces batch size ${material.v2Nonces.length} exceeds maximum (${RPC_MAX_V2_NONCE_BATCH})`;
+    }
+    if (material.commitmentPoints.length > RPC_MAX_V2_COMMITMENT_POINT_BATCH) {
+        return `commitment_points batch size ${material.commitmentPoints.length} exceeds maximum (${RPC_MAX_V2_COMMITMENT_POINT_BATCH})`;
+    }
+    const [, ...legacyNonces] = material.legacy;
+    for (const nonce of [...material.v2Nonces, ...legacyNonces]) {
+        if (nonce !== null && nonce.length !== PUBLIC_NONCE_LENGTH) {
+            return `error decoding musig2::nonces::PubNonce: unexpected length ${nonce.length}`;
+        }
+    }
+    return null;
 }
 
 function readOpenRequest(at: (name: keyof OpenTenantChannelParamsWire & string) => WireField): OpenRequest {
@@ -3011,6 +3512,8 @@ function readOpenMaterial(field: WireField): ChannelOpenSignerMaterial {
     const readPoint = (member: WireField): Uint8Array => decodeBareHexBytes(member, COMPRESSED_POINT_LENGTH);
     const readNonce = (member: WireField): Uint8Array => decodeHexBytes(member, PUBLIC_NONCE_LENGTH);
     return {
+        // `Vec<SliceHex>` of any length (`fiber-json-types/src/channel.rs`); the SDK sends 66 bytes each.
+        v2Nonces: readArray(at("v2_nonces")).map(readNonce),
         fundingPubkey: readPoint(keys("funding_pubkey")),
         tlcBaseKey: readPoint(keys("tlc_base_key")),
         firstCommitmentPoint: readPoint(at("first_commitment_point")),
@@ -3066,7 +3569,7 @@ function readOption<Value>(field: WireField, read: (field: WireField) => Value):
 }
 
 // Serde writes a struct's members in declaration order, so two requests compare alike whatever order their JSON members came in.
-// Fiber's conversion reads absent, null and empty `funding_lock_script_cell_deps` as one empty list (`rpc/channel.rs:1102-1108`).
+// Fiber's conversion reads absent, null and empty `funding_lock_script_cell_deps` as one empty list (`rpc/channel.rs:1364-1370`).
 function openCommandOf(params: unknown): unknown {
     if (typeof params !== "object" || params === null) return params;
     return Object.fromEntries(
@@ -3084,11 +3587,18 @@ function canonicalJson(value: unknown): string {
     );
 }
 
-// Fiber compares receipts whole: the request id, the partial signature and the material.
+// Fiber compares receipts whole: the request id, the partial signature and the material, legacy members included
+// (`fiber/channel.rs:13459-13463`).
 function receiptOf(submission: Submission): string {
     const material = submission.nextMaterial;
     const hex = (bytes: Uint8Array | null): string => (bytes === null ? "-" : bytesToHex(bytes));
     const parts = [submission.requestId, bytesToHex(submission.partialSignature)];
-    if (material !== null) parts.push(hex(material.point), hex(material.commitmentNonce), hex(material.revocationNonce));
+    if (material !== null) {
+        parts.push(
+            material.v2Nonces.map(hex).join(","),
+            material.commitmentPoints.map(([number, point]) => `${number}=${hex(point)}`).join(","),
+            ...material.legacy.map(hex),
+        );
+    }
     return parts.join(":");
 }

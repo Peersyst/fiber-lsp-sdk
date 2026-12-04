@@ -1,13 +1,19 @@
-import type { Script, ScriptTemplate, SignerErrorCode } from "../common";
-import type { NonceContext } from "../derivation";
-import type { PolicyEngine, PolicyView, SignOperation, SignSession, SignSlot, SignSlotRef, WatchtowerKeyPurpose } from "../policy";
-import type { ChannelSigningTransition } from "../protocol";
+import type { Script, ScriptTemplate, SignerErrorCode, Transaction } from "../common";
+import type { PolicyEngine, PolicyView, SignOperation, SignSession, WatchtowerKeyPurpose } from "../policy";
+import type { ChannelNonceSlot, ChannelSigningTransition, WatchtowerBackoff } from "../protocol";
 import type { ChannelOpenSignerMaterial, NextChannelSignerMaterial } from "../rpc";
+import type { IRandomBytes } from "./interfaces";
 import type { SIGNING_KEY_ORDERS } from "./signer.constants";
 
 export type PartialSignRequest = SignSession & {
-    commitmentNumber: number;
-    context: NonceContext;
+    /**
+     * What the pool keeps of the nonce, which regenerates it with the funding key.
+     */
+    nonceSeed: Uint8Array;
+    /**
+     * The nonce the request names, which the seed must regenerate.
+     */
+    publicNonce: Uint8Array;
 };
 
 export type CosignSession = SignSession & {
@@ -21,6 +27,7 @@ export type SignerDispatchOptions = {
     fundingLockCellDepsCount: number;
     millisecondsPerEpoch: number;
     policy: PolicyEngine;
+    randomBytes: IRandomBytes;
 };
 
 export type SigningNetwork = Pick<SignerDispatchOptions, "commitmentLock" | "fundingLockCellDepsCount" | "millisecondsPerEpoch">;
@@ -31,11 +38,6 @@ export type PreparedSignOperation = {
     operation: SignOperation;
     commitmentNumber: number | null;
     view: PolicyView | null;
-};
-
-export type SigningWarning = {
-    kind: "nonce-reused";
-    slot: SignSlot;
 };
 
 export type SignerRefusal = {
@@ -49,7 +51,7 @@ export type DispatchOutcome =
           kind: "signed";
           requestId: Uint8Array;
           transition: ChannelSigningTransition;
-          slot: SignSlotRef;
+          slot: ChannelNonceSlot;
           /**
            * The commitment's version or the revoked number; `null` for a close.
            */
@@ -59,9 +61,11 @@ export type DispatchOutcome =
            */
           view: PolicyView | null;
           partialSignature: Uint8Array;
+          /**
+           * On a repeat, the material the first answer carried, byte for byte.
+           */
           nextMaterial: NextChannelSignerMaterial | null;
-          status: "fresh" | "already-signed" | "reused";
-          warnings: SigningWarning[];
+          status: "fresh" | "already-signed";
           /**
            * Fiber's `pending_tlc_signature_deadline`, an upper bound (fiber also counts TLCs not confirmed removed); `null`
            * without a TLC, a pinned delay or readable pins.
@@ -82,6 +86,7 @@ export type DispatchOutcome =
 
 export type WatchtowerDispatchOutcome =
     | { kind: "idle" }
+    | WatchtowerBackoff
     | {
           kind: "signed";
           requestId: Uint8Array;
@@ -90,6 +95,11 @@ export type WatchtowerDispatchOutcome =
            * Recoverable ECDSA, 65 bytes, the recovery id last.
            */
           signature: Uint8Array;
+          /**
+           * The template as the device funded it, the unlock's signature still 65 zero bytes: what the signature covers and
+           * `submit_watchtower_signature` takes, byte for byte on a repeat.
+           */
+          transaction: Transaction;
           /**
            * False when the record keeps another signed spend of the same unlock, so there is nothing to mark applied.
            */

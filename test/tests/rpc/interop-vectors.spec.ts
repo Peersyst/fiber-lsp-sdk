@@ -1,5 +1,5 @@
 import { writeFileSync } from "node:fs";
-import { UINT128_MAX, UINT64_MAX } from "../../../src/common";
+import { CHANNEL_FEATURES_V2, UINT128_MAX, UINT64_MAX } from "../../../src/common";
 import { INVOICE_CURRENCIES } from "../../../src/invoice";
 import type { RpcMethod, RpcParamsWire } from "../../../src/rpc";
 import {
@@ -41,7 +41,7 @@ describe("rpc interop vectors", () => {
     const openResults = vectors.methods.open_channel_with_external_funding.results;
 
     it("declares the fiber release and the jsonrpsee version they were generated with", () => {
-        expect(vectors.fiber_ref).toBe("d8dd6d28");
+        expect(vectors.fiber_ref).toBe("b6f722f5");
         expect(vectors.jsonrpsee_version).toBe("0.25.1");
     });
 
@@ -128,6 +128,10 @@ describe("rpc interop vectors", () => {
             const pending = caseOf(vectors.methods.list_channels.results, "only pending openings").values.channels;
             expect(pending.some((channel) => channel.failure_detail !== null && channel.channel_outpoint === null)).toBe(true);
             expect(caseOf(vectors.methods.list_channels.results, "no channels").values.channels).toEqual([]);
+        });
+
+        it("write every channel with fiber's one feature set, V2", () => {
+            expect(new Set(channels.map((channel) => BigInt(channel.channel_features)))).toEqual(new Set([BigInt(CHANNEL_FEATURES_V2)]));
         });
 
         it("cover a UDT channel, a settled close, pending TLCs and the largest balance", () => {
@@ -240,10 +244,22 @@ describe("rpc interop vectors", () => {
             );
         });
 
-        it("cover a submit with and without next material", () => {
+        it("cover a submit without next material, and with it with and without commitment points", () => {
             const materials = vectors.methods.submit_channel_signature.params.map((entry) => entry.values.next_material);
             expect(materials.some((material) => material === null)).toBe(true);
-            expect(materials.some((material) => material !== null)).toBe(true);
+            expect(materials.some((material) => material !== null && material.commitment_points.length > 0)).toBe(true);
+            expect(materials.some((material) => material !== null && material.commitment_points.length === 0)).toBe(true);
+        });
+
+        it("cover the tenant's open and the next material with more than one fresh nonce", () => {
+            const pools = [
+                ...openParams.map((entry) => entry.external_channel_signer.v2_nonces),
+                ...vectors.methods.submit_channel_signature.params.flatMap((entry) =>
+                    entry.values.next_material === null ? [] : [entry.values.next_material.v2_nonces],
+                ),
+            ];
+            expect(pools.every((nonces) => nonces.length > 0)).toBe(true);
+            expect(pools.some((nonces) => nonces.length > 1)).toBe(true);
         });
 
         it.each(["get_channel_signing_status", "get_watchtower_signing_status"] as const)(
@@ -255,11 +271,30 @@ describe("rpc interop vectors", () => {
             },
         );
 
-        it("cover SignatureRequired on get_watchtower_signing_status under both key purposes", () => {
-            const purposes = vectors.methods.get_watchtower_signing_status.results.flatMap((entry) =>
-                entry.values.status === "SignatureRequired" ? [entry.values.key_purpose.name] : [],
+        it("cover every status of get_watchtower_signing_status", () => {
+            const statuses = vectors.methods.get_watchtower_signing_status.results.map((entry) => entry.values.status);
+            expect(new Set(statuses)).toEqual(new Set(["NoSignatureRequired", "ExternalFundingRequired", "Backoff"]));
+        });
+
+        it("cover ExternalFundingRequired under both key purposes, with and without the since its funding must carry", () => {
+            const requests = vectors.methods.get_watchtower_signing_status.results.flatMap((entry) =>
+                entry.values.status === "ExternalFundingRequired" ? [{ values: entry.values, json: entry.json }] : [],
             );
-            expect(new Set(purposes)).toEqual(new Set(["Settlement", "Tlc"]));
+            expect(new Set(requests.map((entry) => entry.values.key_purpose.name))).toEqual(new Set(["Settlement", "Tlc"]));
+            expect(requests.some((entry) => entry.values.required_expiry_since !== null)).toBe(true);
+            // Fiber leaves the since out of the JSON when there is none.
+            const bare = requests.filter((entry) => entry.values.required_expiry_since === null);
+            expect(bare).not.toHaveLength(0);
+            for (const entry of bare) expect((entry.json as { status: unknown }).status).not.toHaveProperty("required_expiry_since");
+            expect(requests.some((entry) => BigInt(entry.values.expires_at_ms) === UINT64_MAX)).toBe(true);
+        });
+
+        it("cover a Backoff at the largest delay and count", () => {
+            const backoffs = vectors.methods.get_watchtower_signing_status.results.flatMap((entry) =>
+                entry.values.status === "Backoff" ? [entry.values] : [],
+            );
+            expect(backoffs.some((entry) => BigInt(entry.retry_after_ms) === UINT64_MAX)).toBe(true);
+            expect(backoffs.some((entry) => BigInt(entry.consecutive_expired_requests) === 2n ** 32n - 1n)).toBe(true);
         });
 
         it.each(["submit_channel_signature", "submit_watchtower_signature"] as const)(
@@ -270,9 +305,19 @@ describe("rpc interop vectors", () => {
             },
         );
 
-        it("cover a registration signed at the largest timestamp", () => {
+        it("cover a registration signed at the largest timestamp, and a token expiring at it", () => {
             const signedAt = vectors.methods.lsp_register_tenant.params.map((entry) => BigInt(entry.values.signed_at));
             expect(signedAt).toContain(UINT64_MAX);
+            const expiries = vectors.methods.lsp_register_tenant.results.map((entry) => BigInt(entry.values.expires_at_ms));
+            expect(expiries).toContain(UINT64_MAX);
+        });
+
+        it("cover a revocation of the registered tenant, its id written bare, and the largest token epoch", () => {
+            const revoke = vectors.methods.lsp_revoke_tenant_tokens;
+            const ids = new Set(tenants.map((tenant) => tenant.tenant_id));
+            for (const entry of revoke.params) expect(ids.has(entry.values.tenant_id)).toBe(true);
+            for (const entry of [...revoke.params, ...revoke.results]) expect(entry.values.tenant_id).toMatch(/^[0-9a-f]{64}$/);
+            expect(revoke.results.some((entry) => BigInt(entry.values.token_epoch) === UINT64_MAX)).toBe(true);
         });
 
         it("cover both runtime statuses, a tenant without a root signer or a channel and one with both", () => {

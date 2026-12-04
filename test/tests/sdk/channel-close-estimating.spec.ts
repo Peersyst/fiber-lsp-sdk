@@ -62,6 +62,7 @@ const READY_CHANNEL = {
     channel_id: CHANNEL_ID,
     is_public: false,
     is_acceptor: false,
+    channel_features: "0x1",
     is_one_way: false,
     channel_outpoint: `0x${FUNDING_TX_HASH}00000000`,
     pubkey: "02c91d295563aa25d500374244b0428ed9d7978740d8dae8e466b8a16c15945b37",
@@ -90,13 +91,12 @@ function harness(network: SdkNetworkConfig = SDK_NETWORK_PRESETS.testnet): Harne
     return { storage, store, node, context: { network, store, rpc: new FiberRpcClient({ url: URL, fetch: node.fetch }) } };
 }
 
-async function opened(network?: SdkNetworkConfig, terms: PolicyChannelTerms = TERMS, layout = "fullPaymentHash"): Promise<Harness> {
+async function opened(network?: SdkNetworkConfig, terms: PolicyChannelTerms = TERMS): Promise<Harness> {
     const h = harness(network);
     const policy = new PolicyEngine(h.store);
     await policy.registerChannel(CHANNEL_ID, INDEX, AMOUNT, USER_LOCK);
     await policy.pinChannelTerms(CHANNEL_ID, terms);
     await policy.pinFundingCell(CHANNEL_ID, { txHash: hexToBytes(FUNDING_TX_HASH), index: 0 }, "100500000000");
-    editPins(h, (pins) => ({ ...pins, lockLayout: layout }));
     h.storage.ops.splice(0);
     return h;
 }
@@ -205,12 +205,13 @@ describe("estimateSdkChannelClose", () => {
     });
 
     describe("what the close returns", () => {
-        it("adds the reserve under the layout the first commitment pinned: 99 CKB under legacy", async () => {
-            const h = await opened(undefined, TERMS, "legacy");
+        it("adds the reserve the registration pinned, as the record holds it: 101 CKB", async () => {
+            const h = await opened();
+            editPins(h, (pins) => ({ ...pins, localReservedCkbShannons: "10100000000" }));
             h.node.result(listed({}));
             await expect(estimateSdkChannelClose(h.context, CHANNEL_ID)).resolves.toStrictEqual({
                 feeShannons: "528",
-                returnedShannons: "71899999472",
+                returnedShannons: "72099999472",
             });
         });
 
@@ -269,7 +270,6 @@ describe("estimateSdkChannelClose", () => {
             await policy.registerChannel(OLDER_ID, INDEX, AMOUNT, USER_LOCK);
             await policy.registerChannel(CHANNEL_ID, INDEX, AMOUNT, USER_LOCK);
             await policy.pinChannelTerms(CHANNEL_ID, TERMS);
-            editPins(h, (pins) => ({ ...pins, lockLayout: "fullPaymentHash" }));
             h.node.result({ channels: [{ ...READY_CHANNEL, channel_id: OLDER_ID, local_balance: "0x0" }, READY_CHANNEL] });
             await expect(estimateSdkChannelClose(h.context, OLDER_ID)).resolves.toStrictEqual({
                 feeShannons: "528",
@@ -318,16 +318,6 @@ describe("estimateSdkChannelClose", () => {
             expect(h.node.calls()).toEqual([]);
         });
 
-        it("refuses a ready channel without its lockLayout pin, which the device's first signed commitment writes", async () => {
-            const h = await opened();
-            editPins(h, (pins) => withoutPin(pins, "lockLayout"));
-            h.node.result(listed({}));
-            const error = await rejection(estimateSdkChannelClose(h.context, CHANNEL_ID));
-            expect(error).toEqual(new TypeError(`channel ${CHANNEL_ID} pins no lockLayout to read its reserve under`));
-            expect(error).toBeInstanceOf(TypeError);
-            expect(h.node.calls()).toEqual([LIST_CALL]);
-        });
-
         it.each<[string, string]>([
             ["remoteCloseScript", "remoteCloseScript must be exactly as long as its size says"],
             ["localCloseScript", "localCloseScript must be exactly as long as its size says"],
@@ -372,7 +362,7 @@ describe("estimateSdkChannelClose", () => {
         it.each<[string, unknown]>([
             ["NegotiatingFunding", { state_name: "NegotiatingFunding", state_flags: "AWAITING_EXTERNAL_FUNDING" }],
             ["CollaboratingFundingTx", { state_name: "CollaboratingFundingTx", state_flags: "OUR_TX_COMPLETE_SENT" }],
-            ["SigningCommitment", { state_name: "SigningCommitment", state_flags: "THEIR_COMMITMENT_SIGNED_SENT" }],
+            ["SigningCommitment", { state_name: "SigningCommitment", state_flags: "THEIR_COMMITMENT_SIGNED_SENT|COMMITMENT_SIGNED_SENT" }],
             ["AwaitingTxSignatures", { state_name: "AwaitingTxSignatures", state_flags: "THEIR_TX_SIGNATURES_SENT" }],
             ["AwaitingChannelReady", { state_name: "AwaitingChannelReady", state_flags: "OUR_CHANNEL_READY" }],
             ["ShuttingDown", { state_name: "ShuttingDown", state_flags: "OUR_SHUTDOWN_SENT" }],
@@ -384,9 +374,8 @@ describe("estimateSdkChannelClose", () => {
             expectSdkError(await rejection(estimateSdkChannelClose(h.context, CHANNEL_ID)), notReady(name));
         });
 
-        it("refuses a channel that is not ready before reading its reserve, which a channel still opening may not have", async () => {
+        it("refuses a channel still opening as channel_not_ready", async () => {
             const h = await opened();
-            editPins(h, (pins) => withoutPin(pins, "lockLayout"));
             h.node.result(listed({ state: { state_name: "NegotiatingFunding", state_flags: "AWAITING_EXTERNAL_FUNDING" } }));
             expectSdkError(await rejection(estimateSdkChannelClose(h.context, CHANNEL_ID)), notReady("NegotiatingFunding"));
         });

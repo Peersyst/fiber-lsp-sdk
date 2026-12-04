@@ -11,6 +11,7 @@ export * from "./channel-step";
 export * from "./device-channels";
 export * from "./fee-estimating";
 export * from "./fiber-lsp-sdk";
+export * from "./initial-commitments";
 export * from "./invoice-cancelling";
 export * from "./invoice-creation";
 export * from "./invoice-step";

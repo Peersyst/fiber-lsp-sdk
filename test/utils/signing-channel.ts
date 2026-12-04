@@ -3,19 +3,17 @@ import type { ScriptTemplate } from "../../src/common";
 import { SCRIPT_HASH_TYPES, TLC_DIRECTIONS, TLC_HASH_ALGORITHMS } from "../../src/common";
 import type { FiberChannelKeys } from "../../src/derivation";
 import { deriveChannelKeys, deriveChannelSeed } from "../../src/derivation";
-import type { ChannelPolicyRecord, PolicyEngineOptions, PolicyView, PolicyViewTlc } from "../../src/policy";
+import type { ChannelPolicyRecord, PolicyEngineOptions, PolicyView, PolicyViewTlc, SignedCommitmentRecord } from "../../src/policy";
 import { PolicyEngine, SignerStore } from "../../src/policy";
 import type { SdkEvent } from "../../src/sdk";
 import { SignerDispatch } from "../../src/signer";
-import type { WireField } from "../../src/wire";
 import { InMemorySignerStorage } from "../mocks/policy";
 import type { SentCall } from "../mocks/rpc";
-import { toLockLayout, toScript } from "./digest-inputs";
+import { RandomBytesMock } from "../mocks/signer";
+import { toScript } from "./digest-inputs";
 import { asBoolean, asRecord, asString } from "./json-shape";
-import { resignPeerHalf } from "./peer-musig";
 import type { SigningCaseVector, SigningVectors } from "./signing-vectors";
-import { signingCaseOf, signingStatusField, watchtowerSignedCommitmentOf } from "./signing-vectors";
-import { withField } from "./with-field";
+import { signingCaseOf, watchtowerSignedCommitmentOf } from "./signing-vectors";
 
 // The view a revocation's replacement belongs to: the device's own commitment when it sends one, the peer's when it receives.
 const REPLACEMENT_VIEWS = { SendRevokeAndAck: "local", CompleteReceivedRevokeAndAck: "remote" } as const;
@@ -34,6 +32,8 @@ export const SIGNING_DEBUG_DEADLINE_MS = 1_760_576_398_667;
 
 export type SigningChannel = {
     dispatch: SignerDispatch;
+    // Scripted with the seeds of the case's next material, so the answer publishes the nonces the vectors expect.
+    random: RandomBytesMock;
     policy: PolicyEngine;
     store: SignerStore;
     storage: InMemorySignerStorage;
@@ -60,12 +60,11 @@ export function signingCommitmentLock(vectors: SigningVectors): ScriptTemplate {
 }
 
 export function signingViewTlcs(vectors: SigningVectors): PolicyViewTlc[] {
-    const fullHash = toLockLayout(vectors.channel.lock_layout) === "fullPaymentHash";
     return vectors.channel.tlcs.map((tlc) => ({
         direction: oneOf(tlc.direction, "tlc.direction", TLC_DIRECTIONS),
         hashAlgorithm: oneOf(tlc.hash_algorithm, "tlc.hash_algorithm", TLC_HASH_ALGORITHMS),
         boundPaymentHash: tlc.payment_hash.slice(0, 40),
-        fullPaymentHash: fullHash ? tlc.payment_hash : null,
+        fullPaymentHash: tlc.payment_hash,
         amountShannons: tlc.amount,
         expirySeconds: (BigInt(tlc.expiry_ms) / 1000n).toString(),
     }));
@@ -80,12 +79,14 @@ export async function openSigningChannel(
     const { channel, device } = vectors;
     const store = new SignerStore(storage);
     const policy = new PolicyEngine(store, options);
+    const random = new RandomBytesMock().script(...(kase.expected.next_material?.v2_nonces ?? []).map(({ seed }) => hexToBytes(seed)));
     const dispatch = new SignerDispatch({
         masterSeed: hexToBytes(device.master_seed),
         commitmentLock: signingCommitmentLock(vectors),
         fundingLockCellDepsCount: channel.funding_lock_cell_deps_count,
         millisecondsPerEpoch: SIGNING_MILLISECONDS_PER_EPOCH,
         policy,
+        randomBytes: random.randomBytes,
     });
     const channelId = kase.result.channel_id;
     const funded = (BigInt(channel.to_local) + BigInt(channel.local_reserved)).toString();
@@ -99,23 +100,24 @@ export async function openSigningChannel(
         remoteTlcBasePubkey: hexToBytes(vectors.peer.tlc_base_pubkey),
         commitmentDelayEpoch: BigInt(channel.delay_epoch),
     });
-    // Every value from the vectors. Before a commitment: its lane one below the slot, its view already at the case's balance
-    // and TLCs, so the balance rule judges no change. Before a revocation: its replacement as its view's last commitment.
+    // Every value from the vectors. The binding's nonce in the pool, published at the opening. Before a commitment: its view's
+    // last commitment one version below, and its view already at the case's balance and TLCs, so the balance rule judges no
+    // change. Before a revocation: its replacement as its view's last commitment.
     await store.updateChannelRecord(device.channel_index, (current) => withCaseState(vectors, kase, required(current)));
-    return { dispatch, policy, store, storage, channelId, channelIndex: device.channel_index, keys: signingDeviceKeys(vectors) };
+    return { dispatch, random, policy, store, storage, channelId, channelIndex: device.channel_index, keys: signingDeviceKeys(vectors) };
 }
 
 export function signingRequestIdOf(kase: SigningCaseVector): string {
     return asString(kase.result.status.request_id, "status.request_id");
 }
 
-export function signedEventOf(vectors: SigningVectors, kase: SigningCaseVector, outcome: "signed" | "warning" = "signed"): SdkEvent {
+export function signedEventOf(vectors: SigningVectors, kase: SigningCaseVector): SdkEvent {
     return {
         type: "SIGNING",
         channelId: vectors.channel.channel_id,
         requestId: signingRequestIdOf(kase),
         transition: kase.transition,
-        outcome,
+        outcome: "signed",
     };
 }
 
@@ -134,9 +136,11 @@ export function signatureSubmissionCall(vectors: SigningVectors, kase: SigningCa
             ? {}
             : {
                   next_material: {
-                      next_commitment_point: material.next_commitment_point,
-                      next_commitment_nonce: `0x${material.next_commitment_nonce}`,
-                      next_revocation_nonce: `0x${material.next_revocation_nonce}`,
+                      v2_nonces: material.v2_nonces.map(({ public_nonce: publicNonce }) => `0x${publicNonce}`),
+                      commitment_points: material.commitment_points.map(({ commitment_number: number, point }) => [
+                          `0x${number.toString(16)}`,
+                          point,
+                      ]),
                   },
               }),
     };
@@ -155,51 +159,24 @@ export async function openWatchtowerChannel(
     return channel;
 }
 
-// Fiber's open lands both commitment transitions on one slot: the received commitment, moved onto the sent one's slot.
-export function secondSessionStatus(vectors: SigningVectors): WireField {
-    const status = signingStatusField(signingCaseOf(vectors, "CompleteReceivedCommitment"));
-    return resignPeerHalf(
-        { ...status, value: withField(status.value, "content.slot.commitment_number", "0x4") },
-        signingDeviceKeys(vectors),
-        signingPeerKeys(vectors).fundingKey,
-        0x71,
-    );
-}
-
-// Moves the local view to the received commitment's balance and TLCs, so the second session's balance rule sees no change.
-export async function stageSecondSession(vectors: SigningVectors, channel: SigningChannel): Promise<void> {
-    const settlement = asRecord(signingCaseOf(vectors, "CompleteReceivedCommitment").result.status.settlement, "status.settlement");
-    const localAmount = asString(settlement.local_amount, "settlement.local_amount");
-    await channel.store.updateChannelRecord(channel.channelIndex, (current) => {
-        const record = required(current);
-        const local = {
-            exposureShannons: BigInt(localAmount).toString(),
-            tlcs: signingViewTlcs(vectors),
-            chargedShannons: {},
-            creditedShannons: {},
-        };
-        return { ...record, views: { ...record.views, local } };
-    });
-}
-
 function withCaseState(vectors: SigningVectors, kase: SigningCaseVector, record: ChannelPolicyRecord): ChannelPolicyRecord {
-    const pins = { ...record.pins, lockLayout: toLockLayout(vectors.channel.lock_layout) };
+    const nonce = { publicNonce: kase.expected.public_nonce, seed: kase.expected.nonce_seed, boundContent: null, publishedWith: null };
+    const pooled = { ...record, nonces: [...record.nonces, nonce] };
     const status = asRecord(kase.result.status, "status");
     const slot = asRecord(asRecord(status.content, "status.content").slot, "status.content.slot");
     const slotNumber = Number(asString(slot.commitment_number, "slot.commitment_number"));
     if (kase.transition === "SendRevokeAndAck" || kase.transition === "CompleteReceivedRevokeAndAck") {
         const view = REPLACEMENT_VIEWS[kase.transition];
-        return { ...record, pins, commitmentHashes: { [view]: replacementOf(vectors, view, slotNumber) } };
+        return { ...pooled, commitmentHashes: { [view]: lastCommitmentOf(vectors, view, slotNumber) } };
     }
-    if (kase.transition !== "SendCommitmentSigned" && kase.transition !== "CompleteReceivedCommitment") return { ...record, pins };
+    if (kase.transition !== "SendCommitmentSigned" && kase.transition !== "CompleteReceivedCommitment") return pooled;
     const settlement = asRecord(status.settlement, "status.settlement");
     const view = asBoolean(settlement.for_remote, "settlement.for_remote") ? "remote" : "local";
     return {
-        ...record,
-        pins,
-        lastSignedCommitmentNumbers: { "COMMITMENT:local": slotNumber - 1 },
+        ...pooled,
+        commitmentHashes: { [view]: lastCommitmentOf(vectors, view, slotNumber - 1) },
         views: {
-            ...record.views,
+            ...pooled.views,
             [view]: {
                 exposureShannons: BigInt(asString(settlement.local_amount, "settlement.local_amount")).toString(),
                 tlcs: signingViewTlcs(vectors),
@@ -210,12 +187,12 @@ function withCaseState(vectors: SigningVectors, kase: SigningCaseVector, record:
     };
 }
 
-function replacementOf(vectors: SigningVectors, view: PolicyView, slotNumber: number): { commitmentNumber: number; txHash: string } {
-    // Hashed as the vectors' commitment of the view: the remote one is the replacement itself, the local one a version
-    // below, a hash the revocation rule never reads.
+function lastCommitmentOf(vectors: SigningVectors, view: PolicyView, version: number): SignedCommitmentRecord {
+    // Hashed as the vectors' commitment of the view, a hash the revocation rule reads only of the remote replacement, which
+    // is that commitment itself. Its cell is the watchtower's of the view, which no signing rule reads.
     const commitment = vectors.cases.find((candidate) => candidate.transition === COMMITMENT_TRANSITIONS[view]);
     if (commitment === undefined) throw new Error(`the vectors carry no ${COMMITMENT_TRANSITIONS[view]} case`);
-    return { commitmentNumber: slotNumber, txHash: commitment.expected.message };
+    return { ...watchtowerSignedCommitmentOf(vectors, view === "remote"), commitmentNumber: version, txHash: commitment.expected.message };
 }
 
 function oneOf<Value extends string>(value: string, path: string, values: readonly Value[]): Value {

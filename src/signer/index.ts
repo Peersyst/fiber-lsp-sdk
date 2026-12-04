@@ -1,3 +1,4 @@
+export * from "./interfaces";
 export * from "./hold-invoice-preimages";
 export * from "./musig2-engine";
 export * from "./onchain-signature";

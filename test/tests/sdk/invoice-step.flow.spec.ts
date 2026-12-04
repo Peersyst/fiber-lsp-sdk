@@ -14,7 +14,17 @@ import { flush } from "../../utils/flush";
 import { asRecord } from "../../utils/json-shape";
 import { rejection } from "../../utils/rejection";
 import { loadSigningVectors } from "../../utils/signing-vectors";
-import { CHANNEL, FUNDED, LSP_PUBKEY, TENANT_NODE_URL, post, tenantNode, tick } from "../../utils/tenant-flow";
+import {
+    CHANNEL,
+    FUNDED,
+    LSP_PUBKEY,
+    TENANT_NODE_URL,
+    post,
+    settleOpening,
+    signFundingInputs,
+    tenantNode,
+    tick,
+} from "../../utils/tenant-flow";
 import type { InMemoryTenantNode, TenantNodeInvoiceTamper, TenantNodeReceivedPayment } from "../../utils/tenant-node";
 
 const vectors = loadSigningVectors();
@@ -84,22 +94,22 @@ const ADD_ROUND = [
 const REMOVE_ROUND = [
     "SendCommitmentSigned Commitment@3 Applied",
     "CompleteReceivedRevokeAndAck Revocation@3 Applied",
-    "CompleteReceivedCommitment Commitment@4 Applied",
+    "CompleteReceivedCommitment Commitment@3 Applied",
     "SendRevokeAndAck Revocation@3 Applied",
 ];
 
 const ADD_SIGNINGS = [
     "SIGNING CompleteReceivedCommitment signed",
     "SIGNING SendRevokeAndAck signed",
-    "SIGNING SendCommitmentSigned warning",
-    "SIGNING CompleteReceivedRevokeAndAck warning",
+    "SIGNING SendCommitmentSigned signed",
+    "SIGNING CompleteReceivedRevokeAndAck signed",
 ];
 
 const REMOVE_SIGNINGS = [
     "SIGNING SendCommitmentSigned signed",
     "SIGNING CompleteReceivedRevokeAndAck signed",
     "SIGNING CompleteReceivedCommitment signed",
-    "SIGNING SendRevokeAndAck warning",
+    "SIGNING SendRevokeAndAck signed",
 ];
 
 type Clock = { nowMs: number };
@@ -122,7 +132,6 @@ function flow(fetchOf: FetchOf = (node) => node.fetch, network: FiberLspSdkOptio
     const node = tenantNode([OPENING_INDEX], now);
     const timer = new TimerMock();
     const storage = new InMemorySignerStorage();
-    // Fiber's nonce lifecycle signs some slots twice.
     const sdk = new FiberLspSdk(MASTER_SEED, {
         network,
         storage,
@@ -131,7 +140,6 @@ function flow(fetchOf: FetchOf = (node) => node.fetch, network: FiberLspSdkOptio
         fetch: fetchOf(node),
         timer,
         now,
-        nonceReuse: "allow",
     });
     const events: SdkEvent[] = [];
     sdk.onEvent((event) => events.push(event));
@@ -147,10 +155,9 @@ async function connect(h: InvoiceFlow): Promise<void> {
 async function opened(fetchOf?: FetchOf, network?: FiberLspSdkOptions["network"]): Promise<InvoiceFlow> {
     const h = flow(fetchOf, network);
     await connect(h);
-    // The double compares the funding tx's raw data alone, which the host's witnesses leave as it is.
-    await h.sdk.openChannel("opening-1", FUNDED, CHANNEL.localCloseScript, (unsigned) => Promise.resolve(unsigned.witnesses));
-    await tick(h, 3);
-    expect(eventsOf(h)).toEqual(["SIGNING SendCommitmentSigned signed", "SIGNING CompleteReceivedCommitment warning", "CHANNEL_READY"]);
+    await settleOpening(h.timer, h.sdk.openChannel("opening-1", FUNDED, CHANNEL.localCloseScript, signFundingInputs));
+    await tick(h, 1);
+    expect(eventsOf(h)).toEqual(["SIGNING CompleteReceivedCommitment signed", "SIGNING SendCommitmentSigned signed", "CHANNEL_READY"]);
     h.events.length = 0;
     return h;
 }
@@ -769,5 +776,29 @@ describe("the tenant node's cancel_invoice", () => {
                 params: [{ payment_hash: PAYMENT_HASH, payment_preimage: `0x${preimage}` }],
             }),
         ).toEqual(refused("Invoice is already cancelled"));
+    });
+});
+
+describe("the tenant node's new_invoice", () => {
+    function newInvoice(h: InvoiceFlow, expiry?: string): Promise<unknown> {
+        const params = { amount: "0xee6b280", currency: "Fibt", payment_hash: PAYMENT_HASH, ...(expiry === undefined ? {} : { expiry }) };
+        return post(h.node, { jsonrpc: "2.0", id: 1, method: "new_invoice", params: [params] });
+    }
+
+    function refused(message: string): unknown {
+        return { jsonrpc: "2.0", id: 1, error: { code: -32000, message } };
+    }
+
+    it("refuses an invoice without expiry before storing it: the same hash with one is built after", async () => {
+        const h = await opened();
+        expect(await newInvoice(h)).toEqual(refused("hosted invoice must have a finite expiry"));
+        expect(await newInvoice(h, "0x1")).toMatchObject({ result: { invoice_address: expect.any(String) } });
+    });
+
+    it("refuses an expiry of 0 as already expired before storing it, and takes one of a second", async () => {
+        const h = await opened();
+        expect(await newInvoice(h, "0x0")).toEqual(refused("hosted invoice has already expired"));
+        expect(await newInvoice(h, "0x1")).toMatchObject({ result: { invoice_address: expect.any(String) } });
+        expect(await newInvoice(h, "0x1")).toEqual(refused("invoice already exists"));
     });
 });

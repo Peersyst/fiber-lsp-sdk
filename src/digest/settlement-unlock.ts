@@ -3,36 +3,28 @@ import { bytesToHex, concatBytes } from "@noble/hashes/utils.js";
 import type { TlcDirection } from "../common";
 import {
     BLAKE160_LENGTH,
+    PAYMENT_HASH_LENGTH,
     PREIMAGE_LENGTH,
     RECOVERABLE_ECDSA_SIGNATURE_LENGTH,
     TLC_HASH_ALGORITHM_BYTES,
     UINT128_LENGTH,
-    UINT64_LENGTH,
     assertAnyBytes,
     assertBoolean,
     assertBytes,
-    assertOneOf,
     blake160,
     isUnsignedInteger,
     readUintLe,
     uint128Le,
 } from "../common";
-import { readCommitmentLockLayout } from "./commitment-tx";
+import { assertCommitmentLockArgs } from "./commitment-tx";
 import {
-    COMMITMENT_LOCK_ARGS_LENGTHS,
-    COMMITMENT_LOCK_LAYOUTS,
     COMMITMENT_LOCK_SETTLEMENT_FLAGS,
+    COMMITMENT_LOCK_SETTLEMENT_FLAG_OFFSET,
     COMMITMENT_LOCK_SETTLEMENT_HASH_OFFSET,
-    WITNESS_PAYMENT_HASH_LENGTHS,
+    MAX_SETTLEMENT_TLCS,
+    SETTLEMENT_TLC_ENTRY_LENGTH,
 } from "./digest.constants";
-import type {
-    CommitmentLockLayout,
-    SettlementBalance,
-    SettlementBody,
-    SettlementTlcEntry,
-    SettlementUnlock,
-    SettlementUnlockTarget,
-} from "./digest.types";
+import type { SettlementBalance, SettlementBody, SettlementTlcEntry, SettlementUnlock, SettlementUnlockTarget } from "./digest.types";
 
 // Fiber's `XUDT_COMPATIBLE_WITNESS`, an empty molecule `WitnessArgs`.
 const XUDT_COMPATIBLE_WITNESS = Uint8Array.of(16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0);
@@ -44,9 +36,6 @@ const BODY_OFFSET = XUDT_COMPATIBLE_WITNESS.length + 1;
 
 const BALANCE_LENGTH = BLAKE160_LENGTH + UINT128_LENGTH;
 
-// Flag, amount, two key hashes and since; the payment hash adds its layout's length.
-const TLC_ENTRY_FIXED_LENGTH = 1 + UINT128_LENGTH + 2 * BLAKE160_LENGTH + UINT64_LENGTH;
-
 // The direction bit under the highest hash algorithm byte.
 const MAX_TLC_FLAG = (Math.max(...Object.values(TLC_HASH_ALGORITHM_BYTES)) << 1) | 1;
 
@@ -55,18 +44,16 @@ const UNLOCK_LENGTH = 2 + RECOVERABLE_ECDSA_SIGNATURE_LENGTH;
 
 const UNLOCK_WITH_PREIMAGE_LENGTH = UNLOCK_LENGTH + PREIMAGE_LENGTH;
 
-// Fiber's commitment lock settles the first balance on 0xfe and the second on 0xff, so a TLC index stays below both.
+// Fiber's commitment lock settles the first balance on 0xfe and the second on 0xff.
 const BALANCE_UNLOCK_TYPES = [0xfe, 0xff] as const;
 
 /**
  * Reads the witness fiber's watchtower spends a commitment cell with.
  * @param witness The spend's witness 0.
- * @param layout The spent cell's lock layout.
  * @returns The body, split, and the unlock.
  */
-export function readSettlementUnlock(witness: Uint8Array, layout: CommitmentLockLayout): SettlementUnlock {
+export function readSettlementUnlock(witness: Uint8Array): SettlementUnlock {
     assertAnyBytes("settlement witness", witness);
-    assertOneOf("layout", layout, COMMITMENT_LOCK_LAYOUTS);
     const prefixLength = XUDT_COMPATIBLE_WITNESS.length;
     if (!equalBytes(witness.subarray(0, prefixLength), XUDT_COMPATIBLE_WITNESS)) {
         throw new TypeError(`settlement witness must start with the ${prefixLength}-byte XUDT-compatible prefix`);
@@ -75,9 +62,9 @@ export function readSettlementUnlock(witness: Uint8Array, layout: CommitmentLock
         throw new TypeError(`settlement witness must count exactly ${SETTLEMENT_UNLOCK_COUNT} unlock at byte ${prefixLength}`);
     }
     // An absent TLC count leaves the body empty, which its reader refuses.
-    const bodyEnd = BODY_OFFSET + settlementBodyLength(witness[BODY_OFFSET] ?? 0, layout);
+    const bodyEnd = BODY_OFFSET + settlementBodyLength(witness[BODY_OFFSET] ?? 0);
     const body = witness.slice(BODY_OFFSET, bodyEnd);
-    const { tlcEntries, balances } = readSettlementBody(body, layout);
+    const { tlcEntries, balances } = readSettlementBody(body);
 
     const unlock = witness.subarray(bodyEnd);
     if (unlock.length !== UNLOCK_LENGTH && unlock.length !== UNLOCK_WITH_PREIMAGE_LENGTH) {
@@ -110,19 +97,18 @@ export function readSettlementUnlock(witness: Uint8Array, layout: CommitmentLock
 /**
  * Splits a settlement body into its TLC entries and its two balances.
  * @param body The body.
- * @param layout The lock layout.
  * @returns The entries and the balances.
  */
-export function readSettlementBody(body: Uint8Array, layout: CommitmentLockLayout): SettlementBody {
+export function readSettlementBody(body: Uint8Array): SettlementBody {
     assertAnyBytes("settlement body", body);
-    assertOneOf("layout", layout, COMMITMENT_LOCK_LAYOUTS);
     const count = body[0];
     if (count === undefined) throw new TypeError("settlement body must start with its TLC count");
-    const length = settlementBodyLength(count, layout);
+    if (count > MAX_SETTLEMENT_TLCS) throw new TypeError(`settlement body must count at most ${MAX_SETTLEMENT_TLCS} TLCs, got ${count}`);
+    const length = settlementBodyLength(count);
     if (body.length !== length) {
         throw new TypeError(`settlement body with a TLC count of ${count} must be ${length} bytes, got ${body.length}`);
     }
-    const entryLength = settlementTlcEntryLength(layout);
+    const entryLength = SETTLEMENT_TLC_ENTRY_LENGTH;
     const tlcEntries = Array.from({ length: count }, (_, index) => body.slice(1 + index * entryLength, 1 + (index + 1) * entryLength));
     const balancesOffset = 1 + count * entryLength;
     return { tlcEntries, balances: [readBalance(body, balancesOffset), readBalance(body, balancesOffset + BALANCE_LENGTH)] };
@@ -131,13 +117,11 @@ export function readSettlementBody(body: Uint8Array, layout: CommitmentLockLayou
 /**
  * Reads a settlement body's TLC entry from the device's side.
  * @param entry The entry.
- * @param layout The lock layout.
  * @param forRemote The view.
  * @returns The direction, the amount and the device's key hash.
  */
-export function readSettlementTlcEntry(entry: Uint8Array, layout: CommitmentLockLayout, forRemote: boolean): SettlementTlcEntry {
-    assertOneOf("layout", layout, COMMITMENT_LOCK_LAYOUTS);
-    assertBytes("settlement TLC entry", entry, settlementTlcEntryLength(layout));
+export function readSettlementTlcEntry(entry: Uint8Array, forRemote: boolean): SettlementTlcEntry {
+    assertBytes("settlement TLC entry", entry, SETTLEMENT_TLC_ENTRY_LENGTH);
     const deviceIndex = deviceSettlementIndex(forRemote);
     const flag = entry[0];
     if (!isUnsignedInteger(flag, MAX_TLC_FLAG)) {
@@ -145,7 +129,7 @@ export function readSettlementTlcEntry(entry: Uint8Array, layout: CommitmentLock
     }
     // The inverse of the witness's flag: a clear bit is offered in a remote view and received in a local one.
     const direction: TlcDirection = ((flag & 1) === 0) === forRemote ? "offered" : "received";
-    const keyHashOffset = 1 + UINT128_LENGTH + WITNESS_PAYMENT_HASH_LENGTHS[layout] + deviceIndex * BLAKE160_LENGTH;
+    const keyHashOffset = 1 + UINT128_LENGTH + PAYMENT_HASH_LENGTH + deviceIndex * BLAKE160_LENGTH;
     return {
         direction,
         amountShannons: readUintLe(entry.subarray(1, 1 + UINT128_LENGTH)),
@@ -201,12 +185,13 @@ export function nextSettlementWitness(unlock: SettlementUnlock, forRemote: boole
  * @returns The remainder's lock args.
  */
 export function buildRemainderLockArgs(sourceArgs: Uint8Array, nextBody: Uint8Array): Uint8Array {
-    readSettlementBody(nextBody, readCommitmentLockLayout(sourceArgs));
+    assertCommitmentLockArgs(sourceArgs);
+    readSettlementBody(nextBody);
     return concatBytes(
         sourceArgs.subarray(0, COMMITMENT_LOCK_SETTLEMENT_HASH_OFFSET),
         blake160(nextBody),
         Uint8Array.of(COMMITMENT_LOCK_SETTLEMENT_FLAGS.remainder),
-        sourceArgs.subarray(COMMITMENT_LOCK_ARGS_LENGTHS.legacy),
+        sourceArgs.subarray(COMMITMENT_LOCK_SETTLEMENT_FLAG_OFFSET + 1),
     );
 }
 
@@ -240,20 +225,10 @@ function readBalance(body: Uint8Array, offset: number): SettlementBalance {
 }
 
 /**
- * The length of a TLC entry under a lock layout.
- * @param layout The layout.
- * @returns The 85 bytes under `legacy`, 97 under `fullPaymentHash`.
- */
-export function settlementTlcEntryLength(layout: CommitmentLockLayout): number {
-    return TLC_ENTRY_FIXED_LENGTH + WITNESS_PAYMENT_HASH_LENGTHS[layout];
-}
-
-/**
- * The length of a settlement body of so many TLCs under a lock layout.
+ * The length of a settlement body of so many TLCs.
  * @param tlcCount The TLC count.
- * @param layout The layout.
  * @returns The length.
  */
-function settlementBodyLength(tlcCount: number, layout: CommitmentLockLayout): number {
-    return 1 + tlcCount * settlementTlcEntryLength(layout) + 2 * BALANCE_LENGTH;
+function settlementBodyLength(tlcCount: number): number {
+    return 1 + tlcCount * SETTLEMENT_TLC_ENTRY_LENGTH + 2 * BALANCE_LENGTH;
 }

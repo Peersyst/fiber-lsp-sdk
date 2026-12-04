@@ -16,7 +16,6 @@ import { readAgentState, writeAgentState } from "../src/agent-store";
 import { startControlServer } from "../src/control-server";
 import { FileSignerStorage } from "../src/file-storage";
 import { agentOperatorClient } from "../src/json-rpc";
-import { NonceCapBypassStorage } from "../src/nonce-cap-bypass";
 import {
     DEVICE_ROOT_SIGNER,
     DEVICE_SEED_HEX,
@@ -27,6 +26,7 @@ import {
     REGISTRATION_SIGNATURE,
     REGISTRATION_SIGNED_AT,
     RETRY_SIGNATURE,
+    TOKEN_EXPIRES_AT,
 } from "./utils/fake-node";
 
 // 2027-01-15T08:00:00Z: the SDK allocates channel index 1_800_000_000 at this clock.
@@ -77,7 +77,7 @@ const OPEN_BODY = {
 
 // The node's answer the SDK accepts for the fake's device at NOW_MS: the LSP's funding and TLC base keys are the curve's 2G and
 // 3G, the channel id fiber's of the two TLC base keys, output 0 the funding lock over the musig2 aggregate of the two funding
-// keys and capacity the two amounts, each side's reserve 99 CKB over a 20-byte lock.
+// keys and capacity the two amounts, each side's reserve 100 CKB over a 20-byte lock.
 const OPEN_RESULT = {
     channel_id: CHANNEL_ID,
     unsigned_funding_tx: {
@@ -97,7 +97,7 @@ const OPEN_RESULT = {
         ],
         outputs: [
             {
-                capacity: "0x19968ceb00",
+                capacity: "0x199c82cc00",
                 lock: { code_hash: `0x${FUNDING_LOCK_CODE_HASH}`, hash_type: "data2", args: "0xc5e37d8dca98263448c6fd4f35b33fb592e320e7" },
                 type: null,
             },
@@ -112,9 +112,9 @@ const OPEN_RESULT = {
         commitment_delay_epoch: "0x10000000001",
         commitment_fee_rate: "0x3e8",
         local_amount: "0x174876e800",
-        remote_amount: "0x24e160300",
-        local_reserved_ckb_amount: "0x24e160300",
-        remote_reserved_ckb_amount: "0x24e160300",
+        remote_amount: "0x2540be400",
+        local_reserved_ckb_amount: "0x2540be400",
+        remote_reserved_ckb_amount: "0x2540be400",
     },
 };
 
@@ -194,6 +194,12 @@ type AgentRun = {
 
 type LogEntry = Record<string, unknown>;
 
+// Where fiber takes an opening's funding tx, as `list_channels` writes it: the fake node serves no signing request.
+const BOTH_SIGNED_STATE = {
+    state_name: "SigningCommitment",
+    state_flags: "OUR_COMMITMENT_SIGNED_SENT|THEIR_COMMITMENT_SIGNED_SENT|COMMITMENT_SIGNED_SENT",
+};
+
 function freshDirs(): AgentDirs {
     const root = mkdtempSync(join(tmpdir(), "agent-"));
     const storeDir = join(root, "store");
@@ -216,7 +222,6 @@ function configOf(dirs: AgentDirs, intervalMs: number): AgentConfig {
         lspNodeId: LSP_PUBKEY,
         intervalMs,
         network: { name: "devnet", contractsDir: dirs.contractsDir },
-        nonceCapBypass: false,
     };
 }
 
@@ -229,7 +234,7 @@ function requestIds(drawn: number[] = []): (length: number) => Uint8Array {
     };
 }
 
-function sdkStore(dirs: AgentDirs): Record<string, string> {
+function sdkStore(dirs: Pick<AgentDirs, "storeDir">): Record<string, string> {
     const path = join(dirs.storeDir, "sdk-store.json");
     return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, string>) : {};
 }
@@ -240,6 +245,10 @@ function writeSdkEntry(dirs: AgentDirs, key: string, value: unknown): void {
 
 function writeRawSdkEntry(dirs: AgentDirs, key: string, raw: string): void {
     writeFileSync(join(dirs.storeDir, "sdk-store.json"), JSON.stringify({ ...sdkStore(dirs), [key]: raw }));
+}
+
+function signsInitialCommitments(node: FakeNode): void {
+    node.listedChannels = [{ channel_id: CHANNEL_ID, state: BOTH_SIGNED_STATE }];
 }
 
 function runAgent(t: TestContext, config: AgentConfig, node: FakeNode, randomBytes = requestIds()): AgentRun {
@@ -271,6 +280,7 @@ function runAgent(t: TestContext, config: AgentConfig, node: FakeNode, randomByt
             return sdk;
         },
     });
+    signsInitialCommitments(node);
     t.after(() => agent.shutdown());
     return { agent, lines, sleeps, exits, built, disconnected, facades };
 }
@@ -371,9 +381,10 @@ describe("Agent", () => {
             assert.equal(node.calls.length, 1);
         });
 
-        it("builds the facade over the devnet's contracts, the polled interval, nonce reuse allowed and no watchtower", async (t) => {
+        it("builds the facade over the devnet's contracts, the polled interval, the agent's randomness and no watchtower", async (t) => {
             const dirs = freshDirs();
-            const run = runAgent(t, configOf(dirs, 250), new FakeNode());
+            const randomBytes = requestIds();
+            const run = runAgent(t, configOf(dirs, 250), new FakeNode(), randomBytes);
             await run.agent.start();
             assert.equal(run.built.length, 1);
             const [options] = run.built;
@@ -388,7 +399,8 @@ describe("Agent", () => {
             assert.equal(options.rpcUrl, RPC_URL);
             assert.equal(options.biscuitToken, undefined);
             assert.equal(options.pollIntervalMs, 250);
-            assert.equal(options.nonceReuse, "allow");
+            assert.equal(options.randomBytes, randomBytes);
+            assert.equal(options.initialCommitmentsTimeoutMs, undefined);
             assert.equal(options.watchtower, undefined);
             assert.equal(options.now?.(), NOW_MS);
         });
@@ -538,29 +550,10 @@ describe("Agent", () => {
             assert.deepEqual(stored, [{ tenantToken: null, channels: {}, invoices: {}, payments: {}, closes: {}, watchtower: null }]);
         });
 
-        it("hands the SDK its file storage as is while the nonce-cap bypass is off, as by default", async (t) => {
+        it("hands the SDK its file storage", async (t) => {
             const run = runAgent(t, configOf(freshDirs(), IDLE_INTERVAL_MS), new FakeNode());
             await run.agent.start();
             assert.ok(run.built[0]?.storage instanceof FileSignerStorage);
-        });
-
-        it("hands the SDK its file storage behind the bypass when it is on, reading a channel record's marks as its signed sessions", async (t) => {
-            const dirs = freshDirs();
-            const record = {
-                version: 1,
-                signedSessions: { "COMMITMENT:3": "aa".repeat(32) },
-                nonceReuse: { "COMMITMENT:3": { sessionCommitment: "cc".repeat(32), message: "bb".repeat(32) } },
-            };
-            writeSdkEntry(dirs, "fiber-lsp-sdk:channel:7", record);
-            const run = runAgent(t, { ...configOf(dirs, IDLE_INTERVAL_MS), nonceCapBypass: true }, new FakeNode());
-            await run.agent.start();
-            const storage = run.built[0]?.storage;
-            assert.ok(storage instanceof NonceCapBypassStorage);
-            assert.equal(
-                storage.get("fiber-lsp-sdk:channel:7"),
-                JSON.stringify({ version: 1, signedSessions: { "COMMITMENT:3": "cc".repeat(32) }, nonceReuse: {} }),
-            );
-            assert.equal(sdkStore(dirs)["fiber-lsp-sdk:channel:7"], JSON.stringify(record));
         });
 
         it("refuses an operator token with a space at construction", () => {
@@ -631,6 +624,38 @@ describe("Agent", () => {
             });
         });
 
+        it("answers the opening whose first two commitments are not signed in time as initial_commitments_pending, and resumes it", async (t) => {
+            const dirs = freshDirs();
+            const node = new FakeNode();
+            node.openAnswer = { result: OPEN_RESULT };
+            const agent: Agent = new Agent(configOf(dirs, IDLE_INTERVAL_MS), {
+                fetch: node.fetch,
+                now: () => NOW_MS,
+                randomBytes: requestIds(),
+                sleep: async () => undefined,
+                exit: () => undefined,
+                log: () => undefined,
+                createSdk: (masterSeed, options) => {
+                    return new FiberLspSdk(masterSeed, { ...options, initialCommitmentsTimeoutMs: 300 });
+                },
+            });
+            t.after(() => agent.shutdown());
+            await agent.start();
+            await assertRefused(
+                agent.openChannel(OPEN_BODY),
+                `initial_commitments_pending: the device has not signed channel ${CHANNEL_ID}'s first two commitments within 300 ms; ` +
+                    "the same call resumes the opening",
+            );
+            assert.ok(node.callsOf("list_channels").length > 0, "the opening asked the device's tick to sign");
+            assert.deepEqual(readAgentState(dirs.storeDir).channels, {});
+            assert.deepEqual((readStatus(dirs) as { bound_channel_ids: unknown }).bound_channel_ids, []);
+            signsInitialCommitments(node);
+            assert.deepEqual(await agent.openChannel(OPEN_BODY), OPEN_RESULT);
+            assert.deepEqual(readAgentState(dirs.storeDir).channels, {
+                [CHANNEL_ID]: { localScript: USER_LOCK, remoteScript: LSP_SHUTDOWN_SCRIPT },
+            });
+        });
+
         it("answers the SDK's refusal of the node's answer as a 400 with its code, binding nothing", async (t) => {
             const dirs = freshDirs();
             const node = new FakeNode();
@@ -669,6 +694,7 @@ describe("Agent", () => {
             const dirs = freshDirs();
             const node = new FakeNode();
             node.openAnswer = { result: OPEN_RESULT };
+            signsInitialCommitments(node);
             const agent: Agent = new Agent(configOf(dirs, IDLE_INTERVAL_MS), {
                 fetch: node.fetch,
                 now: () => NOW_MS,
@@ -701,8 +727,8 @@ describe("Agent", () => {
             const run = runAgent(t, configOf(freshDirs(), IDLE_INTERVAL_MS), node);
             await run.agent.start();
             await assertRefused(
-                run.agent.openChannel({ params: { ...OPEN_BODY.params, funding_amount: "0x24e1602ff" } }),
-                "fundedShannons 9899999999 is below the 9900000000 the device's reserve takes over that close script",
+                run.agent.openChannel({ params: { ...OPEN_BODY.params, funding_amount: "0x2540be3ff" } }),
+                "fundedShannons 9999999999 is below the 10000000000 the device's reserve takes over that close script",
             );
             assert.deepEqual(node.callsOf("open_channel_with_external_funding"), []);
         });
@@ -1363,14 +1389,17 @@ describe("Agent", () => {
                 const run = runAgent(t, configOf(freshDirs(), IDLE_INTERVAL_MS), node);
                 await run.agent.start();
                 await run.agent.openChannel(OPEN_BODY);
+                // The opening's listing carries only the id and the state, which `listChannels` would refuse to read.
+                node.listedChannels = [];
                 let answer: () => void = () => undefined;
                 const answered = new Promise<void>((resolve) => (answer = resolve));
                 node.beforeAnswer = (method) => (method === "list_channels" ? answered : Promise.resolve());
                 const [replaced] = run.facades;
                 assert.ok(replaced !== undefined);
                 const order: string[] = [];
+                const listed = node.callsOf("list_channels").length;
                 const inFlight = replaced.listChannels().then(() => order.push("request answered"));
-                await eventually("the request in flight", () => node.callsOf("list_channels").length === 1);
+                await eventually("the request in flight", () => node.callsOf("list_channels").length === listed + 1);
                 let authorized = false;
                 const authorizing = run.agent.authorize(WATCHTOWER_BODY).finally(() => (authorized = true));
                 await delay(20);
@@ -1415,6 +1444,7 @@ describe("Agent", () => {
                 const node = new FakeNode();
                 node.openAnswer = { result: OPEN_RESULT };
                 const built: FiberLspSdkOptions[] = [];
+                signsInitialCommitments(node);
                 const agent: Agent = new Agent(configOf(dirs, IDLE_INTERVAL_MS), {
                     fetch: node.fetch,
                     now: () => NOW_MS,
@@ -1593,7 +1623,7 @@ describe("registerAgentTenant", () => {
             now: () => NOW_MS,
             randomBytes: requestIds(drawn),
         });
-        assert.deepEqual(tenant, { tenantId: DEVICE_TENANT_ID, accessToken: "tenant-token-1" });
+        assert.deepEqual(tenant, { tenantId: DEVICE_TENANT_ID, accessToken: "tenant-token-1", expiresAtMs: BigInt(TOKEN_EXPIRES_AT) });
         assert.deepEqual(drawn, [32]);
         assert.deepEqual(node.calls, [
             {
@@ -1660,12 +1690,12 @@ describe("registerAgentTenant", () => {
             {
                 registerTenant: async (registration) => {
                     received.push(registration);
-                    return { tenantId: DEVICE_TENANT_ID, accessToken: "stub-token" };
+                    return { tenantId: DEVICE_TENANT_ID, accessToken: "stub-token", expiresAtMs: 7n };
                 },
             },
             { now: () => NOW_MS, randomBytes: requestIds() },
         );
-        assert.deepEqual(tenant, { tenantId: DEVICE_TENANT_ID, accessToken: "stub-token" });
+        assert.deepEqual(tenant, { tenantId: DEVICE_TENANT_ID, accessToken: "stub-token", expiresAtMs: 7n });
         assert.deepEqual(received, [
             {
                 rootSignerPubkey: new Uint8Array(Buffer.from(DEVICE_ROOT_SIGNER, "hex")),
@@ -1682,7 +1712,7 @@ describe("registerAgentTenant", () => {
         const operator = {
             registerTenant: async (registration: { requestId: Uint8Array; signedAtMs: bigint }) => {
                 received.push(registration);
-                return { tenantId: DEVICE_TENANT_ID, accessToken: "stub-token" };
+                return { tenantId: DEVICE_TENANT_ID, accessToken: "stub-token", expiresAtMs: 7n };
             },
         };
         const sdk = deviceOf(freshDirs());

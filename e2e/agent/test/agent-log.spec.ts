@@ -43,7 +43,7 @@ describe("agentLogLine", () => {
             requestId: "0x1",
             transition: "CompleteReceivedCommitment",
             outcome: "refused",
-            error: { code: "nonce_reuse", message: "the slot already served two sessions" },
+            error: { code: "policy_refusal", message: "the request's nonce is bound to other content" },
             deadlineMs: 1_800_000_600_000,
         };
         assert.deepEqual(JSON.parse(agentLogLine(NOW_MS, "sdk_event", event)), { ts: TIMESTAMP, kind: "sdk_event", ...event });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { SdkError, computeSdkChannelReserves } from "@peersyst/fiber-lsp-sdk";
+import { SdkError, computeSdkChannelReserve } from "@peersyst/fiber-lsp-sdk";
 import type { SdkChannelInfo, SdkChannelOpening, Transaction } from "@peersyst/fiber-lsp-sdk";
 import type { ScriptJson } from "../src/agent.types";
 import { bareLowerHex, messageOf } from "../src/agent.utils";
@@ -216,7 +216,7 @@ test("a cooperative close lists closure cooperative and its close tx, pays the u
         ]);
         t.diagnostic(`the scenario's locks funded by ${transfer}: user ${user.lock.args}, probe ${probe.lock.args}`);
         const userLock = scriptFromJson(user.lock);
-        const reserves = computeSdkChannelReserves(userLock);
+        const reserve = computeSdkChannelReserve(userLock);
 
         // The first channel, funded by the user's lock alone.
         const first = prepared(await tryPrepare(device, tap, amountA, user.lock), `the opening of ${amountA}`);
@@ -229,7 +229,7 @@ test("a cooperative close lists closure cooperative and its close tx, pays the u
         assert.equal(ready.state, "ready");
         assert.equal(ready.hasRecord, true);
         assert.equal(ready.fundingTxHash, first.opening.fundingTxHash, "listChannels' fundingTxHash is the opening's");
-        assert.equal(ready.localReservedCkbShannons, reserves.fullPaymentHash, "the reserve under the layout fiber pins a new channel to");
+        assert.equal(ready.localReservedCkbShannons, reserve, "the device's reserve over the user's lock");
         assert.deepEqual(
             ready.remoteCloseScript,
             first.opening.openingContext.remoteShutdownScript,
@@ -244,7 +244,7 @@ test("a cooperative close lists closure cooperative and its close tx, pays the u
         const estimate = await device.sdk.estimateChannelClose(channelA);
         assert.equal(
             BigInt(estimate.returnedShannons),
-            BigInt(ready.localBalanceShannons) + BigInt(reserves.fullPaymentHash) - BigInt(estimate.feeShannons),
+            BigInt(ready.localBalanceShannons) + BigInt(reserve) - BigInt(estimate.feeShannons),
             "the quote returns the balance and the reserve, less the fee",
         );
         t.diagnostic(`the close's quote: ${JSON.stringify(estimate)}`);
@@ -376,12 +376,8 @@ test("a cooperative close lists closure cooperative and its close tx, pays the u
         const second = await listedOrFail(device, channelB);
         assert.equal(second.state, "ready");
         assert.equal(second.fundingTxHash, reopened.opening.fundingTxHash, "listChannels' fundingTxHash is the reopening's");
-        assert.equal(second.localReservedCkbShannons, reserves.fullPaymentHash);
-        assert.equal(
-            BigInt(second.localBalanceShannons),
-            reopenedAmount - BigInt(reserves.fullPaymentHash),
-            "the reopened channel holds the new amount",
-        );
+        assert.equal(second.localReservedCkbShannons, reserve);
+        assert.equal(BigInt(second.localBalanceShannons), reopenedAmount - BigInt(reserve), "the reopened channel holds the new amount");
         note(
             `the reopening's fee paid by the user's lock: ${await userFundingFee(env, reopened.opening.fundingTxHash, user.lock, reopenedAmount)}`,
         );
@@ -404,7 +400,7 @@ test("a cooperative close lists closure cooperative and its close tx, pays the u
         assert.ok(!("error" in fitting), "the same lock with change above a cell's capacity is answered");
 
         // Probe: an opening whose funding past the reserve is below the LSP's auto-accept floor, which it never accepts.
-        const belowFloor = BigInt(reserves.fullPaymentHash) + BELOW_ACCEPT_FLOOR_SHANNONS;
+        const belowFloor = BigInt(reserve) + BELOW_ACCEPT_FLOOR_SHANNONS;
         const unaccepted = await tryPrepare(device, tap, belowFloor, probe.lock);
         note(`an opening of ${belowFloor}, one CKB past the reserve, in ${unaccepted.tookMs} ms: ${describeAttempt(unaccepted)}`);
         assert.ok("error" in unaccepted, "an opening below the LSP's floor is refused");

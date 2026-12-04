@@ -7,16 +7,19 @@ import { policyRefusal } from "../../utils/refusal";
 const HASH_A = "aa".repeat(20);
 const HASH_B = "bb".repeat(20);
 const HASH_R = "cc".repeat(20);
+// The whole hash a TLC's witness binds: its 20 bound bytes, then twelve 0x01.
 const FULL_HASH_A = HASH_A + "01".repeat(12);
+const FULL_HASH_B = HASH_B + "01".repeat(12);
 const FULL_HASH_R = HASH_R + "01".repeat(12);
 
-// Legacy TLCs: the witness binds no full hash.
 function off(boundPaymentHash: string, amountShannons: string, expirySeconds: string, hashAlgorithm: TlcHashAlgorithm): PolicyViewTlc {
-    return { direction: "offered", hashAlgorithm, boundPaymentHash, fullPaymentHash: null, amountShannons, expirySeconds };
+    const fullPaymentHash = boundPaymentHash + "01".repeat(12);
+    return { direction: "offered", hashAlgorithm, boundPaymentHash, fullPaymentHash, amountShannons, expirySeconds };
 }
 
 function rec(boundPaymentHash: string, amountShannons: string, expirySeconds: string, hashAlgorithm: TlcHashAlgorithm): PolicyViewTlc {
-    return { direction: "received", hashAlgorithm, boundPaymentHash, fullPaymentHash: null, amountShannons, expirySeconds };
+    const fullPaymentHash = boundPaymentHash + "01".repeat(12);
+    return { direction: "received", hashAlgorithm, boundPaymentHash, fullPaymentHash, amountShannons, expirySeconds };
 }
 
 const NO_RECORDS: BalanceRuleContext = { intents: new Map(), invoices: new Map(), otherChannels: [] };
@@ -37,21 +40,8 @@ describe("toPolicyViewTlcs", () => {
         remoteTlcPubkey: new Uint8Array(33),
     };
 
-    it("keeps what a legacy witness binds: the direction, 20 bytes of the hash, the amount and the expiry in seconds", () => {
-        expect(toPolicyViewTlcs([OFFERED_A], "legacy")).toEqual([
-            {
-                direction: "offered",
-                hashAlgorithm: "ckb-hash" as const,
-                boundPaymentHash: HASH_A,
-                fullPaymentHash: null,
-                amountShannons: "1500",
-                expirySeconds: "1723257890",
-            },
-        ]);
-    });
-
-    it("keeps the whole hash too under the full-hash layout, beside the 20 bytes the records are keyed by", () => {
-        expect(toPolicyViewTlcs([OFFERED_A], "fullPaymentHash")).toEqual([
+    it("keeps what the witness binds: the direction, the whole hash beside the 20 bytes the records are keyed by, the amount and the expiry in seconds", () => {
+        expect(toPolicyViewTlcs([OFFERED_A])).toEqual([
             {
                 direction: "offered",
                 hashAlgorithm: "ckb-hash" as const,
@@ -63,100 +53,84 @@ describe("toPolicyViewTlcs", () => {
         ]);
     });
 
-    // Two TLCs apart in their unbound bytes alone: one entry under legacy, two under the full hash.
-    const TWINS = [
-        {
-            id: 1,
-            direction: "received" as const,
-            hashAlgorithm: "ckb-hash" as const,
-            amountShannons: 10n,
-            paymentHash: hexToBytes(HASH_R + "01".repeat(12)),
-            expiryMs: 5000n,
-            localKeyCommitmentNumber: 1,
-            remoteTlcPubkey: new Uint8Array(33),
-        },
-        {
-            id: 2,
-            direction: "received" as const,
-            hashAlgorithm: "ckb-hash" as const,
-            amountShannons: 10n,
-            paymentHash: hexToBytes(HASH_R + "02".repeat(12)),
-            expiryMs: 5999n,
-            localKeyCommitmentNumber: 2,
-            remoteTlcPubkey: new Uint8Array(33).fill(2),
-        },
-    ];
+    const RECEIVED_R = {
+        id: 1,
+        direction: "received" as const,
+        hashAlgorithm: "ckb-hash" as const,
+        amountShannons: 10n,
+        paymentHash: hexToBytes(HASH_R + "01".repeat(12)),
+        expiryMs: 5000n,
+        localKeyCommitmentNumber: 1,
+        remoteTlcPubkey: new Uint8Array(33),
+    };
 
-    it("reads two TLCs a legacy witness cannot tell apart as the same entry, whatever their ids and unbound bytes", () => {
-        const [first, second] = toPolicyViewTlcs(TWINS, "legacy");
+    it("reads two TLCs the witness cannot tell apart as the same entry, whatever their ids, keys and milliseconds", () => {
+        const [first, second] = toPolicyViewTlcs([
+            RECEIVED_R,
+            { ...RECEIVED_R, id: 2, expiryMs: 5999n, localKeyCommitmentNumber: 2, remoteTlcPubkey: new Uint8Array(33).fill(2) },
+        ]);
         expect(first).toEqual(second);
     });
 
-    it("tells the same two TLCs apart by the full hash alone under the full-hash layout", () => {
-        const [first, second] = toPolicyViewTlcs(TWINS, "fullPaymentHash");
+    it("tells two TLCs apart by the unbound 12 bytes of their hashes alone", () => {
+        const [first, second] = toPolicyViewTlcs([RECEIVED_R, { ...RECEIVED_R, id: 2, paymentHash: hexToBytes(HASH_R + "02".repeat(12)) }]);
         expect(first?.fullPaymentHash).toBe(HASH_R + "01".repeat(12));
         expect(second?.fullPaymentHash).toBe(HASH_R + "02".repeat(12));
-        expect({ ...first, fullPaymentHash: null }).toEqual({ ...second, fullPaymentHash: null });
+        expect({ ...first, fullPaymentHash: "" }).toEqual({ ...second, fullPaymentHash: "" });
     });
 
     // The witness binds the algorithm in its flag byte.
     it("reads two TLCs that differ in their hash algorithm alone as two entries", () => {
-        const [first, second] = toPolicyViewTlcs(
-            [
-                {
-                    id: 1,
-                    direction: "received",
-                    hashAlgorithm: "ckb-hash",
-                    amountShannons: 10n,
-                    paymentHash: hexToBytes(FULL_HASH_R),
-                    expiryMs: 5000n,
-                    localKeyCommitmentNumber: 1,
-                    remoteTlcPubkey: new Uint8Array(33),
-                },
-                {
-                    id: 2,
-                    direction: "received",
-                    hashAlgorithm: "sha256",
-                    amountShannons: 10n,
-                    paymentHash: hexToBytes(FULL_HASH_R),
-                    expiryMs: 5000n,
-                    localKeyCommitmentNumber: 1,
-                    remoteTlcPubkey: new Uint8Array(33),
-                },
-            ],
-            "legacy",
-        );
+        const [first, second] = toPolicyViewTlcs([
+            {
+                id: 1,
+                direction: "received",
+                hashAlgorithm: "ckb-hash",
+                amountShannons: 10n,
+                paymentHash: hexToBytes(FULL_HASH_R),
+                expiryMs: 5000n,
+                localKeyCommitmentNumber: 1,
+                remoteTlcPubkey: new Uint8Array(33),
+            },
+            {
+                id: 2,
+                direction: "received",
+                hashAlgorithm: "sha256",
+                amountShannons: 10n,
+                paymentHash: hexToBytes(FULL_HASH_R),
+                expiryMs: 5000n,
+                localKeyCommitmentNumber: 1,
+                remoteTlcPubkey: new Uint8Array(33),
+            },
+        ]);
         expect(first?.hashAlgorithm).toBe("ckb-hash");
         expect(second?.hashAlgorithm).toBe("sha256");
         expect(first).not.toEqual(second);
     });
 
     it("orders the entries by what they bind, not by the order the node sent them", () => {
-        const tlcs = toPolicyViewTlcs(
-            [
-                {
-                    id: 1,
-                    direction: "received",
-                    hashAlgorithm: "ckb-hash",
-                    amountShannons: 10n,
-                    paymentHash: hexToBytes(FULL_HASH_R),
-                    expiryMs: 5000n,
-                    localKeyCommitmentNumber: 1,
-                    remoteTlcPubkey: new Uint8Array(33),
-                },
-                {
-                    id: 2,
-                    direction: "offered",
-                    hashAlgorithm: "ckb-hash",
-                    amountShannons: 20n,
-                    paymentHash: hexToBytes(FULL_HASH_A),
-                    expiryMs: 6000n,
-                    localKeyCommitmentNumber: 1,
-                    remoteTlcPubkey: new Uint8Array(33),
-                },
-            ],
-            "legacy",
-        );
+        const tlcs = toPolicyViewTlcs([
+            {
+                id: 1,
+                direction: "received",
+                hashAlgorithm: "ckb-hash",
+                amountShannons: 10n,
+                paymentHash: hexToBytes(FULL_HASH_R),
+                expiryMs: 5000n,
+                localKeyCommitmentNumber: 1,
+                remoteTlcPubkey: new Uint8Array(33),
+            },
+            {
+                id: 2,
+                direction: "offered",
+                hashAlgorithm: "ckb-hash",
+                amountShannons: 20n,
+                paymentHash: hexToBytes(FULL_HASH_A),
+                expiryMs: 6000n,
+                localKeyCommitmentNumber: 1,
+                remoteTlcPubkey: new Uint8Array(33),
+            },
+        ]);
         expect(tlcs.map((tlc) => tlc.direction)).toEqual(["offered", "received"]);
     });
 });
@@ -174,7 +148,7 @@ describe("judgeCommitment", () => {
                             direction: "offered",
                             hashAlgorithm: "ckb-hash" as const,
                             boundPaymentHash: HASH_A,
-                            fullPaymentHash: null,
+                            fullPaymentHash: FULL_HASH_A,
                             amountShannons: "100",
                             expirySeconds: "50",
                         },
@@ -195,7 +169,7 @@ describe("judgeCommitment", () => {
                         direction: "offered",
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_A,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_A,
                         amountShannons: "100",
                         expirySeconds: "50",
                     },
@@ -217,7 +191,7 @@ describe("judgeCommitment", () => {
                                 direction: "offered",
                                 hashAlgorithm: "ckb-hash" as const,
                                 boundPaymentHash: HASH_A,
-                                fullPaymentHash: null,
+                                fullPaymentHash: FULL_HASH_A,
                                 amountShannons: "100",
                                 expirySeconds: "50",
                             },
@@ -242,7 +216,7 @@ describe("judgeCommitment", () => {
                                 direction: "offered",
                                 hashAlgorithm: "ckb-hash" as const,
                                 boundPaymentHash: HASH_A,
-                                fullPaymentHash: null,
+                                fullPaymentHash: FULL_HASH_A,
                                 amountShannons: "100",
                                 expirySeconds: "50",
                             },
@@ -275,7 +249,7 @@ describe("judgeCommitment", () => {
                                 direction: "offered",
                                 hashAlgorithm: "ckb-hash" as const,
                                 boundPaymentHash: HASH_A,
-                                fullPaymentHash: null,
+                                fullPaymentHash: FULL_HASH_A,
                                 amountShannons: "100",
                                 expirySeconds: "50",
                             },
@@ -347,7 +321,7 @@ describe("judgeCommitment", () => {
                         direction: "offered",
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_A,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_A,
                         amountShannons: "100",
                         expirySeconds: "50",
                     },
@@ -365,7 +339,7 @@ describe("judgeCommitment", () => {
                             direction: "offered",
                             hashAlgorithm: "ckb-hash" as const,
                             boundPaymentHash: HASH_A,
-                            fullPaymentHash: null,
+                            fullPaymentHash: FULL_HASH_A,
                             amountShannons: "100",
                             expirySeconds: "50",
                         },
@@ -391,7 +365,7 @@ describe("judgeCommitment", () => {
                     direction: "offered",
                     hashAlgorithm: "ckb-hash" as const,
                     boundPaymentHash: HASH_A,
-                    fullPaymentHash: null,
+                    fullPaymentHash: FULL_HASH_A,
                     amountShannons: "60",
                     expirySeconds: "50",
                 },
@@ -399,7 +373,7 @@ describe("judgeCommitment", () => {
                     direction: "offered",
                     hashAlgorithm: "ckb-hash" as const,
                     boundPaymentHash: HASH_A,
-                    fullPaymentHash: null,
+                    fullPaymentHash: FULL_HASH_A,
                     amountShannons: second,
                     expirySeconds: "51",
                 },
@@ -432,7 +406,7 @@ describe("judgeCommitment", () => {
                         direction: "offered",
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_A,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_A,
                         amountShannons: "60",
                         expirySeconds: "50",
                     },
@@ -454,7 +428,7 @@ describe("judgeCommitment", () => {
                         direction: "offered" as const,
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_A,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_A,
                         amountShannons: "50",
                         expirySeconds: "50",
                     },
@@ -535,7 +509,7 @@ describe("judgeCommitment", () => {
                                 direction: "offered",
                                 hashAlgorithm: "ckb-hash" as const,
                                 boundPaymentHash: HASH_A,
-                                fullPaymentHash: null,
+                                fullPaymentHash: FULL_HASH_A,
                                 amountShannons: "50",
                                 expirySeconds: "50",
                             },
@@ -571,7 +545,7 @@ describe("judgeCommitment", () => {
                                 direction: "offered",
                                 hashAlgorithm: "ckb-hash" as const,
                                 boundPaymentHash: HASH_A,
-                                fullPaymentHash: null,
+                                fullPaymentHash: FULL_HASH_A,
                                 amountShannons: "30",
                                 expirySeconds: "50",
                             },
@@ -598,7 +572,7 @@ describe("judgeCommitment", () => {
                 direction: "offered" as const,
                 hashAlgorithm: "ckb-hash" as const,
                 boundPaymentHash: HASH_A,
-                fullPaymentHash: null,
+                fullPaymentHash: FULL_HASH_A,
                 amountShannons: "100",
                 expirySeconds: "50",
             };
@@ -633,7 +607,7 @@ describe("judgeCommitment", () => {
                         direction: "offered",
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_A,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_A,
                         amountShannons: "100",
                         expirySeconds: "50",
                     },
@@ -648,7 +622,7 @@ describe("judgeCommitment", () => {
                         direction: "offered" as const,
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_A,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_A,
                         amountShannons: "100",
                         expirySeconds: "60",
                     },
@@ -679,7 +653,7 @@ describe("judgeCommitment", () => {
                         direction: "offered",
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_A,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_A,
                         amountShannons: "100",
                         expirySeconds: "50",
                     },
@@ -713,7 +687,7 @@ describe("judgeCommitment", () => {
                             direction: "received",
                             hashAlgorithm: "ckb-hash" as const,
                             boundPaymentHash: HASH_R,
-                            fullPaymentHash: null,
+                            fullPaymentHash: FULL_HASH_R,
                             amountShannons: "100",
                             expirySeconds: "50",
                         },
@@ -722,6 +696,34 @@ describe("judgeCommitment", () => {
                 NO_RECORDS,
             );
             expect(next.tlcs).toHaveLength(1);
+        });
+
+        // What the view charged counts on both sides of the comparison, so a part still shown draws nothing new.
+        it("signs a view that keeps showing a part under a closed intent it already charged", () => {
+            const previous: PolicyViewSnapshot = {
+                exposureShannons: "850",
+                tlcs: [off(HASH_A, "50", "50", "ckb-hash")],
+                chargedShannons: { [HASH_A]: "100" },
+                creditedShannons: {},
+            };
+            const next = judgeCommitment(
+                "remote",
+                { remote: previous, local: UNUSED_VIEW },
+                { exposureShannons: 850n, tlcs: [off(HASH_A, "50", "50", "ckb-hash")] },
+                {
+                    intents: new Map([
+                        [HASH_A, { version: 1 as const, paymentHash: FULL_HASH_A, maxShannons: "150", open: false, channelIndexes: [] }],
+                    ]),
+                    invoices: new Map(),
+                    otherChannels: [],
+                },
+            );
+            expect(next).toEqual<PolicyViewSnapshot>({
+                exposureShannons: "850",
+                tlcs: [off(HASH_A, "50", "50", "ckb-hash")],
+                chargedShannons: { [HASH_A]: "100" },
+                creditedShannons: {},
+            });
         });
     });
 
@@ -733,7 +735,7 @@ describe("judgeCommitment", () => {
                     direction: "offered",
                     hashAlgorithm: "ckb-hash" as const,
                     boundPaymentHash: HASH_A,
-                    fullPaymentHash: null,
+                    fullPaymentHash: FULL_HASH_A,
                     amountShannons: "100",
                     expirySeconds: "50",
                 },
@@ -741,7 +743,7 @@ describe("judgeCommitment", () => {
                     direction: "offered",
                     hashAlgorithm: "ckb-hash" as const,
                     boundPaymentHash: HASH_B,
-                    fullPaymentHash: null,
+                    fullPaymentHash: FULL_HASH_B,
                     amountShannons: "100",
                     expirySeconds: "50",
                 },
@@ -758,7 +760,7 @@ describe("judgeCommitment", () => {
                         direction: "offered",
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_A,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_A,
                         amountShannons: "100",
                         expirySeconds: "50",
                     },
@@ -822,7 +824,7 @@ describe("judgeCommitment", () => {
                         direction: "offered",
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_A,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_A,
                         amountShannons: "100",
                         expirySeconds: "50",
                     },
@@ -830,7 +832,7 @@ describe("judgeCommitment", () => {
                         direction: "offered",
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_B,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_B,
                         amountShannons: "70",
                         expirySeconds: "50",
                     },
@@ -867,7 +869,7 @@ describe("judgeCommitment", () => {
                         direction: "offered",
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_A,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_A,
                         amountShannons: "100",
                         expirySeconds: "50",
                     },
@@ -875,7 +877,7 @@ describe("judgeCommitment", () => {
                         direction: "received",
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_R,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_R,
                         amountShannons: "30",
                         expirySeconds: "50",
                     },
@@ -1022,7 +1024,7 @@ describe("judgeCommitment", () => {
                         direction: "offered" as const,
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_A,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_A,
                         amountShannons: "10",
                         expirySeconds: String(index),
                     })),
@@ -1054,7 +1056,7 @@ describe("judgeCommitment", () => {
                     direction: "offered" as const,
                     hashAlgorithm: "ckb-hash" as const,
                     boundPaymentHash: HASH_A,
-                    fullPaymentHash: null,
+                    fullPaymentHash: FULL_HASH_A,
                     amountShannons: "10",
                     expirySeconds: String(index),
                 })),
@@ -1079,6 +1081,49 @@ describe("judgeCommitment", () => {
             );
             expect(next.chargedShannons).toEqual({ [HASH_A]: "130" });
         });
+
+        // The witness cannot tell the two apart, so one of them left and the other is still shown.
+        it("charges one copy when one of two identical TLCs leaves", () => {
+            const next = judgeCommitment(
+                "remote",
+                {
+                    remote: {
+                        exposureShannons: "800",
+                        tlcs: [off(HASH_A, "100", "50", "ckb-hash"), off(HASH_A, "100", "50", "ckb-hash")],
+                        chargedShannons: {},
+                        creditedShannons: {},
+                    },
+                    local: UNUSED_VIEW,
+                },
+                { exposureShannons: 800n, tlcs: [off(HASH_A, "100", "50", "ckb-hash")] },
+                NO_RECORDS,
+            );
+            expect(next.chargedShannons).toEqual({ [HASH_A]: "100" });
+        });
+
+        it("charges a TLC that left beside a new one under its hash and expiry of another amount", () => {
+            const next = judgeCommitment(
+                "remote",
+                {
+                    remote: {
+                        exposureShannons: "900",
+                        tlcs: [off(HASH_A, "100", "50", "ckb-hash")],
+                        chargedShannons: {},
+                        creditedShannons: {},
+                    },
+                    local: UNUSED_VIEW,
+                },
+                { exposureShannons: 860n, tlcs: [off(HASH_A, "40", "50", "ckb-hash")] },
+                {
+                    intents: new Map([
+                        [HASH_A, { version: 1 as const, paymentHash: FULL_HASH_A, maxShannons: "140", open: true, channelIndexes: [] }],
+                    ]),
+                    invoices: new Map(),
+                    otherChannels: [],
+                },
+            );
+            expect(next.chargedShannons).toEqual({ [HASH_A]: "100" });
+        });
     });
 
     describe("step 3: a released preimage must be paid for", () => {
@@ -1089,7 +1134,7 @@ describe("judgeCommitment", () => {
                     direction: "received",
                     hashAlgorithm: "ckb-hash" as const,
                     boundPaymentHash: HASH_R,
-                    fullPaymentHash: null,
+                    fullPaymentHash: FULL_HASH_R,
                     amountShannons: "100",
                     expirySeconds: "50",
                 },
@@ -1183,7 +1228,7 @@ describe("judgeCommitment", () => {
                         direction: "received",
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_R,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_R,
                         amountShannons: "60",
                         expirySeconds: "50",
                     },
@@ -1258,7 +1303,7 @@ describe("judgeCommitment", () => {
                         direction: "offered",
                         hashAlgorithm: "ckb-hash" as const,
                         boundPaymentHash: HASH_A,
-                        fullPaymentHash: null,
+                        fullPaymentHash: FULL_HASH_A,
                         amountShannons: "100",
                         expirySeconds: "50",
                     },
@@ -1530,6 +1575,25 @@ describe("judgeCommitment", () => {
             expect(next.tlcs).toHaveLength(2);
         });
 
+        // The guard reads what a message adds: the preimage does not open the TLC the view already listed.
+        it("keeps signing a TLC under another algorithm the view listed before the release", () => {
+            const next = judgeCommitment(
+                "remote",
+                {
+                    remote: {
+                        exposureShannons: "1000",
+                        tlcs: [rec(HASH_R, "100", "50", "ckb-hash"), rec(HASH_R, "50", "60", "sha256")],
+                        chargedShannons: {},
+                        creditedShannons: {},
+                    },
+                    local: UNUSED_VIEW,
+                },
+                { exposureShannons: 1000n, tlcs: [rec(HASH_R, "100", "50", "ckb-hash"), rec(HASH_R, "50", "60", "sha256")] },
+                released(),
+            );
+            expect(next.tlcs).toEqual([rec(HASH_R, "100", "50", "ckb-hash"), rec(HASH_R, "50", "60", "sha256")]);
+        });
+
         it("lets an offered TLC sit beside a held TLC whose preimage is not released", () => {
             const next = judgeCommitment(
                 "remote",
@@ -1666,16 +1730,6 @@ describe("judgeCommitment", () => {
             expect(refusal.message).toBe(`the remote commitment offers a TLC under ${HASH_A}, which no debit intent covers`);
         });
 
-        it("takes an offered TLC binding no full hash as its intent's, by the bound hash alone", () => {
-            const next = judgeCommitment(
-                "remote",
-                { remote: OPENING, local: UNUSED_VIEW },
-                { exposureShannons: 900n, tlcs: [off(HASH_A, "100", "50", "ckb-hash")] },
-                INTENT_A,
-            );
-            expect(next.tlcs).toEqual([off(HASH_A, "100", "50", "ckb-hash")]);
-        });
-
         it("tells two offered TLCs apart by the full hash alone: the one replacing the other is a twin", () => {
             const shown: PolicyViewSnapshot = {
                 exposureShannons: "900",
@@ -1692,43 +1746,6 @@ describe("judgeCommitment", () => {
                 ),
             );
             expect(refusal.message).toContain(`offers a TLC under ${TWIN_A}`);
-        });
-
-        it("reads the same replacement under legacy as the same entry, charging nothing", () => {
-            const shown: PolicyViewSnapshot = {
-                exposureShannons: "900",
-                tlcs: [off(HASH_A, "100", "50", "ckb-hash")],
-                chargedShannons: {},
-                creditedShannons: {},
-            };
-            const next = judgeCommitment(
-                "remote",
-                { remote: shown, local: UNUSED_VIEW },
-                { exposureShannons: 900n, tlcs: [off(HASH_A, "100", "50", "ckb-hash")] },
-                INTENT_A,
-            );
-            expect(next).toEqual(shown);
-        });
-
-        it("sums growth under one intent across a legacy channel and a full-hash channel", () => {
-            const legacy: PolicyViewSnapshot = {
-                exposureShannons: "500",
-                tlcs: [off(HASH_A, "60", "50", "ckb-hash")],
-                chargedShannons: {},
-                creditedShannons: {},
-            };
-            const context = (max: string): BalanceRuleContext => ({
-                intents: new Map([
-                    [HASH_A, { version: 1 as const, paymentHash: FULL_HASH_A, maxShannons: max, open: true, channelIndexes: [] }],
-                ]),
-                invoices: new Map(),
-                otherChannels: [{ remote: legacy, local: legacy }],
-            });
-            const next = { exposureShannons: 950n, tlcs: [offFull(FULL_HASH_A, "50", "50")] };
-            expect(
-                policyRefusal(() => judgeCommitment("remote", { remote: OPENING, local: UNUSED_VIEW }, next, context("109"))).message,
-            ).toBe(`the remote view draws 110 shannons under ${HASH_A}, above its debit intent of 109`);
-            expect(() => judgeCommitment("remote", { remote: OPENING, local: UNUSED_VIEW }, next, context("110"))).not.toThrow();
         });
 
         it("asks payment for the invoice's own TLC, bound whole, when it leaves", () => {
@@ -1866,20 +1883,6 @@ describe("judgeCommitment", () => {
             ).toBe(`the remote commitment adds a TLC under ${HASH_R} locked with another algorithm than its released invoice`);
         });
 
-        it("takes a received TLC binding no full hash as the released invoice's, by the bound hash alone", () => {
-            const holding: PolicyViewSnapshot = {
-                exposureShannons: "1000",
-                tlcs: [rec(HASH_R, "100", "50", "ckb-hash")],
-                chargedShannons: {},
-                creditedShannons: {},
-            };
-            expect(
-                policyRefusal(() =>
-                    judgeCommitment("remote", { remote: holding, local: UNUSED_VIEW }, { exposureShannons: 1000n, tlcs: [] }, RELEASED_R),
-                ).message,
-            ).toBe("the remote commitment lowers the holdings by 100 shannons, which no offered TLC took");
-        });
-
         // The twin rule reads offered TLCs: a received one is the invoices' to judge, and under no invoice it is nobody's.
         it("leaves a received TLC under an intent's key to the invoices, twin or not", () => {
             const next = judgeCommitment(
@@ -1997,7 +2000,7 @@ describe("judgeClosingTx", () => {
                     direction: "received",
                     hashAlgorithm: "ckb-hash" as const,
                     boundPaymentHash: HASH_R,
-                    fullPaymentHash: null,
+                    fullPaymentHash: FULL_HASH_R,
                     amountShannons: "1",
                     expirySeconds: "50",
                 },
