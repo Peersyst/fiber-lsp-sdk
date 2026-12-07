@@ -1,7 +1,25 @@
 {
     "name": "@peersyst/fiber-lsp-sdk",
-    "version": "0.0.0",
+    "version": "0.1.0-alpha.0",
     "description": "Device signer SDK for Fiber (Nervos Lightning) hosted-LSP integrations: key derivation, musig2 partial signatures, signing policy, and typed fiber RPC client.",
+    "keywords": [
+        "fiber",
+        "nervos",
+        "ckb",
+        "lightning",
+        "lsp",
+        "musig2",
+        "signer"
+    ],
+    "license": "MIT",
+    "homepage": "https://github.com/Peersyst/fiber-lsp-sdk#readme",
+    "bugs": {
+        "url": "https://github.com/Peersyst/fiber-lsp-sdk/issues"
+    },
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/Peersyst/fiber-lsp-sdk.git"
+    },
     "main": "./dist/index.js",
     "module": "./dist/index.mjs",
     "types": "./dist/index.d.ts",
@@ -18,6 +36,9 @@
     "sideEffects": false,
     "engines": {
         "node": ">=20.19.0"
+    },
+    "publishConfig": {
+        "access": "public"
     },
     "packageManager": "pnpm@10.29.3",
     "scripts": {
