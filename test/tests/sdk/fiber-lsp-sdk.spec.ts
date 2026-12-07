@@ -10,6 +10,7 @@ import { UINT64_MAX } from "../../../src/common";
 import type { FiberLspSdkOptions, SdkContext, SdkEvent, SdkPaymentRecord, SdkTenantRegistrationRequest } from "../../../src/sdk";
 import {
     ActivityTracker,
+    DEFAULT_INITIAL_COMMITMENTS_TIMEOUT_MS,
     DEFAULT_POLL_INTERVAL_MS,
     DeviceChannelList,
     FiberLspSdk,
@@ -19,10 +20,11 @@ import {
 } from "../../../src/sdk";
 import type { ChannelSigningTransition } from "../../../src/protocol";
 import type { IFetchLike } from "../../../src/rpc";
-import { RPC_CALL_FAILED_CODE } from "../../../src/rpc";
+import { RPC_CALL_FAILED_CODE, RpcError, RpcUnauthorizedError } from "../../../src/rpc";
 import type { SignerRefusal } from "../../../src/signer";
 import { FetchMock, ScriptedNode } from "../../mocks/rpc";
 import { InMemorySignerStorage } from "../../mocks/policy";
+import { RandomBytesMock } from "../../mocks/signer";
 import { flush } from "../../utils/flush";
 import { signInvoice } from "../../utils/invoice-signing";
 import { TimerMock } from "../../mocks/common";
@@ -36,18 +38,15 @@ import {
     SIGNING_DEBUG_DEADLINE_MS,
     SIGNING_MILLISECONDS_PER_EPOCH,
     openSigningChannel,
-    secondSessionStatus,
     signatureSubmissionCall,
     signedEventOf,
     signingCommitmentLock,
     signingRequestIdOf,
-    stageSecondSession,
     withSigningDeadline,
 } from "../../utils/signing-channel";
 import {
     loadSigningVectors,
     signingCaseOf,
-    signingStatusField,
     watchtowerApprovalOf,
     watchtowerSpendOf,
     watchtowerStatusField,
@@ -63,6 +62,8 @@ const TOKEN = "En0KEwoEMTIzNBgDIgkKBwgKEgMYgAgSJAgAEiDs-token_example=";
 const CHANNEL_ID = `0x${"1f".repeat(32)}`;
 const POLL_INTERVAL_MS = 7_000;
 const NOW_MS = 1_791_367_200_250;
+// A millisecond before the signing vectors' first watchtower request expires, at 1760601800000.
+const WATCHTOWER_NOW_MS = 1_760_601_799_999;
 const signing = loadSigningVectors();
 const SIGNING_CHANNEL_ID = signing.channel.channel_id;
 const DEV_NETWORK = {
@@ -224,6 +225,8 @@ async function signingHarness(
         rpcUrl: RPC_URL,
         lspPubkey: hexToBytes(signing.peer.funding_pubkey),
         fetch: node.fetch,
+        // The channel's draws, scripted with the seeds of the vectors' next material.
+        randomBytes: channel.random.randomBytes,
         timer: new TimerMock(),
         now: () => NOW_MS,
         pollIntervalMs: POLL_INTERVAL_MS,
@@ -231,6 +234,17 @@ async function signingHarness(
     });
     sdk.onEvent((event) => events.push(event));
     return { sdk, node, events };
+}
+
+// The channel step's work on the opening's tick, done at once: the node lists the channel where fiber takes its funding tx.
+function signsInitialCommitmentsOnTick(sdk: FiberLspSdk): jest.SpyInstance<void, []> {
+    return jest.spyOn(contextOf(sdk).poller, "pollNow").mockImplementation(() => {
+        contextOf(sdk).listedStates.set(OPENING_CHANNEL_ID, {
+            channelId: OPENING_CHANNEL_ID,
+            stateName: "SigningCommitment",
+            stateFlags: ["OUR_COMMITMENT_SIGNED_SENT", "THEIR_COMMITMENT_SIGNED_SENT", "COMMITMENT_SIGNED_SENT"],
+        });
+    });
 }
 
 async function tickOver(h: SigningHarness, status: unknown, submits: boolean, watchtowerStatus: unknown = IDLE): Promise<void> {
@@ -396,22 +410,35 @@ describe("FiberLspSdk", () => {
                 new RangeError("network.millisecondsPerEpoch must be an integer between 1 and 9007199254740991, got 0"),
             ],
             [
-                "a nonce reuse mode in another case",
-                { nonceReuse: "ALLOW" as never },
+                "a randomness source that is not a function",
+                { randomBytes: {} as never },
                 MASTER_SEED,
-                new TypeError("options.nonceReuse must be one of refuse, allow"),
+                new TypeError("randomBytes must be a function"),
+            ],
+            ["a null randomness source", { randomBytes: null as never }, MASTER_SEED, new TypeError("randomBytes must be a function")],
+            [
+                "a null wait for the first two commitments",
+                { initialCommitmentsTimeoutMs: null as never },
+                MASTER_SEED,
+                new RangeError("initialCommitmentsTimeoutMs must be an integer between 1 and 2147483647, got null"),
             ],
             [
-                "a null nonce reuse mode",
-                { nonceReuse: null as never },
+                "a wait of 0 for the first two commitments",
+                { initialCommitmentsTimeoutMs: 0 },
                 MASTER_SEED,
-                new TypeError("options.nonceReuse must be one of refuse, allow"),
+                new RangeError("initialCommitmentsTimeoutMs must be an integer between 1 and 2147483647, got 0"),
             ],
             [
-                "a nonce reuse mode that is a number",
-                { nonceReuse: 1 as never },
+                "a fractional wait for the first two commitments",
+                { initialCommitmentsTimeoutMs: 1.5 },
                 MASTER_SEED,
-                new TypeError("options.nonceReuse must be one of refuse, allow"),
+                new RangeError("initialCommitmentsTimeoutMs must be an integer between 1 and 2147483647, got 1.5"),
+            ],
+            [
+                "a wait for the first two commitments past the timer ceiling",
+                { initialCommitmentsTimeoutMs: 2 ** 31 },
+                MASTER_SEED,
+                new RangeError("initialCommitmentsTimeoutMs must be an integer between 1 and 2147483647, got 2147483648"),
             ],
             [
                 "a watchtower approval that is not an object",
@@ -446,9 +473,10 @@ describe("FiberLspSdk", () => {
             ["the mainnet preset", { network: "mainnet" as const }],
             ["a development chain", { network: DEV_NETWORK }],
             ["no clock", { now: undefined }],
-            ["no nonce reuse mode", { nonceReuse: undefined }],
-            ["nonce reuse refused", { nonceReuse: "refuse" as const }],
-            ["nonce reuse allowed", { nonceReuse: "allow" as const }],
+            ["no randomness source", { randomBytes: undefined }],
+            ["the default wait for the first two commitments", { initialCommitmentsTimeoutMs: undefined }],
+            ["a wait of 1 ms for the first two commitments", { initialCommitmentsTimeoutMs: 1 }],
+            ["a wait for the first two commitments at the timer ceiling", { initialCommitmentsTimeoutMs: 2 ** 31 - 1 }],
             ["no watchtower approval", { watchtower: undefined }],
             ["the vectors' watchtower approval", { watchtower: APPROVAL }],
         ])("accepts %s", (_, overrides) => {
@@ -467,11 +495,56 @@ describe("FiberLspSdk", () => {
             );
         });
 
+        it("defaults the randomness source to the runtime's, and refuses to when the runtime has none", () => {
+            expect(() =>
+                withRuntime({ crypto: { getRandomValues: (array: Uint8Array) => array } }, () => harness({ randomBytes: undefined })),
+            ).not.toThrow();
+            const thrown = withRuntime({ crypto: undefined }, () => refusalOf(SdkError, () => harness({ randomBytes: undefined })));
+            expect(thrown).toEqual(
+                new SdkError("randomness_unavailable", "this runtime has no crypto.getRandomValues: pass randomBytes in the options"),
+            );
+            expect(thrown.code).toBe("randomness_unavailable");
+        });
+
+        it("never reads the runtime's randomness when the host passes its own", () => {
+            expect(() =>
+                withRuntime({ crypto: undefined }, () => harness({ randomBytes: new RandomBytesMock().randomBytes })),
+            ).not.toThrow();
+        });
+
         it("defaults fetch to the runtime's, and refuses to when the runtime has none", () => {
             expect(() => withRuntime({ fetch: () => undefined }, () => harness({ fetch: undefined }))).not.toThrow();
             expect(() => withRuntime({ fetch: undefined }, () => harness({ fetch: undefined }))).toThrow(
                 new TypeError("this runtime has no fetch: pass one in the options"),
             );
+        });
+    });
+
+    describe("the node's refusal of the token", () => {
+        it.each<[string, (sdk: FiberLspSdk) => Promise<unknown>, string]>([
+            ["listChannels()", (sdk) => sdk.listChannels(), "list_channels"],
+            ["getBalance()", (sdk) => sdk.getBalance(), "list_channels"],
+            [
+                "prepareChannelOpen()",
+                (sdk) => sdk.prepareChannelOpen("72000000000", OPENING_USER_LOCK),
+                "open_channel_with_external_funding",
+            ],
+        ])("reaches the host from %s as unauthorized, the node's refusal as its cause", async (_, call, method) => {
+            const { sdk, node } = idleHarness();
+            node.error(-32999, "Unauthorized: token expired");
+            const error = await rejection(call(sdk));
+            expect(error).toBeInstanceOf(SdkError);
+            expect(error).toMatchObject({ code: "unauthorized", message: "the node refuses the token: Unauthorized: token expired" });
+            expect((error as SdkError).cause).toBeInstanceOf(RpcUnauthorizedError);
+            expect((error as SdkError).cause).toMatchObject({ method, code: -32999 });
+        });
+
+        it("lets another refusal of the node through as itself", async () => {
+            const { sdk, node } = idleHarness();
+            node.error(-32000, "node is syncing");
+            const error = await rejection(sdk.listChannels());
+            expect(error).toBeInstanceOf(RpcError);
+            expect(error).not.toBeInstanceOf(SdkError);
         });
     });
 
@@ -513,6 +586,20 @@ describe("FiberLspSdk", () => {
 
         it.each(["testnet", "mainnet"] as const)("takes the %s epoch of a release build, 4 h, from the preset", (network) => {
             expect(contextOf(harness({ network }).sdk).network.millisecondsPerEpoch).toBe(14_400_000);
+        });
+
+        it("hands the signer the host's randomness source", () => {
+            const random = new RandomBytesMock();
+            const { dispatch } = contextOf(harness({ randomBytes: random.randomBytes }).sdk);
+            expect((dispatch as unknown as { randomBytes: unknown }).randomBytes).toBe(random.randomBytes);
+        });
+
+        it.each<[string, number | undefined, number]>([
+            ["thirty seconds by default", undefined, DEFAULT_INITIAL_COMMITMENTS_TIMEOUT_MS],
+            ["the host's", 1, 1],
+        ])("gives an opening %s to wait for its first two commitments", (_, initialCommitmentsTimeoutMs, expected) => {
+            expect(DEFAULT_INITIAL_COMMITMENTS_TIMEOUT_MS).toBe(30_000);
+            expect(contextOf(harness({ initialCommitmentsTimeoutMs }).sdk).initialCommitmentsTimeoutMs).toBe(expected);
         });
 
         it("keeps the store the policy engine writes, and the identity of the master seed", async () => {
@@ -702,6 +789,24 @@ describe("FiberLspSdk", () => {
             expect(h.timer.pending).toBe(0);
         });
 
+        it("reports the node's refusal of the token as an unauthorized ERROR, so the host knows to register again", async () => {
+            const h = await signingHarness({});
+            h.node.error(-32999, "Unauthorized").error(-32999, "Unauthorized").error(-32999, "Unauthorized");
+            h.sdk.connect();
+            await flush();
+            h.sdk.disconnect();
+            expect(h.node.calls()).toEqual([
+                LIST_CHANNELS_WITH_CLOSED_CALL,
+                signingStatusCall(SIGNING_CHANNEL_ID),
+                watchtowerStatusCall(SIGNING_CHANNEL_ID),
+            ]);
+            expect(h.events).toHaveLength(3);
+            for (const event of h.events) {
+                expect(event).toMatchObject({ type: "ERROR", error: { code: "unauthorized" } });
+                expect(event.type === "ERROR" && event.error.cause).toBeInstanceOf(RpcUnauthorizedError);
+            }
+        });
+
         it("disconnects without throwing when the host's cancel does", () => {
             const timer = new TimerMock();
             const throwing = {
@@ -807,54 +912,6 @@ describe("FiberLspSdk", () => {
                 ),
             ]);
         });
-
-        // Signs the slot's first session before the facade is built, so its first tick serves the second.
-        async function servedSlot(overrides: Partial<FiberLspSdkOptions>): Promise<SigningHarness> {
-            return signingHarness(overrides, async (channel) => {
-                await stageSecondSession(signing, channel);
-                const first = await channel.dispatch.handle(SIGNING_CHANNEL_ID, signingStatusField(sent));
-                if (first.kind !== "signed") throw new Error(`the slot's first session was ${first.kind}`);
-            });
-        }
-
-        it("serves a second session on a served slot under nonceReuse allow, as a warning", async () => {
-            const h = await servedSlot({ nonceReuse: "allow" });
-            const second = secondSessionStatus(signing);
-            await tickOver(h, second.value, true);
-            expect(h.node.calls().map((call) => call.method)).toEqual([
-                "list_channels",
-                "get_channel_signing_status",
-                "submit_channel_signature",
-                "get_watchtower_signing_status",
-                "list_channels",
-                "get_channel_signing_status",
-                "get_watchtower_signing_status",
-            ]);
-            expect(h.events).toStrictEqual([
-                withSigningDeadline(signedEventOf(signing, signingCaseOf(signing, "CompleteReceivedCommitment"), "warning")),
-            ]);
-        });
-
-        it.each([
-            ["by default", {}],
-            ["under nonceReuse refuse", { nonceReuse: "refuse" as const }],
-        ])("refuses a second session on a served slot %s", async (_, overrides) => {
-            const h = await servedSlot(overrides);
-            await tickOver(h, secondSessionStatus(signing).value, false);
-            expect(h.node.calls()).toEqual([
-                LIST_CHANNELS_WITH_CLOSED_CALL,
-                signingStatusCall(SIGNING_CHANNEL_ID),
-                watchtowerStatusCall(SIGNING_CHANNEL_ID),
-            ]);
-            expect(h.events).toStrictEqual([
-                withSigningDeadline(
-                    refusedEvent("CompleteReceivedCommitment", {
-                        code: "policy_refusal",
-                        message: "slot COMMITMENT:4 has already served a different signing session",
-                    }),
-                ),
-            ]);
-        });
     });
 
     describe("watchtower signing", () => {
@@ -864,7 +921,7 @@ describe("FiberLspSdk", () => {
         const purpose = { kind: "settlement" } as const;
 
         it("runs after the channel signing step, in the same tick, over the channels the device opened", async () => {
-            const h = await signingHarness({ watchtower: APPROVAL });
+            const h = await signingHarness({ now: () => WATCHTOWER_NOW_MS, watchtower: APPROVAL });
             await tickOver(h, IDLE, false);
             expect(h.node.calls()).toEqual([
                 LIST_CHANNELS_WITH_CLOSED_CALL,
@@ -875,13 +932,13 @@ describe("FiberLspSdk", () => {
         });
 
         it("runs after a channel signing step that signed, emitting each step's event in the order of the steps", async () => {
-            const h = await signingHarness({});
+            const h = await signingHarness({ now: () => WATCHTOWER_NOW_MS });
             await tickOver(h, sent.result.status, true, spendStatus);
             expect(h.events.map((event) => event.type)).toEqual(["SIGNING", "WATCHTOWER_SIGNING"]);
         });
 
         it("runs even when the channel signing step fails", async () => {
-            const h = await signingHarness({});
+            const h = await signingHarness({ now: () => WATCHTOWER_NOW_MS });
             // The second read of the activity list in a tick is the signing step's.
             const read = ActivityTracker.prototype.read;
             let reads = 0;
@@ -900,7 +957,7 @@ describe("FiberLspSdk", () => {
         });
 
         it("refuses every spend without the host's approval, submitting nothing", async () => {
-            const h = await signingHarness({});
+            const h = await signingHarness({ now: () => WATCHTOWER_NOW_MS });
             await tickOver(h, IDLE, false, spendStatus);
             expect(h.node.calls().at(-1)).toEqual(watchtowerStatusCall(SIGNING_CHANNEL_ID));
             expect(h.events).toStrictEqual([
@@ -919,7 +976,7 @@ describe("FiberLspSdk", () => {
         });
 
         it("judges a spend by the host's approval when given one", async () => {
-            const h = await signingHarness({ watchtower: APPROVAL });
+            const h = await signingHarness({ now: () => WATCHTOWER_NOW_MS, watchtower: APPROVAL });
             await tickOver(h, IDLE, false, spendStatus);
             expect(h.node.calls().at(-1)).toEqual(watchtowerStatusCall(SIGNING_CHANNEL_ID));
             expect(h.events).toStrictEqual([
@@ -932,8 +989,8 @@ describe("FiberLspSdk", () => {
                     error: {
                         code: "policy_refusal",
                         message:
-                            "watchtower source: input 0, spent with a zero since, is no cell descending from a signed commitment: no " +
-                            "commitment has been signed",
+                            "watchtower source: input 0, spent with a zero since, is no cell descending from a signed commitment: " +
+                            "the remote view's commitment holds another balance 0 than the settlement body, which has not settled it",
                     },
                 },
             ]);
@@ -1160,9 +1217,11 @@ describe("FiberLspSdk", () => {
                 timer: new TimerMock(),
                 now: () => NOW_MS,
                 pollIntervalMs: POLL_INTERVAL_MS,
+                randomBytes: new RandomBytesMock().randomBytes,
                 ...overrides,
             });
             sdk.onEvent((event) => events.push(event));
+            signsInitialCommitmentsOnTick(sdk);
             return { sdk, node, storage, events };
         }
 
@@ -1314,6 +1373,7 @@ describe("FiberLspSdk", () => {
                 channel_id: OPENING_CHANNEL_ID,
                 is_public: false,
                 is_acceptor: false,
+                channel_features: "0x1",
                 is_one_way: false,
                 channel_outpoint: null,
                 pubkey: OPENING_LSP_PUBKEY,
@@ -1339,7 +1399,6 @@ describe("FiberLspSdk", () => {
                 shutdown_transaction_hash: `0x${"8c".repeat(32)}`,
             };
             h.node.result({ channels: [listed, closed] });
-            // The opening's reserve waits for the layout its first commitment pins.
             await expect(h.sdk.listChannels()).resolves.toStrictEqual([
                 {
                     channelId: OPENING_CHANNEL_ID,
@@ -1349,7 +1408,7 @@ describe("FiberLspSdk", () => {
                     offeredTlcBalanceShannons: "0",
                     receivedTlcBalanceShannons: "0",
                     hasRecord: true,
-                    localReservedCkbShannons: null,
+                    localReservedCkbShannons: "10000000000",
                     fundingTxHash: OPENING_SUBMIT_ANSWER.funding_tx_hash,
                     closeTxHash: null,
                     remoteCloseScript: OPENING_PEER_LOCK,
@@ -1381,6 +1440,7 @@ describe("FiberLspSdk", () => {
                 channel_id: OPENING_CHANNEL_ID,
                 is_public: false,
                 is_acceptor: false,
+                channel_features: "0x1",
                 is_one_way: false,
                 channel_outpoint: `0x${"a3".repeat(36)}`,
                 pubkey: OPENING_LSP_PUBKEY,
@@ -1835,19 +1895,13 @@ describe("FiberLspSdk", () => {
         // With the two scripts of the opening and testnet's two cell deps, the device's fee at this rate is 100000001 shannons,
         // one past what a close's fee may take; with one cell dep, 92992425.
         const FEE_RATE = 189_393_942n;
-        const OPENING_RECORD_KEY = "fiber-lsp-sdk:channel:1791367200";
-
-        // Stands in for the first signed commitment, which pins the layout and which a prepared opening has yet to sign.
-        function pinLayout(storage: InMemorySignerStorage): void {
-            const record = JSON.parse(storage.map.get(OPENING_RECORD_KEY) ?? "null") as { pins: Record<string, unknown> };
-            storage.map.set(OPENING_RECORD_KEY, JSON.stringify({ ...record, pins: { ...record.pins, lockLayout: "fullPaymentHash" } }));
-        }
 
         function readyListed(): Record<string, unknown> {
             return {
                 channel_id: OPENING_CHANNEL_ID,
                 is_public: false,
                 is_acceptor: false,
+                channel_features: "0x1",
                 is_one_way: false,
                 channel_outpoint: `${OPENING_SUBMIT_ANSWER.funding_tx_hash}00000000`,
                 pubkey: OPENING_LSP_PUBKEY,
@@ -1879,9 +1933,12 @@ describe("FiberLspSdk", () => {
                 fetch: node.fetch,
                 timer: new TimerMock(),
                 now: () => NOW_MS,
+                randomBytes: new RandomBytesMock().randomBytes,
             });
+            const tick = signsInitialCommitmentsOnTick(sdk);
             node.result(OPENING_ANSWER);
             await sdk.prepareChannelOpen(OPENING_AMOUNT, OPENING_USER_LOCK);
+            tick.mockRestore();
             return { sdk, node, storage };
         }
 
@@ -1912,7 +1969,6 @@ describe("FiberLspSdk", () => {
 
         it("estimates the close of a channel the facade opened over its own network, asking the node's open channels", async () => {
             const h = await openedHarness("testnet");
-            pinLayout(h.storage);
             h.node.result({ channels: [readyListed()] });
             await expect(h.sdk.estimateChannelClose(OPENING_CHANNEL_ID)).resolves.toStrictEqual({
                 feeShannons: "528",
@@ -1923,7 +1979,6 @@ describe("FiberLspSdk", () => {
 
         it("estimates over the facade's network: one cell dep takes 37 bytes off the close", async () => {
             const h = await openedHarness({ ...SDK_NETWORK_PRESETS.testnet, fundingLockCellDepsCount: 1 });
-            pinLayout(h.storage);
             h.node.result({ channels: [readyListed()] });
             await expect(h.sdk.estimateChannelClose(OPENING_CHANNEL_ID)).resolves.toStrictEqual({
                 feeShannons: "491",
@@ -2042,7 +2097,8 @@ describe("FiberLspSdk", () => {
         const judged = {
             code: "policy_refusal",
             message:
-                "watchtower source: input 0, spent with a zero since, is no cell descending from a signed commitment: no commitment has been signed",
+                "watchtower source: input 0, spent with a zero since, is no cell descending from a signed commitment: " +
+                "the remote view's commitment holds another balance 0 than the settlement body, which has not settled it",
         } as const;
         const refused = {
             code: "policy_refusal",
@@ -2061,7 +2117,7 @@ describe("FiberLspSdk", () => {
         }
 
         it("judges a spend by the approval set after construction", async () => {
-            const h = await signingHarness({});
+            const h = await signingHarness({ now: () => WATCHTOWER_NOW_MS });
             await tickOver(h, IDLE, false, spendStatus);
             h.sdk.setWatchtowerApproval(APPROVAL);
             await tickOver(h, IDLE, false, spendStatus);
@@ -2069,7 +2125,7 @@ describe("FiberLspSdk", () => {
         });
 
         it("hands the policy the new approval over one given at construction", async () => {
-            const h = await signingHarness({ watchtower: { ...APPROVAL, maxFeeShannons: "1" } });
+            const h = await signingHarness({ now: () => WATCHTOWER_NOW_MS, watchtower: { ...APPROVAL, maxFeeShannons: "1" } });
             const setApproval = jest.spyOn(contextOf(h.sdk).policy, "setWatchtowerApproval");
             h.sdk.setWatchtowerApproval(APPROVAL);
             expect(setApproval).toHaveBeenCalledTimes(1);
@@ -2103,7 +2159,7 @@ describe("FiberLspSdk", () => {
                 new TypeError("approval.maxFeeShannons must be an amount in decimal shannons"),
             ],
         ])("refuses %s, leaving the previous one and asking for no tick", async (_, approval, error) => {
-            const h = await signingHarness({ watchtower: APPROVAL });
+            const h = await signingHarness({ now: () => WATCHTOWER_NOW_MS, watchtower: APPROVAL });
             const pollNow = jest.spyOn(contextOf(h.sdk).poller, "pollNow");
             expect(() => h.sdk.setWatchtowerApproval(approval as never)).toThrow(error);
             expect(pollNow).not.toHaveBeenCalled();

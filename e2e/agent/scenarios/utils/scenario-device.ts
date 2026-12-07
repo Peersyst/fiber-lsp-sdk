@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { getRandomValues } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { FiberLspSdk } from "@peersyst/fiber-lsp-sdk";
 import type {
+    IRandomBytes,
     LspOperatorClient,
     Script,
     SdkChannelOpening,
@@ -20,16 +21,14 @@ import { OPEN_CHANNEL_WITH_EXTERNAL_FUNDING_METHOD } from "../../src/agent.const
 import { loadOrCreateMasterSeed } from "../../src/agent-store";
 import { OpenResultCapture, checkedOpenResult } from "../../src/capturing-fetch";
 import { FileSignerStorage } from "../../src/file-storage";
-import { NonceCapBypassStorage } from "../../src/nonce-cap-bypass";
 import { bareLowerHex, messageOf } from "../../src/agent.utils";
 import { ckbTxHash, readCkbTxJson } from "../../src/ckb-tx";
 import { agentOperatorClient } from "../../src/json-rpc";
 import { scriptFromJson } from "../../src/open-params";
 import { liveCellLockResolver, signSighashAllInputs } from "../../src/sighash-signer";
 import { FaultyFetch } from "./faulty-fetch";
-import { advanceChainUntil, CHANNEL_CLOSED_STATE, CHANNEL_READY_STATE, fiberNodes, settleChain } from "./fiber-node";
+import { advanceChainUntil, CHANNEL_CLOSED_STATE, fiberNodes, settleChain } from "./fiber-node";
 import type { FiberChannel, FiberNewInvoice, FiberNodes } from "./fiber-node";
-import { FORCE_CLOSE_SLACK_MS, watchdogLatestMs } from "./scenario-env";
 import type { ScenarioEnv } from "./scenario-env";
 import { EVENT_TIMEOUT_MS, waitUntil } from "./wait";
 
@@ -42,7 +41,7 @@ export const INVOICE_AMOUNT_SHANNONS = "1000000";
 export const OUTBOUND_AMOUNT_SHANNONS = 100_000n;
 const OUTBOUND_INVOICE_EXPIRY_SECONDS = 3600;
 
-// Fiber's trampoline floor through the LSP: its default 1-per-mille rate, rounded up (`graph.rs:1759-1781`).
+// Fiber's trampoline floor through the LSP: its default 1-per-mille rate, rounded up (b6f722f5 `fiber/graph.rs:1721-1743`).
 export const OUTBOUND_MINIMUM_FEE_SHANNONS = ((OUTBOUND_AMOUNT_SHANNONS + 999n) / 1000n).toString();
 
 // As fiber's hosted watchtower e2e approves settlement (`lsp-remote-signer-watchtower`, step 09b).
@@ -61,34 +60,37 @@ export type RecordedEvent = {
 
 export type SigningStep = { transition: string | null; outcome: string };
 
-// A payment received as the channel's first, under nonceReuse "allow": the add, then the device's fulfil.
+// A payment received: the peer's round that adds it, then the device's that fulfils it.
 export const RECEIVED_STEPS: readonly SigningStep[] = [
-    { transition: "CompleteReceivedCommitment", outcome: "signed" }, // C@2
-    { transition: "SendRevokeAndAck", outcome: "signed" }, // R@2
-    { transition: "SendCommitmentSigned", outcome: "warning" }, // C@2
-    { transition: "CompleteReceivedRevokeAndAck", outcome: "warning" }, // R@2
-    { transition: "SendCommitmentSigned", outcome: "signed" }, // C@3
-    { transition: "CompleteReceivedRevokeAndAck", outcome: "signed" }, // R@3
-    { transition: "CompleteReceivedCommitment", outcome: "signed" }, // C@4
-    { transition: "SendRevokeAndAck", outcome: "warning" }, // R@3
-];
-
-// docs/signing.md's payment sent under nonceReuse "allow": the send, then the peer's fulfil up to a third session on C@3.
-export const SENT_STEPS: readonly SigningStep[] = [
-    { transition: "SendCommitmentSigned", outcome: "signed" }, // C@2
-    { transition: "CompleteReceivedRevokeAndAck", outcome: "signed" }, // R@2
-    { transition: "CompleteReceivedCommitment", outcome: "signed" }, // C@3
-    { transition: "SendRevokeAndAck", outcome: "warning" }, // R@2
-    { transition: "CompleteReceivedCommitment", outcome: "warning" }, // C@3
-    { transition: "SendRevokeAndAck", outcome: "signed" }, // R@3
-    { transition: "SendCommitmentSigned", outcome: "refused" }, // C@3, a third session
-];
-
-// The opening under nonceReuse "allow": the device's commitment and the peer's, both on Commitment@1.
-export const OPEN_STEPS: readonly SigningStep[] = [
+    { transition: "CompleteReceivedCommitment", outcome: "signed" },
+    { transition: "SendRevokeAndAck", outcome: "signed" },
     { transition: "SendCommitmentSigned", outcome: "signed" },
-    { transition: "CompleteReceivedCommitment", outcome: "warning" },
+    { transition: "CompleteReceivedRevokeAndAck", outcome: "signed" },
+    { transition: "SendCommitmentSigned", outcome: "signed" },
+    { transition: "CompleteReceivedRevokeAndAck", outcome: "signed" },
+    { transition: "CompleteReceivedCommitment", outcome: "signed" },
+    { transition: "SendRevokeAndAck", outcome: "signed" },
 ];
+
+// A payment sent: the device's round that adds it, then the peer's that fulfils it.
+export const SENT_STEPS: readonly SigningStep[] = [
+    { transition: "SendCommitmentSigned", outcome: "signed" },
+    { transition: "CompleteReceivedRevokeAndAck", outcome: "signed" },
+    { transition: "CompleteReceivedCommitment", outcome: "signed" },
+    { transition: "SendRevokeAndAck", outcome: "signed" },
+    { transition: "CompleteReceivedCommitment", outcome: "signed" },
+    { transition: "SendRevokeAndAck", outcome: "signed" },
+    { transition: "SendCommitmentSigned", outcome: "signed" },
+    { transition: "CompleteReceivedRevokeAndAck", outcome: "signed" },
+];
+
+// The opening: the peer's first commitment, then the device's, sent only in reply (b6f722f5 `fiber/channel.rs:12865-12875`).
+export const OPEN_STEPS: readonly SigningStep[] = [
+    { transition: "CompleteReceivedCommitment", outcome: "signed" },
+    { transition: "SendCommitmentSigned", outcome: "signed" },
+];
+
+const deviceRandomBytes: IRandomBytes = (length) => getRandomValues(new Uint8Array(length));
 
 export type ScenarioDeviceOptions = {
     /**
@@ -96,7 +98,6 @@ export type ScenarioDeviceOptions = {
      */
     faults?: FaultyFetch;
     pollIntervalMs?: number;
-    nonceCapBypass?: boolean;
 };
 
 type EventWaiter = {
@@ -205,21 +206,19 @@ export class ScenarioDevice {
             // Pinned from the scenarios' environment, never from the node the pin is meant to hold to.
             const lspPubkey = hexToBytes(bareLowerHex(env.node2Pubkey));
             const storePath = join(storeDir, SDK_STORE_FILE);
-            const build = (token?: string): FiberLspSdk => {
-                const storage = new FileSignerStorage(storePath);
-                return new FiberLspSdk(seed, {
+            const build = (token?: string): FiberLspSdk =>
+                new FiberLspSdk(seed, {
                     network: env.sdkNetwork,
-                    storage: options.nonceCapBypass === true ? new NonceCapBypassStorage(storage) : storage,
+                    storage: new FileSignerStorage(storePath),
                     rpcUrl: env.node2RpcUrl,
                     lspPubkey,
                     biscuitToken: token,
                     fetch: capture.fetch,
+                    randomBytes: deviceRandomBytes,
                     pollIntervalMs: options.pollIntervalMs ?? SCENARIO_POLL_INTERVAL_MS,
-                    nonceReuse: "allow",
                 });
-            };
             const sdk = build();
-            const tenant = await registerAgentTenant(sdk, operator, { now: Date.now, randomBytes });
+            const tenant = await registerAgentTenant(sdk, operator, { now: Date.now, randomBytes: deviceRandomBytes });
             sdk.setBiscuitToken(tenant.accessToken);
             const rebuild = (): FiberLspSdk => build(tenant.accessToken);
             const device = new ScenarioDevice(
@@ -378,21 +377,6 @@ export class ScenarioDevice {
         return channels.find((channel) => bareLowerHex(channel.channelId) === bareLowerHex(channelId));
     }
 
-    async waitForForceClose(
-        channelId: string,
-        timeoutMs: number = watchdogLatestMs(this.env.chain) + FORCE_CLOSE_SLACK_MS,
-    ): Promise<{ channel: FiberChannel; at: number }> {
-        const channel = await waitUntil(
-            `fiber#1701 to force-close ${channelId}`,
-            async () => {
-                const listed = await this.fiberChannel(channelId);
-                return listed !== undefined && listed.stateName !== CHANNEL_READY_STATE ? listed : undefined;
-            },
-            { timeoutMs },
-        );
-        return { channel, at: Date.now() };
-    }
-
     // Up to the commitment's confirmation, never to its settlement past the commitment delay.
     async confirmForceClose(channelId: string): Promise<FiberChannel> {
         const closedEvent = isChannelClosed(channelId);
@@ -407,8 +391,6 @@ export class ScenarioDevice {
         assert.equal(closed.stateName, CHANNEL_CLOSED_STATE, "the tenant's channel once its close confirmed");
         const closeTx = closed.raw.shutdown_transaction_hash;
         noteTx("close", channelId, typeof closeTx === "string" ? closeTx : "none listed");
-        // Only the tenant's side runs #1701's check: the LSP's has the tenant for an internal peer, exempt (d8dd6d28
-        // `fiber/channel.rs:4638-4641,6760-6769`).
         assert.ok(
             closed.stateFlags.includes("UNCOOPERATIVE_LOCAL"),
             `the tenant's side closed it uncooperatively, its flags are ${closed.stateFlags.join("|")}`,

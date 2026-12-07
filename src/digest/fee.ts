@@ -1,16 +1,16 @@
-import type { Script, ScriptTemplate } from "../common";
-import { assertOneOf, assertUnsignedBigInt, assertUnsignedInteger } from "../common";
+import type { Script, ScriptTemplate, Transaction } from "../common";
+import { assertUnsignedBigInt, assertUnsignedInteger } from "../common";
 import {
     CELL_DEP_LENGTH,
     CELL_INPUT_LENGTH,
-    COMMITMENT_LOCK_ARGS_LENGTHS,
-    COMMITMENT_LOCK_LAYOUTS,
+    COMMITMENT_LOCK_ARGS_LENGTH,
     FEE_RATE_WEIGHT_SCALE,
     FUNDING_CELL_WITNESS_LENGTH,
     MAX_CAPACITY_SHANNONS,
     MAX_CELL_DEPS_COUNT,
 } from "./digest.constants";
-import type { CommitmentLockLayout, CommitmentTxInput, ShutdownTxInput } from "./digest.types";
+import type { CommitmentTxInput, ShutdownTxInput } from "./digest.types";
+import { serializeTransaction } from "./tx-message";
 import { moleculeCellOutput, moleculeRawTransaction, moleculeTransaction } from "./utils";
 
 const UDT_AMOUNT_DATA_LENGTH = 16;
@@ -24,18 +24,11 @@ const BLOCK_SIZE_OVERHEAD = 4;
  * Port of fiber's `commitment_tx_size`: the block size of a mock commitment tx, fee-relevant fields zeroed.
  * @param cellDepsCount Cell deps of the funding lock plus the UDT's; mocked as zeroed deps.
  * @param udtTypeScript The channel's UDT type script, or `null` for a CKB channel.
- * @param commitmentLock The network's commitment lock template.
- * @param lockLayout The layout; the mock zeroes the args at its length (fiber's `lock_args_len`).
+ * @param commitmentLock The network's commitment lock template, its args zeroed in the mock.
  * @returns The size in bytes.
  */
-export function commitmentTxSize(
-    cellDepsCount: number,
-    udtTypeScript: Script | null,
-    commitmentLock: ScriptTemplate,
-    lockLayout: CommitmentLockLayout,
-): number {
-    assertOneOf("lockLayout", lockLayout, COMMITMENT_LOCK_LAYOUTS);
-    const mockLock: Script = { ...commitmentLock, args: new Uint8Array(COMMITMENT_LOCK_ARGS_LENGTHS[lockLayout]) };
+export function commitmentTxSize(cellDepsCount: number, udtTypeScript: Script | null, commitmentLock: ScriptTemplate): number {
+    const mockLock: Script = { ...commitmentLock, args: new Uint8Array(COMMITMENT_LOCK_ARGS_LENGTH) };
     const outputs = [moleculeCellOutput(0n, mockLock, udtTypeScript)];
     const outputsData = [udtTypeScript === null ? new Uint8Array(0) : new Uint8Array(UDT_AMOUNT_DATA_LENGTH)];
     return mockTxSize(cellDepsCount, outputs, outputsData);
@@ -52,6 +45,15 @@ export function shutdownTxSize(cellDepsCount: number, udtTypeScript: Script | nu
     const outputs = closeScripts.map((script) => moleculeCellOutput(0n, script, udtTypeScript));
     const data = udtTypeScript === null ? new Uint8Array(0) : new Uint8Array(UDT_AMOUNT_DATA_LENGTH);
     return mockTxSize(cellDepsCount, outputs, [data, data]);
+}
+
+/**
+ * Port of CKB's `serialized_size_in_block`: a transaction's molecule size, and its offset in the block's list.
+ * @param transaction The transaction.
+ * @returns The size in bytes.
+ */
+export function transactionBlockSize(transaction: Transaction): number {
+    return serializeTransaction(transaction).length + BLOCK_SIZE_OVERHEAD;
 }
 
 /**
@@ -74,12 +76,9 @@ export function calculateTxFee(feeRate: bigint, txSize: number): bigint {
  * @returns The fee in shannons.
  */
 export function calculateCommitmentTxFee(
-    input: Pick<CommitmentTxInput, "commitmentFeeRate" | "cellDepsCount" | "udtTypeScript" | "commitmentLock" | "lockLayout">,
+    input: Pick<CommitmentTxInput, "commitmentFeeRate" | "cellDepsCount" | "udtTypeScript" | "commitmentLock">,
 ): bigint {
-    return calculateTxFee(
-        input.commitmentFeeRate,
-        commitmentTxSize(input.cellDepsCount, input.udtTypeScript, input.commitmentLock, input.lockLayout),
-    );
+    return calculateTxFee(input.commitmentFeeRate, commitmentTxSize(input.cellDepsCount, input.udtTypeScript, input.commitmentLock));
 }
 
 /**

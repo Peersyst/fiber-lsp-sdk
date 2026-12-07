@@ -6,21 +6,17 @@ const BOUND_HASH = "6844f645bb03ff9d1c9c48ee5e9e971be09bf34a";
 const TWIN_HASH = BOUND_HASH + "00".repeat(12);
 
 describe("boundPaymentHashOf", () => {
-    it("keeps the 20 bytes a legacy settlement witness binds, as lowercase hex", () => {
+    it("keeps the first 20 bytes, the key payment records are filed under, as lowercase hex", () => {
         expect(boundPaymentHashOf(PAYMENT_HASH)).toBe(BOUND_HASH);
     });
 });
 
 describe("isTlcOfPaymentRecord", () => {
-    it("takes a TLC that binds no full hash as the record's, by the key alone", () => {
-        expect(isTlcOfPaymentRecord({ fullPaymentHash: null }, { paymentHash: PAYMENT_HASH })).toBe(true);
-    });
-
-    it("takes a TLC that binds the record's whole hash as the record's", () => {
+    it("takes a TLC of the record's whole hash as the record's", () => {
         expect(isTlcOfPaymentRecord({ fullPaymentHash: PAYMENT_HASH }, { paymentHash: PAYMENT_HASH })).toBe(true);
     });
 
-    it("refuses a TLC that binds a twin of the record's hash", () => {
+    it("refuses a TLC of a twin of the record's hash, which shares its key alone", () => {
         expect(isTlcOfPaymentRecord({ fullPaymentHash: TWIN_HASH }, { paymentHash: PAYMENT_HASH })).toBe(false);
     });
 });

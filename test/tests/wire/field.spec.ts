@@ -5,6 +5,7 @@ import {
     decodeMapped,
     decodeNonEmptyString,
     decodeNull,
+    decodeOrAbsent,
     decodeOrNull,
     decodeString,
     decodeUnsignedInteger,
@@ -251,5 +252,22 @@ describe("decodeOrNull", () => {
     it.each([undefined, 1, ""])("hands %p to the reader, so an absent field is refused as the value would be", (value) => {
         const read = (at: WireField): string => decodeNonEmptyString(at);
         expect(refusal(() => decodeOrNull(field(value), read)).message).toBe("root must be a non-empty string");
+    });
+});
+
+describe("decodeOrAbsent", () => {
+    it("reads an absent member as no value, without calling the reader", () => {
+        const read = jest.fn(decodeString);
+        expect(decodeOrAbsent(field(undefined), read)).toBeNull();
+        expect(read).not.toHaveBeenCalled();
+    });
+
+    it("reads anything else with the reader", () => {
+        expect(decodeOrAbsent(field("x"), decodeString)).toBe("x");
+    });
+
+    it.each([null, 1, ""])("hands %p to the reader, so an explicit null is refused as the value would be", (value) => {
+        const read = (at: WireField): string => decodeNonEmptyString(at);
+        expect(refusal(() => decodeOrAbsent(field(value), read)).message).toBe("root must be a non-empty string");
     });
 });

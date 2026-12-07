@@ -1,4 +1,5 @@
 import type { SignerErrorCode } from "../common";
+import { CHANNEL_POLICY_RECORD_VERSION } from "./policy.constants";
 import type { ChannelPinConflict, DebitIntentErrorCode, HoldInvoiceErrorCode } from "./policy.types";
 
 export class PolicyRefusalError extends Error {
@@ -100,5 +101,25 @@ export class ChannelRegistrationError extends TypeError {
         this.name = "ChannelRegistrationError";
         this.channelId = channelId;
         this.channelIndex = channelIndex;
+    }
+}
+
+export class ChannelPolicyRecordVersionError extends TypeError {
+    readonly channelIndex: number;
+
+    readonly version: number;
+
+    /**
+     * Creates the error.
+     * @param channelIndex The index the record is kept under.
+     * @param version The format version the record carries.
+     */
+    constructor(channelIndex: number, version: number) {
+        super(
+            `channel record ${channelIndex} is of format version ${version}, and this SDK reads version ${CHANNEL_POLICY_RECORD_VERSION} only`,
+        );
+        this.name = "ChannelPolicyRecordVersionError";
+        this.channelIndex = channelIndex;
+        this.version = version;
     }
 }

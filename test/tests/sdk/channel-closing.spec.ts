@@ -72,10 +72,9 @@ const FIRST_REFUSED_RATE = 189_393_942n;
 const CLOSE_CALL: SentCall = { method: "shutdown_channel", params: { channel_id: CHANNEL_ID, close_script: USER_LOCK_WIRE } };
 
 // Fiber's refusals of a close: a TLC of the device's out, a close already under way, and a channel whose close is confirmed,
-// whose actor has stopped (`fiber/channel.rs:2805-2846`, `fiber/network.rs:8265-8282`).
-const PENDING_TLCS = "Invalid state: Unable to process shutdown command, as there are pending outbound tlcs";
-const SHUTTING_DOWN =
-    "Invalid state: Trying to send shutdown message while in invalid state ShuttingDown(ShuttingDownFlags(OUR_SHUTDOWN_SENT | THEIR_SHUTDOWN_SENT))";
+// whose actor has stopped (`fiber/channel.rs:2270-2278`, `:11775-11807`, `fiber/network.rs:9258-9275`).
+const PENDING_TLCS = "Invalid state: Pending outbound TLCs prevent shutdown";
+const SHUTTING_DOWN = "Invalid state: V2 cooperative shutdown requires a ready channel";
 const NOT_FOUND = `Channel not found error: Hash256(${CHANNEL_ID})`;
 
 type Harness = {
@@ -156,6 +155,7 @@ function listedChannel(state: unknown, shutdownTransactionHash: string | null = 
         channel_id: channelId,
         is_public: false,
         is_acceptor: false,
+        channel_features: "0x1",
         is_one_way: false,
         channel_outpoint: `0x${"a3".repeat(36)}`,
         pubkey: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
@@ -608,7 +608,7 @@ describe("readSdkChannelClosing", () => {
         });
     });
 
-    it("reads closing, with the request's time, while the node closes it", async () => {
+    it("reads closing, with the request's time and the balance plus the pinned reserve, while the node closes it", async () => {
         const h = await requested();
         h.node.result({ channels: [listedChannel(SHUTTING_DOWN_STATE)] });
         await expect(readSdkChannelClosing(h.context, CHANNEL_ID)).resolves.toEqual({
@@ -616,14 +616,14 @@ describe("readSdkChannelClosing", () => {
             requestedAtMs: NOW_MS,
             closure: null,
             closeTxHash: null,
-            localSettledShannons: null,
+            localSettledShannons: "82000000000",
         });
     });
 
     it.each<[string, string, string]>([
         ["cooperatively", "COOPERATIVE", "cooperative"],
         ["by force", "UNCOOPERATIVE_LOCAL", "force"],
-    ])("reads closed %s with its closure and close tx", async (_, flags, closure) => {
+    ])("reads closed %s with its closure, its close tx and the balance plus the pinned reserve", async (_, flags, closure) => {
         const h = await requested();
         h.node.result({ channels: [listedChannel({ state_name: "Closed", state_flags: flags }, CLOSE_TX_HASH)] });
         await expect(readSdkChannelClosing(h.context, CHANNEL_ID)).resolves.toEqual({
@@ -631,7 +631,7 @@ describe("readSdkChannelClosing", () => {
             requestedAtMs: NOW_MS,
             closure,
             closeTxHash: CLOSE_TX_HASH,
-            localSettledShannons: null,
+            localSettledShannons: "82000000000",
         });
     });
 

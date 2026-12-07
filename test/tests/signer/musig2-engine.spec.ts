@@ -2,9 +2,7 @@ import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js";
 import { bytesToNumberBE, equalBytes } from "@noble/curves/utils.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { Session, keyAggExport, keyAggregate, nonceAggregate, nonceGen } from "@scure/btc-signer/musig2.js";
-import { NONCE_CONTEXTS } from "../../../src/derivation/derivation.constants";
-import type { NonceContext } from "../../../src/derivation/derivation.types";
-import { deriveChannelSeed, deriveNonceSeed } from "../../../src/derivation/device-scheme";
+import { deriveChannelSeed } from "../../../src/derivation/device-scheme";
 import { deriveChannelKeys, getCommitmentPoint, pubkeyOf } from "../../../src/derivation/fiber-scheme";
 import {
     aggregatePartialSignatures,
@@ -25,21 +23,24 @@ const PEER_SECRET_KEY = new Uint8Array(32).fill(0x77);
 const peerPubkey = pubkeyOf(PEER_SECRET_KEY);
 const PEER_NONCE_RAND = new Uint8Array(32).fill(0x07);
 const MESSAGE = new Uint8Array(32).fill(0xab);
+const NONCE_SEED = new Uint8Array(32).fill(0x5e);
+const OTHER_NONCE_SEED = new Uint8Array(32).fill(0x5f);
 
 // Regenerated per use: scure zeroes a secret nonce buffer once it signs.
 function peerNonces() {
     return nonceGen(peerPubkey, PEER_SECRET_KEY, undefined, undefined, undefined, PEER_NONCE_RAND);
 }
 
-const localPubNonce = getPublicNonce(channelKeys, 0, "COMMITMENT");
+const localPubNonce = getPublicNonce(channelKeys, NONCE_SEED);
+const otherPubNonce = getPublicNonce(channelKeys, OTHER_NONCE_SEED);
 const aggregatedNonce = nonceAggregate([localPubNonce, peerNonces().public]);
 
 const REQUEST: PartialSignRequest = {
     orderedPublicKeys: [localPubkey, peerPubkey],
     aggregatedNonce,
     message: MESSAGE,
-    commitmentNumber: 0,
-    context: "COMMITMENT",
+    nonceSeed: NONCE_SEED,
+    publicNonce: localPubNonce,
 };
 
 describe("getBasePublicKeys", () => {
@@ -78,45 +79,50 @@ describe("getChannelCommitmentPoint", () => {
 });
 
 describe("getPublicNonce", () => {
-    it("returns a deterministic 66-byte public nonce", () => {
-        expect(getPublicNonce(channelKeys, 0, "COMMITMENT")).toHaveLength(66);
-        expect(bytesToHex(getPublicNonce(channelKeys, 0, "COMMITMENT"))).toBe(bytesToHex(getPublicNonce(channelKeys, 0, "COMMITMENT")));
+    // BIP-327 `NonceGen` with the seed as `rand'`, the funding key as `sk` and its public key as `pk`, as fiber's signer
+    // builds a pool nonce (`SecNonceBuilder::new(seed).with_seckey(funding)`), the empty extra input's length hashed.
+    it("is BIP-327's NonceGen of the seed, hedged with the channel's funding key", () => {
+        const expected = nonceGen(localPubkey, channelKeys.fundingKey, undefined, undefined, undefined, NONCE_SEED).public;
+        expect(bytesToHex(getPublicNonce(channelKeys, NONCE_SEED))).toBe(bytesToHex(expected));
+        expect(localPubNonce).toHaveLength(66);
     });
 
-    // A device restored from the mnemonic must republish the exact nonces of its open slots.
-    it("is byte-identical from freshly re-derived channel keys", () => {
+    it("regenerates the same nonce from the seed, on freshly re-derived channel keys", () => {
         const restoredKeys = deriveChannelKeys(deriveChannelSeed(Uint8Array.from(MASTER_SEED), 0));
-        expect(bytesToHex(getPublicNonce(restoredKeys, 5, "REVOKE"))).toBe(bytesToHex(getPublicNonce(channelKeys, 5, "REVOKE")));
+        expect(bytesToHex(getPublicNonce(restoredKeys, Uint8Array.from(NONCE_SEED)))).toBe(bytesToHex(localPubNonce));
     });
 
-    it("is distinct per context", () => {
-        const nonces = new Set(NONCE_CONTEXTS.map((context) => bytesToHex(getPublicNonce(channelKeys, 4, context))));
-        expect(nonces.size).toBe(NONCE_CONTEXTS.length);
-    });
-
-    it("is distinct per commitment number", () => {
-        const nonces = new Set([0, 1, 2, 1000].map((n) => bytesToHex(getPublicNonce(channelKeys, n, "COMMITMENT"))));
+    it("is distinct per seed", () => {
+        const nonces = new Set(
+            [0x00, 0x01, 0x5e, 0xff].map((byte) => bytesToHex(getPublicNonce(channelKeys, new Uint8Array(32).fill(byte)))),
+        );
         expect(nonces.size).toBe(4);
     });
 
-    it("is distinct per channel", () => {
+    // A seed alone does not fix the nonce: a source that repeats or leaks its draws still meets the funding key.
+    it("mixes the funding key in: one seed under another channel is another nonce", () => {
         const otherChannel = deriveChannelKeys(deriveChannelSeed(MASTER_SEED, 1));
-        expect(bytesToHex(getPublicNonce(otherChannel, 0, "COMMITMENT"))).not.toBe(
-            bytesToHex(getPublicNonce(channelKeys, 0, "COMMITMENT")),
-        );
+        expect(bytesToHex(getPublicNonce(otherChannel, NONCE_SEED))).not.toBe(bytesToHex(localPubNonce));
+        const unhedged = nonceGen(localPubkey, undefined, undefined, undefined, undefined, NONCE_SEED).public;
+        expect(bytesToHex(unhedged)).not.toBe(bytesToHex(localPubNonce));
     });
 
-    it.each([-1, 2 ** 48])("rejects the commitment number %p", (commitmentNumber) => {
-        expect(() => getPublicNonce(channelKeys, commitmentNumber, "COMMITMENT")).toThrow(RangeError);
+    it("leaves the seed as it was", () => {
+        const seed = Uint8Array.from(NONCE_SEED);
+        getPublicNonce(channelKeys, seed);
+        expect(bytesToHex(seed)).toBe(bytesToHex(NONCE_SEED));
     });
 
-    it("rejects an unknown context", () => {
-        expect(() => getPublicNonce(channelKeys, 0, "SETTLE" as unknown as NonceContext)).toThrow(TypeError);
+    it.each([
+        ["a 31-byte seed", new Uint8Array(31)],
+        ["a 33-byte seed", new Uint8Array(33)],
+        ["a seed that is not bytes", "5e".repeat(32) as unknown as Uint8Array],
+    ])("rejects %s", (_, seed) => {
+        expect(() => getPublicNonce(channelKeys, seed)).toThrow(TypeError);
     });
 
-    it("rejects channel keys with malformed secrets", () => {
-        expect(() => getPublicNonce({ ...channelKeys, musig2BaseNonce: new Uint8Array(31) }, 0, "COMMITMENT")).toThrow(TypeError);
-        expect(() => getPublicNonce({ ...channelKeys, fundingKey: new Uint8Array(31) }, 0, "COMMITMENT")).toThrow(TypeError);
+    it("rejects channel keys with a malformed funding key", () => {
+        expect(() => getPublicNonce({ ...channelKeys, fundingKey: new Uint8Array(31) }, NONCE_SEED)).toThrow(TypeError);
     });
 });
 
@@ -156,16 +162,34 @@ describe("partialSign", () => {
         expect(schnorr.verify(finalSignature, MESSAGE, keyAggExport(keyAggregate([localPubkey, peerPubkey])))).toBe(true);
     });
 
-    it("is distinct per message, commitment number and context", () => {
+    it("is distinct per message and per nonce", () => {
+        const otherAggregate = nonceAggregate([otherPubNonce, peerNonces().public]);
         const partials = new Set(
             [
                 partialSign(channelKeys, REQUEST),
                 partialSign(channelKeys, { ...REQUEST, message: new Uint8Array(32).fill(0xac) }),
-                partialSign(channelKeys, { ...REQUEST, commitmentNumber: 1 }),
-                partialSign(channelKeys, { ...REQUEST, context: "REVOKE" }),
+                partialSign(channelKeys, {
+                    ...REQUEST,
+                    aggregatedNonce: otherAggregate,
+                    nonceSeed: OTHER_NONCE_SEED,
+                    publicNonce: otherPubNonce,
+                }),
             ].map(bytesToHex),
         );
-        expect(partials.size).toBe(4);
+        expect(partials.size).toBe(3);
+    });
+
+    // The pool's record names the nonce by its public half: a seed that regenerates another is a record the device cannot
+    // trust, and signing under it would spend a nonce no one bound.
+    it.each([
+        ["another nonce's seed", { ...REQUEST, nonceSeed: OTHER_NONCE_SEED }],
+        ["another nonce's public half", { ...REQUEST, publicNonce: otherPubNonce }],
+        ["the seed under another channel's keys", REQUEST, deriveChannelKeys(deriveChannelSeed(MASTER_SEED, 1))],
+    ])("refuses %s, the seed not regenerating the nonce named, signing nothing", (_, request, keys = channelKeys) => {
+        const orderedPublicKeys = keys === channelKeys ? request.orderedPublicKeys : [pubkeyOf(keys.fundingKey), peerPubkey];
+        expect(() => partialSign(keys, { ...request, orderedPublicKeys })).toThrow(
+            "the stored seed does not regenerate the public nonce the request names",
+        );
     });
 
     it.each([
@@ -189,28 +213,28 @@ describe("partialSign", () => {
         ["a 67-byte aggregated nonce", { ...REQUEST, aggregatedNonce: new Uint8Array(67) }, TypeError],
         ["a 31-byte message", { ...REQUEST, message: new Uint8Array(31) }, TypeError],
         ["a 33-byte message", { ...REQUEST, message: new Uint8Array(33) }, TypeError],
-        ["a negative commitment number", { ...REQUEST, commitmentNumber: -1 }, RangeError],
-        ["an out-of-range commitment number", { ...REQUEST, commitmentNumber: 2 ** 48 }, RangeError],
-        ["an unknown context", { ...REQUEST, context: "SETTLE" as unknown as NonceContext }, TypeError],
+        ["a 31-byte nonce seed", { ...REQUEST, nonceSeed: new Uint8Array(31) }, TypeError],
+        ["a 33-byte nonce seed", { ...REQUEST, nonceSeed: new Uint8Array(33) }, TypeError],
+        ["a missing nonce seed", { ...REQUEST, nonceSeed: undefined as unknown as Uint8Array }, TypeError],
+        ["a 65-byte public nonce", { ...REQUEST, publicNonce: new Uint8Array(65) }, TypeError],
+        ["a 67-byte public nonce", { ...REQUEST, publicNonce: new Uint8Array(67) }, TypeError],
+        ["a missing public nonce", { ...REQUEST, publicNonce: undefined as unknown as Uint8Array }, TypeError],
     ])("rejects %s", (_, request, expected) => {
         expect(() => partialSign(channelKeys, request)).toThrow(expected);
     });
 
-    it("rejects channel keys with malformed secrets", () => {
+    it("rejects channel keys with a malformed funding key", () => {
         expect(() => partialSign({ ...channelKeys, fundingKey: new Uint8Array(31) }, REQUEST)).toThrow(TypeError);
-        expect(() => partialSign({ ...channelKeys, musig2BaseNonce: new Uint8Array(31) }, REQUEST)).toThrow(TypeError);
     });
 
-    // The engine cannot see whether the aggregate holds its nonce: the same secret nonce answers a second challenge, and three
-    // recover the funding key (docs/signing.md), so the policy's claim on a slot covers the whole session.
-    it("resigns a slot under a foreign aggregated nonce, reusing the slot's secret nonce across two sessions", () => {
-        const otherSlotNonce = getPublicNonce(channelKeys, 1, "COMMITMENT");
-        const foreignAggregate = nonceAggregate([otherSlotNonce, peerNonces().public]);
+    // The engine cannot see whether the aggregate holds its nonce, so the policy binds a nonce to the whole content, aggregate included.
+    it("signs a nonce under a foreign aggregated nonce, which no verifier accepts", () => {
+        const foreignAggregate = nonceAggregate([otherPubNonce, peerNonces().public]);
         const partial = partialSign(channelKeys, { ...REQUEST, aggregatedNonce: foreignAggregate });
         expect(partial).toHaveLength(32);
         expect(bytesToHex(partial)).not.toBe(bytesToHex(partialSign(channelKeys, REQUEST)));
         const session = new Session(foreignAggregate, [localPubkey, peerPubkey], MESSAGE);
-        expect(session.partialSigVerify(partial, [otherSlotNonce, peerNonces().public], 0)).toBe(false);
+        expect(session.partialSigVerify(partial, [otherPubNonce, peerNonces().public], 0)).toBe(false);
     });
 
     // A well-lengthed but invalid aggregated nonce propagates whatever scure throws.
@@ -221,12 +245,12 @@ describe("partialSign", () => {
     it("never echoes secret material in error messages", () => {
         const failingCalls = [
             () => partialSign(channelKeys, { ...REQUEST, orderedPublicKeys: [peerPubkey, pubkeyOf(new Uint8Array(32).fill(3))] }),
-            () => partialSign(channelKeys, { ...REQUEST, commitmentNumber: -1 }),
-            () => partialSign(channelKeys, { ...REQUEST, context: "SETTLE" as unknown as NonceContext }),
+            () => partialSign(channelKeys, { ...REQUEST, nonceSeed: OTHER_NONCE_SEED }),
+            () => partialSign(channelKeys, { ...REQUEST, nonceSeed: NONCE_SEED.subarray(1) }),
             () => partialSign(channelKeys, { ...REQUEST, aggregatedNonce: new Uint8Array(66).fill(1) }),
         ];
         const fundingKeyHex = bytesToHex(channelKeys.fundingKey);
-        const nonceSeedHex = bytesToHex(deriveNonceSeed(channelKeys, 0, "COMMITMENT"));
+        const nonceSeedHex = bytesToHex(NONCE_SEED);
         for (const call of failingCalls) {
             let message = "";
             try {
@@ -241,17 +265,17 @@ describe("partialSign", () => {
     });
 });
 
-describe("engine v1 outputs", () => {
-    // The idempotent re-delivery contract, pinned: a dependency bump that changes these breaks every in-flight
-    // signing round (published nonce vs regenerated nonce), so a failure here is investigated, never repinned.
-    it("derives the pinned public nonce for slot (0, COMMITMENT)", () => {
+describe("engine outputs", () => {
+    // The stored-seed contract, pinned: a dependency bump that changes these strands every nonce in a pool (its seed no
+    // longer regenerates the nonce it published), so a failure here is investigated, never repinned.
+    it("generates the pinned public nonce of the literal seed", () => {
         expect(bytesToHex(localPubNonce)).toBe(
-            "02b9f91ff99a01a17ac43bec3d56a2e6195b8954638005530e8ee3e927c64585300370fec92548d2441c52b04fc5bd8d26055ab8efe99e3241d080c777cf3af408e5",
+            "02c6f25d26b48fcda23059510d616caf9d3144904ddc2f5da7ea05d637981f1212038587409e27ce07d9cf5fafa1a8e01d5eb2bb7dde43e2dd0a3f98edc5e1f57275",
         );
     });
 
     it("produces the pinned partial signature for the literal request", () => {
-        expect(bytesToHex(partialSign(channelKeys, REQUEST))).toBe("37c8b87b10ff19ff826227383ed478f0fe69624d03180f57b519784edadb8887");
+        expect(bytesToHex(partialSign(channelKeys, REQUEST))).toBe("d72839450d18ebcf73b8493bfd55dcf10266ef5bdc377533ea0c856d0263f2bc");
     });
 });
 
@@ -274,9 +298,8 @@ describe("aggregatePublicNonces", () => {
         expect(bytesToHex(aggregatePublicNonces(peerNonces().public, localPubNonce))).toBe(bytesToHex(aggregatedNonce));
     });
 
-    it("tells apart a nonce the device did not publish for the slot", () => {
-        const otherSlot = getPublicNonce(channelKeys, 1, "COMMITMENT");
-        expect(bytesToHex(aggregatePublicNonces(otherSlot, peerNonces().public))).not.toBe(bytesToHex(aggregatedNonce));
+    it("tells apart another nonce of the device's", () => {
+        expect(bytesToHex(aggregatePublicNonces(otherPubNonce, peerNonces().public))).not.toBe(bytesToHex(aggregatedNonce));
     });
 
     it.each([
@@ -318,10 +341,9 @@ describe("verifyPeerPartialSignature", () => {
         expect(verifyPeerPartialSignature(channelKeys, { ...COSIGN, peerPublicNonce: otherPeerNonce }, peerPartialSignature(COSIGN))).toBe(
             false,
         );
-        const otherDeviceNonce = getPublicNonce(channelKeys, 1, "COMMITMENT");
-        expect(
-            verifyPeerPartialSignature(channelKeys, { ...COSIGN, devicePublicNonce: otherDeviceNonce }, peerPartialSignature(COSIGN)),
-        ).toBe(false);
+        expect(verifyPeerPartialSignature(channelKeys, { ...COSIGN, devicePublicNonce: otherPubNonce }, peerPartialSignature(COSIGN))).toBe(
+            false,
+        );
     });
 
     it("refuses a half one off the right scalar, and the zero scalar", () => {
@@ -387,11 +409,9 @@ describe("aggregatePartialSignatures", () => {
     });
 });
 
-// BIP-327 signs `s = σ·(k1 + b·k2) + e·a·g·d` over the slot's two secret nonces `k1`, `k2` and the funding key `d`, with
-// `σ` the sign R's parity gives the nonces, `g` the one Q's parity gives the key, and everything else public: the node
-// computes `b`, `R`, `e` from what it sent. Under a deterministic nonce every session on one slot is one more linear
-// equation in the same three unknowns, which is why the policy serves a slot at most two sessions (docs/signing.md).
-describe("three sessions over one slot", () => {
+// BIP-327's `s = σ·(k1 + b·k2) + e·a·g·d` is linear in the secrets `k1`, `k2`, `d`, the rest public: each content one nonce
+// signs is one more equation, and three solve them.
+describe("three contents under one nonce", () => {
     const { Fn } = secp256k1.Point;
     const keyList = [localPubkey, peerPubkey];
     const messages = [0xa1, 0xa2, 0xa3].map((byte) => new Uint8Array(32).fill(byte));
@@ -428,14 +448,7 @@ describe("three sessions over one slot", () => {
     }
 
     it("reads the equations right: they hold at the device's own nonces and key", () => {
-        const nonceSecret = nonceGen(
-            localPubkey,
-            channelKeys.fundingKey,
-            undefined,
-            undefined,
-            undefined,
-            deriveNonceSeed(channelKeys, 0, "COMMITMENT"),
-        ).secret;
+        const nonceSecret = nonceGen(localPubkey, channelKeys.fundingKey, undefined, undefined, undefined, NONCE_SEED).secret;
         const k1 = bytesToNumberBE(nonceSecret.subarray(0, 32));
         const k2 = bytesToNumberBE(nonceSecret.subarray(32, 64));
         const d = bytesToNumberBE(channelKeys.fundingKey);
@@ -445,7 +458,7 @@ describe("three sessions over one slot", () => {
         }
     });
 
-    it("leaves the key free under two sessions: every candidate key has nonces that answer both", () => {
+    it("leaves the key free under two contents: every candidate key has nonces that answer both", () => {
         const [first, second] = messages.slice(0, 2).map(equationOf) as [ReturnType<typeof equationOf>, ReturnType<typeof equationOf>];
         // Nonzero, so for any d the two equations fix k1 and k2: nothing in them singles out the funding key.
         const nonceDeterminant = Fn.sub(Fn.mul(first.k1, second.k2), Fn.mul(first.k2, second.k1));
@@ -461,7 +474,7 @@ describe("three sessions over one slot", () => {
         }
     });
 
-    it("recovers the funding key from a third session's partial signature", () => {
+    it("recovers the funding key from a third content's partial signature", () => {
         const rows = messages.map(equationOf);
         const determinant = det3(rows);
         expect(determinant).not.toBe(0n);

@@ -1,12 +1,6 @@
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { pubkeyOf } from "../../../../src/derivation/fiber-scheme";
-import {
-    aggregateXOnlyPubkey,
-    commitmentCellValue,
-    findCommitmentLockLayout,
-    sortDistinctPubkeys,
-    subtractTxFee,
-} from "../../../../src/digest/utils/digest.utils";
+import { aggregateXOnlyPubkey, commitmentCellValue, sortDistinctPubkeys, subtractTxFee } from "../../../../src/digest/utils/digest.utils";
 
 const KEY_A = pubkeyOf(new Uint8Array(32).fill(0x11));
 const KEY_B = pubkeyOf(new Uint8Array(32).fill(0x22));
@@ -115,20 +109,5 @@ describe("commitmentCellValue", () => {
 
     it("refuses a CKB cell beyond a u64", () => {
         expect(() => commitmentCellValue({ ...CKB, liquidCapacityShannons: 1n << 64n }, 0n)).toThrow(RangeError);
-    });
-});
-
-describe("findCommitmentLockLayout", () => {
-    it.each(["legacy", "fullPaymentHash"] as const)("reads %s as itself", (name) => {
-        expect(findCommitmentLockLayout(name)).toBe(name);
-    });
-
-    it.each<[string, string | undefined]>([
-        ["no name", undefined],
-        ["an empty name", ""],
-        ["another case", "Legacy"],
-        ["fiber's own spelling", "ONCHAIN_FULL_PAYMENT_HASH"],
-    ])("reads %s as no layout", (_, name) => {
-        expect(findCommitmentLockLayout(name)).toBeNull();
     });
 });

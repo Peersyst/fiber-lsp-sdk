@@ -47,6 +47,7 @@ const READY_CHANNEL = {
     channel_id: CHANNEL_ID,
     is_public: false,
     is_acceptor: false,
+    channel_features: "0x1",
     is_one_way: false,
     channel_outpoint: `0x${"a3".repeat(36)}`,
     pubkey: PEER,
@@ -140,7 +141,6 @@ async function recorded(): Promise<Harness> {
     await policy.registerChannel(CHANNEL_ID, INDEX, FUNDED, USER_LOCK);
     await policy.pinChannelTerms(CHANNEL_ID, TERMS);
     await policy.pinFundingCell(CHANNEL_ID, { txHash: hexToBytes(FUNDING_TX_HASH), index: 0 }, "100500000000");
-    editPins(h, (pins) => ({ ...pins, lockLayout: "fullPaymentHash" }));
     h.storage.ops.splice(0);
     return h;
 }
@@ -268,21 +268,13 @@ describe("listSdkChannels", () => {
             expect(writes(h.storage)).toEqual([]);
         });
 
-        it.each<[string, string]>([
-            ["fullPaymentHash", "10000000000"],
-            ["legacy", "9900000000"],
-        ])("shows the reserve under the %s layout the commitment pinned", async (layout, reserve) => {
+        it("shows the reserve the registration pinned, as the record holds it", async () => {
             const h = await recorded();
-            editPins(h, (pins) => ({ ...pins, lockLayout: layout }));
+            editPins(h, (pins) => ({ ...pins, localReservedCkbShannons: "10100000000" }));
             h.node.result({ channels: [READY_CHANNEL] });
-            await expect(listSdkChannels(h.rpc, h.store)).resolves.toStrictEqual([{ ...RECORDED_INFO, localReservedCkbShannons: reserve }]);
-        });
-
-        it("shows no reserve before a commitment pinned the layout, which picks between the two the record holds", async () => {
-            const h = await recorded();
-            editPins(h, (pins) => withoutPin(pins, "lockLayout"));
-            h.node.result({ channels: [READY_CHANNEL] });
-            await expect(listSdkChannels(h.rpc, h.store)).resolves.toStrictEqual([{ ...RECORDED_INFO, localReservedCkbShannons: null }]);
+            await expect(listSdkChannels(h.rpc, h.store)).resolves.toStrictEqual([
+                { ...RECORDED_INFO, localReservedCkbShannons: "10100000000" },
+            ]);
         });
 
         it("shows the funding tx's hash of the out point the opening pinned, whatever its index", async () => {
@@ -330,7 +322,7 @@ describe("listSdkChannels", () => {
 
         it("rejects with the store's error when the record cannot be read", async () => {
             const h = await recorded();
-            h.storage.map.set(RECORD_KEY, JSON.stringify({ version: 1 }));
+            h.storage.map.set(RECORD_KEY, JSON.stringify({ version: 2 }));
             h.node.result({ channels: [READY_CHANNEL] });
             await expect(listSdkChannels(h.rpc, h.store)).rejects.toThrow(
                 new TypeError(`stored value at ${RECORD_KEY} is not a channel policy record`),

@@ -10,10 +10,19 @@ import { InMemorySignerStorage } from "../../mocks/policy";
 import { flush } from "../../utils/flush";
 import { signInvoice } from "../../utils/invoice-signing";
 import { asRecord } from "../../utils/json-shape";
-import { forgetSecondSession } from "../../utils/nonce-cap-bypass";
 import { rejection } from "../../utils/rejection";
 import { loadSigningVectors } from "../../utils/signing-vectors";
-import { CHANNEL, FUNDED, LSP_PUBKEY, TENANT_NODE_URL, post, tenantNode, tick } from "../../utils/tenant-flow";
+import {
+    CHANNEL,
+    FUNDED,
+    LSP_PUBKEY,
+    TENANT_NODE_URL,
+    post,
+    settleOpening,
+    signFundingInputs,
+    tenantNode,
+    tick,
+} from "../../utils/tenant-flow";
 import type { InMemoryTenantNode } from "../../utils/tenant-node";
 
 const vectors = loadSigningVectors();
@@ -76,12 +85,11 @@ const LISTED: SdkChannelInfo = {
 // The channel step's listing, then each signing step's status of the channel, read alone.
 const SIGNED_TICK = ["list_channels", "get_channel_signing_status", "submit_channel_signature", "get_watchtower_signing_status"];
 
-// The device's round that adds the TLC, then the peer's fulfil, one request answered per tick; the fulfil's commitment_signed is
-// Commitment@3's third session, past fiber's nonce stall through the bypass.
+// The device's round that adds the TLC, then the peer's fulfil, one request answered per tick: each slot signed once.
 const SEND_ROUND = [
     "SendCommitmentSigned Commitment@2 Applied",
     "CompleteReceivedRevokeAndAck Revocation@2 Applied",
-    "CompleteReceivedCommitment Commitment@3 Applied",
+    "CompleteReceivedCommitment Commitment@2 Applied",
     "SendRevokeAndAck Revocation@2 Applied",
 ];
 
@@ -96,14 +104,14 @@ const SEND_SIGNINGS = [
     "SIGNING SendCommitmentSigned signed",
     "SIGNING CompleteReceivedRevokeAndAck signed",
     "SIGNING CompleteReceivedCommitment signed",
-    "SIGNING SendRevokeAndAck warning",
+    "SIGNING SendRevokeAndAck signed",
 ];
 
 const FULFIL_SIGNINGS = [
-    "SIGNING CompleteReceivedCommitment warning",
+    "SIGNING CompleteReceivedCommitment signed",
     "SIGNING SendRevokeAndAck signed",
-    "SIGNING SendCommitmentSigned warning",
-    "SIGNING CompleteReceivedRevokeAndAck warning",
+    "SIGNING SendCommitmentSigned signed",
+    "SIGNING CompleteReceivedRevokeAndAck signed",
 ];
 
 const IDLE_TICK = ["list_channels", "get_channel_signing_status", "get_watchtower_signing_status"];
@@ -155,7 +163,6 @@ const LSP_INVOICE_STRING = encodeInvoice(signInvoice(LSP_INVOICE, LSP_SECRET_KEY
 // The device's channel holds 62000000000 shannons.
 const BEYOND_BALANCE_INVOICE_STRING = encodeInvoice(signInvoice({ ...PAYEE_INVOICE, amountShannons: "62500000000" }, PAYEE_SECRET_KEY));
 
-// Fiber's nonce lifecycle signs some slots twice, and a payment's fulfil a third time.
 function flow(): PaymentFlow {
     const clock: Clock = { deviceMs: NOW_MS, nodeMs: NOW_MS };
     const node = tenantNode([OPENING_INDEX], () => clock.nodeMs);
@@ -169,9 +176,7 @@ function flow(): PaymentFlow {
         fetch: node.fetch,
         timer,
         now: () => clock.deviceMs,
-        nonceReuse: "allow",
     });
-    node.bypassNonceCap((slot) => forgetSecondSession(storage, OPENING_INDEX, slot));
     const events: SdkEvent[] = [];
     sdk.onEvent((event) => events.push(event));
     return { node, sdk, storage, clock, timer, events };
@@ -181,10 +186,9 @@ async function opened(): Promise<PaymentFlow> {
     const h = flow();
     h.sdk.connect();
     await flush();
-    // The double compares the funding tx's raw data alone, which the host's witnesses leave as it is.
-    await h.sdk.openChannel("opening-1", FUNDED, CHANNEL.localCloseScript, (unsigned) => Promise.resolve(unsigned.witnesses));
-    await tick(h, 3);
-    expect(eventsOf(h)).toEqual(["SIGNING SendCommitmentSigned signed", "SIGNING CompleteReceivedCommitment warning", "CHANNEL_READY"]);
+    await settleOpening(h.timer, h.sdk.openChannel("opening-1", FUNDED, CHANNEL.localCloseScript, signFundingInputs));
+    await tick(h, 1);
+    expect(eventsOf(h)).toEqual(["SIGNING CompleteReceivedCommitment signed", "SIGNING SendCommitmentSigned signed", "CHANNEL_READY"]);
     h.events.length = 0;
     return h;
 }
@@ -374,7 +378,7 @@ describe("payments over the tenant node", () => {
             new RpcError(
                 "send_payment",
                 -32000,
-                "Send payment error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: recommend_minimal_fee=1000000, maximal_fee=10000000 current_fee=999999",
+                "Build payment route error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: recommend_minimal_fee=1000000, maximal_fee=10000000 current_fee=999999",
             ),
         );
         expect(await watchedPayments(h)).toEqual([]);
@@ -431,7 +435,7 @@ describe("payments over the tenant node", () => {
         expect(asRecord(await dryRun("0xf423f"), "answer").error).toEqual({
             code: -32000,
             message:
-                "Send payment error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: recommend_minimal_fee=1000000, maximal_fee=10000000 current_fee=999999",
+                "Build payment route error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: recommend_minimal_fee=1000000, maximal_fee=10000000 current_fee=999999",
         });
         expect(await h.sdk.getPayment(PAYMENT_HASH)).toBeNull();
     });
@@ -445,7 +449,7 @@ describe("payments over the tenant node", () => {
             new RpcError(
                 "send_payment",
                 -32000,
-                "Send payment error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: recommend_minimal_fee=1000000, maximal_fee=10000000 current_fee=999999",
+                "Build payment route error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: recommend_minimal_fee=1000000, maximal_fee=10000000 current_fee=999999",
             ),
         );
         expect(await watchedPayments(h)).toEqual([]);
@@ -462,7 +466,7 @@ describe("payments over the tenant node", () => {
             new RpcError(
                 "send_payment",
                 -32000,
-                `Payment session already exists, stop start new payment actor for Hash256(${PAYMENT_HASH})`,
+                `Payment session already exists for PaymentSessionKey { payment_hash: Hash256(${PAYMENT_HASH}), upstream_tlc_key: None }`,
             ),
         );
         expect(await paymentOf(h)).toEqual(before);
@@ -503,7 +507,7 @@ describe("payments over the tenant node", () => {
         const from = h.node.calls.length;
         const error = await rejection(h.sdk.transfer(BEYOND_BALANCE_INVOICE_STRING));
         const failure =
-            "Send payment error: Failed to build route, Insufficient balance: max outbound liquidity 62000000000 is insufficient, required amount: 62500000000";
+            "Build payment route error: Failed to build route, Insufficient balance: max outbound liquidity 62000000000 is insufficient, required amount: 62500000000";
         expectSendFailure(error, "insufficient_balance", new RpcError("send_payment", -32000, failure));
         const refused = sendRecord(BEYOND_BALANCE_INVOICE_STRING, "312500000", {
             amountShannons: "62500000000",
@@ -546,20 +550,14 @@ describe("payments over the tenant node", () => {
         expect(requests(h).slice(8)).toEqual([
             "SendCommitmentSigned Commitment@4 Applied",
             "CompleteReceivedRevokeAndAck Revocation@4 Applied",
-            "CompleteReceivedCommitment Commitment@5 Applied",
+            "CompleteReceivedCommitment Commitment@4 Applied",
             "SendRevokeAndAck Revocation@4 Applied",
             "CompleteReceivedCommitment Commitment@5 Applied",
             "SendRevokeAndAck Revocation@5 Applied",
             "SendCommitmentSigned Commitment@5 Applied",
             "CompleteReceivedRevokeAndAck Revocation@5 Applied",
         ]);
-        expect(eventsOf(h)).toEqual([
-            // Commitment@4's second session: the received TLC's removal signed its first.
-            "SIGNING SendCommitmentSigned warning",
-            ...SEND_SIGNINGS.slice(1),
-            ...FULFIL_SIGNINGS,
-            "PAYMENT_SENT payment",
-        ]);
+        expect(eventsOf(h)).toEqual([...SEND_SIGNINGS, ...FULFIL_SIGNINGS, "PAYMENT_SENT payment"]);
         expect(await paymentOf(h)).toMatchObject({ status: "Success", failed_error: null, fee: "0x12a05f20" });
         expect(await intentOf(h)).toMatchObject({ open: false, channelIndexes: [OPENING_INDEX] });
         // The retry went back to pending under the new clock, to the front of the list, and completed with fiber's fee.
@@ -645,7 +643,10 @@ describe("payments over the tenant node", () => {
         expect(await post(h.node, { jsonrpc: "2.0", id: 1, method: "get_payment", params: [{ payment_hash: PAYMENT_HASH }] })).toEqual({
             jsonrpc: "2.0",
             id: 1,
-            error: { code: -32000, message: `InvalidParameter: Payment session not found: Hash256(${PAYMENT_HASH})` },
+            error: {
+                code: -32000,
+                message: `InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: Hash256(${PAYMENT_HASH}), upstream_tlc_key: None }`,
+            },
         });
     });
 
@@ -742,7 +743,7 @@ describe("payments over the tenant node", () => {
         const error = await rejection(h.sdk.transfer(PAYEE_INVOICE_STRING, { maxFeeShannons: "0" }));
         // A trampoline asks at least 1 per mille of the amount, rounded up, and offers ten times that as its most.
         const failure =
-            "Send payment error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: recommend_minimal_fee=1000000, maximal_fee=10000000 current_fee=0";
+            "Build payment route error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: recommend_minimal_fee=1000000, maximal_fee=10000000 current_fee=0";
         expectSendFailure(error, "fee_budget_too_low", new RpcError("send_payment", -32000, failure));
         expect(await paymentOf(h)).toMatchObject({ status: "Failed", failed_error: failure, fee: "0x0" });
         expect(await intentOf(h)).toMatchObject({ maxShannons: AMOUNT, open: false, channelIndexes: [] });
@@ -765,7 +766,10 @@ describe("payments over the tenant node", () => {
         expect(await post(h.node, { jsonrpc: "2.0", id: 1, method: "get_payment", params: [{ payment_hash: PAYMENT_HASH }] })).toEqual({
             jsonrpc: "2.0",
             id: 1,
-            error: { code: -32000, message: `InvalidParameter: Payment session not found: Hash256(${PAYMENT_HASH})` },
+            error: {
+                code: -32000,
+                message: `InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: Hash256(${PAYMENT_HASH}), upstream_tlc_key: None }`,
+            },
         });
         expect(await intentOf(h)).toMatchObject({ open: false, channelIndexes: [] });
         expect(await watchedPayments(h)).toEqual([]);
@@ -796,7 +800,7 @@ describe("payments over the tenant node", () => {
         if (typeof invoice !== "string") throw new Error("the node issued no invoice");
         const error = await rejection(h.sdk.transfer(invoice));
         const failure =
-            "Send payment error: Failed to build route, Feature not enabled: allow_self_payment is not enabled, can not pay to self";
+            "Build payment route error: Failed to build route, Feature not enabled: allow_self_payment is not enabled, can not pay to self";
         expectSendFailure(error, "payment_rejected", new RpcError("send_payment", -32000, failure));
         expect(await paymentOf(h)).toMatchObject({ status: "Failed", failed_error: failure, fee: "0x0" });
         expect(await intentOf(h)).toMatchObject({ open: false, channelIndexes: [] });
@@ -804,7 +808,11 @@ describe("payments over the tenant node", () => {
     });
 
     it.each<[string, number, string]>([
-        ["within its actor's minute", 0, `Payment session already exists, stop start new payment actor for Hash256(${PAYMENT_HASH})`],
+        [
+            "within its actor's minute",
+            0,
+            `Payment session already exists for PaymentSessionKey { payment_hash: Hash256(${PAYMENT_HASH}), upstream_tlc_key: None }`,
+        ],
         [
             "once its actor has stopped",
             60_000,

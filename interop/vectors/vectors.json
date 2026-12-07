@@ -1,6 +1,6 @@
 {
   "scheme_version": 1,
-  "fiber_ref": "d8dd6d28",
+  "fiber_ref": "b6f722f5",
   "hashes": [
     {
       "label": "empty",
@@ -49,72 +49,63 @@
         "secret": "ea50050bcd68bd32e986203848b9bbe89c4c613e8889a74712f1dce2aacb7805",
         "point": "02f2f3c9f3ddaea8361551ae4a97551029c1e244963bc2d162550c959a3b77474f",
         "tlc_privkey": "5f853f7effd0926ac471f79df786db1504ad5b6c3c6a42ff6cc54bc8e916756e",
-        "tlc_pubkey": "0269c517e0c25496eaacb6980f030f7868013107a0b3c12fc6e26adc49b5732114",
-        "musig2_nonce_seckey": "03e82f23a5663033224dbc98211f2a3a2d64187193e1190bfc7b7d29c494e2d8"
+        "tlc_pubkey": "0269c517e0c25496eaacb6980f030f7868013107a0b3c12fc6e26adc49b5732114"
       },
       {
         "n": 1,
         "secret": "bf8338736d1f500c6b8ac2b1e5701ed9f32162ac841a35c05f5b291c30e87981",
         "point": "03b742a4b70e845c060154aefc92b5e3258b8adaadf592206a2c7f41f78814731b",
         "tlc_privkey": "e438586a141c51ae3540a1bcc7866d2d37d534f905c5f99195a67f0b8a2f4788",
-        "tlc_pubkey": "03e18af9c97688865428820c7c0af1ba9078ac96f2ca4dabf6eb9f051937119505",
-        "musig2_nonce_seckey": "889b480eb9b1ef76931c66b6f11ebc52608bf1fe5d3ccf9e255cb06c65adb4f2"
+        "tlc_pubkey": "03e18af9c97688865428820c7c0af1ba9078ac96f2ca4dabf6eb9f051937119505"
       },
       {
         "n": 2,
         "secret": "50b7cedf23bfce997670244aac6a86dd3a4c756cd33ffb1848d78091f1c2c805",
         "point": "03b1e3fea8290198e18dddd63c81456ec12433f8a8c93f85487151b4f4d5c156ee",
         "tlc_privkey": "17be07daa84826251bd037c0b81057ff6528f4a2a079e4d6a9b469f6a948daed",
-        "tlc_pubkey": "032689cb13c6f443dd8f1563d66c13b8b9240447256b90293b411157a789970cbe",
-        "musig2_nonce_seckey": "bc20f77f4dddc3ed79abfcbae1a8a723488e8e8ea7395b1ef93cf9e454fd8998"
+        "tlc_pubkey": "032689cb13c6f443dd8f1563d66c13b8b9240447256b90293b411157a789970cbe"
       },
       {
         "n": 5,
         "secret": "daf617ee2dfa30a9a6b86cf01a0de30fb1115bcf1c7ba7c70730a76b94180ef8",
         "point": "02ad660486e004de0e77d4dbb54b6c2e7f07c5104639961938ae09baaf2916ffec",
         "tlc_privkey": "671037f54e5b00618280d5b3756a9e29e147431c0502018b4934191bd1efa861",
-        "tlc_pubkey": "03afe6b880f8b678816a7c755474a605d97f1b17bae85156b8ab5a063a47e83d39",
-        "musig2_nonce_seckey": "0b732799f3f09e29e05c9aad9f02ed4f09fe00215c78d797d8ea4a7cad6e15cb"
+        "tlc_pubkey": "03afe6b880f8b678816a7c755474a605d97f1b17bae85156b8ab5a063a47e83d39"
       },
       {
         "n": 1000,
         "secret": "1f05d13bb89cba571f576e023a8a80a5af68702881b63a26a0fa8a175ab4facf",
         "point": "03456642ec552736db40cf03d2f4cce79a7ae63082d79a868b22d645733c72ff2e",
         "tlc_privkey": "4df377b8d29ac56a3a54a919d3ab4b252ec6798ec824983e53aec61667282d13",
-        "tlc_pubkey": "0311db5582ca8ce3409f9853d6bc208641abccb5cca50a5138bf7f2a794b3725ae",
-        "musig2_nonce_seckey": "f256675d7830633298306e13fd439a49122c137acee40e86a337560412dcdbbe"
+        "tlc_pubkey": "0311db5582ca8ce3409f9853d6bc208641abccb5cca50a5138bf7f2a794b3725ae"
       },
       {
         "n": 65535,
         "secret": "0c4e8a07a4e71e7282ec75558fbfd2b2ad3705df232e3b0b6987535cee84009e",
         "point": "026192820ae28611532ae693382ed8c3e63e6b21743345b9ab990c303d94aa55fc",
         "tlc_privkey": "9a9eba1c2919e4d39bfc410b534d84466c2197c03d16d4035e6053435f3219c4",
-        "tlc_pubkey": "025919b68a2a0c7a4dcb72a2b91e458bde5df7ccf39a77c0d6b042e42863c285b0",
-        "musig2_nonce_seckey": "3f01a9c0ceaf829bf9d806057ce5d36b94d854c5948daa0fee1684a43ab0872e"
+        "tlc_pubkey": "025919b68a2a0c7a4dcb72a2b91e458bde5df7ccf39a77c0d6b042e42863c285b0"
       },
       {
         "n": 4294967295,
         "secret": "2608a115dffd1e40375a2ff9832981a056cfff78bd15ac9f3887976cb5d9638c",
         "point": "02741acf63f67522db74f7febe67fb0c05de0908b27adc56a47bb265c00a264980",
         "tlc_privkey": "d6d913b25100fb5c42d807fffee7fe23aa1317db8b1b10ffdd7f833443376785",
-        "tlc_pubkey": "03465ba4b4802fd582fd27090905bcc6172a95392eb9ead69dde1fafecb34bf168",
-        "musig2_nonce_seckey": "7b3c0356f6969924a0b3ccfa28804d48d2c9d4e0e291e70c6d35b4951eb5d4ef"
+        "tlc_pubkey": "03465ba4b4802fd582fd27090905bcc6172a95392eb9ead69dde1fafecb34bf168"
       },
       {
         "n": 140737488355328,
         "secret": "6756d67f73cbc3454a1915635ede84e058c008b083dc65c8b9ed5bfff1345b38",
         "point": "03aad1651cc00591251278cef08c89f169598e3bd1caa24681d181d97ab84b6dd9",
         "tlc_privkey": "6cb0e9a7b311e949f01d88dea9342275c648607828d4f0ac647b27010d68c0e4",
-        "tlc_pubkey": "03378d515d33c79a969b0b376786f3718ae15ab8b56cee57f06a2363438cd62b4d",
-        "musig2_nonce_seckey": "1113d94c58a787124df94dd8d2cc719aeeff1d7d804bc6b8f4315861e8e72e4e"
+        "tlc_pubkey": "03378d515d33c79a969b0b376786f3718ae15ab8b56cee57f06a2363438cd62b4d"
       },
       {
         "n": 281474976710655,
         "secret": "b6fda97ecc511bc56a81301deda74409e55e5fe96321bbadb5a45afd748bae2a",
         "point": "021746d593546d43610735c73a1b7465458aedab0949b94b90cf480c674d07568f",
         "tlc_privkey": "c68794e3e323a25796406d94b3b4413a72b73367bcb3f966e1f945ca02bd4044",
-        "tlc_pubkey": "02e82d39f25866aa100b5812e5a700a80b15f209df715b08d8c4b789678472a24a",
-        "musig2_nonce_seckey": "6aea848888b9401ff41c328edd4c905f9b6df06d142acf7371af772ade3badae"
+        "tlc_pubkey": "02e82d39f25866aa100b5812e5a700a80b15f209df715b08d8c4b789678472a24a"
       }
     ]
   },
@@ -175,144 +166,7 @@
         "commitment_seed": "bf81d0e800452452bf0011e51621123834175c96a641ea1117bcd21612458166",
         "funding_pubkey": "020ed07a0c601fa2af5325a285da5e2738e290d417ec3dad7384584eeef9f5df9f",
         "tlc_base_pubkey": "034adbc2096a5117579d4f9a066e70902d7bee09d761b33398c240707f51cb590e"
-      },
-      "nonce_seeds": [
-        {
-          "commitment_number": 0,
-          "context": "COMMITMENT",
-          "seed": "c5d7b4a3d7a2e57d1c58c96e0f01463ccb927a991cb2820a87011718f43c51f5"
-        },
-        {
-          "commitment_number": 0,
-          "context": "REVOKE",
-          "seed": "7f901dc2a8aa952a7e253b1e48daacd6a22b87502eff3b305321d1cf25bdcdf3"
-        },
-        {
-          "commitment_number": 0,
-          "context": "ANNOUNCEMENT",
-          "seed": "a5968998bd5a6e8d9ffb58adce9727c0da83fd523e611b6b09bda6e644b765d3"
-        },
-        {
-          "commitment_number": 1,
-          "context": "COMMITMENT",
-          "seed": "9c7fd277bac885ca7c10dc27d3f2fe0a3780e7bcf07c9eddb2985e765f0245ba"
-        },
-        {
-          "commitment_number": 1,
-          "context": "REVOKE",
-          "seed": "f6a85db629f0cae21ad47e1c47f2cdcedf000b62be557c5c3987a14ba646d080"
-        },
-        {
-          "commitment_number": 1,
-          "context": "ANNOUNCEMENT",
-          "seed": "754cdf3495245e6a7a20d6e593f5a2d7d8ae29bd5066cb736a38a919eb54fa66"
-        },
-        {
-          "commitment_number": 2,
-          "context": "COMMITMENT",
-          "seed": "d1ceec5c61ff3d26708298d8f14a14f249ef9193df437097116378b7c8c95b11"
-        },
-        {
-          "commitment_number": 2,
-          "context": "REVOKE",
-          "seed": "fc6e8a23a044975c866983f46b1a6f6dbd6a87882dbca770111de1b47ef11b65"
-        },
-        {
-          "commitment_number": 2,
-          "context": "ANNOUNCEMENT",
-          "seed": "d05c690b7cdaf2158d3cf2ecef3e217be0cc837e9202175e6a4d7b58a42d6a1a"
-        },
-        {
-          "commitment_number": 5,
-          "context": "COMMITMENT",
-          "seed": "465da4171443a219d13cdc1e98229acb047b41fc7cd1b6e7a5d9eb5e255fc8d3"
-        },
-        {
-          "commitment_number": 5,
-          "context": "REVOKE",
-          "seed": "f9d354e6be20f7a7a52c23abca983c3bd08ecaade4268869eabe57cece59f06a"
-        },
-        {
-          "commitment_number": 5,
-          "context": "ANNOUNCEMENT",
-          "seed": "b389e13c181e8b04804bc519567a8e2dae60054ae62581ef6deadfe63f930878"
-        },
-        {
-          "commitment_number": 1000,
-          "context": "COMMITMENT",
-          "seed": "36730073c1bb41ff6c4deabe3ee8b3eef39ab56d2996147f60f2774e73c4c2d0"
-        },
-        {
-          "commitment_number": 1000,
-          "context": "REVOKE",
-          "seed": "679c2c998c35023af55356ec187ec9669d1d9efbd53c29cb077be64fb9341ba6"
-        },
-        {
-          "commitment_number": 1000,
-          "context": "ANNOUNCEMENT",
-          "seed": "a3a0f42f01c3b849f489acb1ed0e94e90896af90863a6799b2bc60ba3f38ba5b"
-        },
-        {
-          "commitment_number": 65535,
-          "context": "COMMITMENT",
-          "seed": "252b7b28e3e9c735e40f3444fbf2201690d08358aba499a56c5038eedb21b8c5"
-        },
-        {
-          "commitment_number": 65535,
-          "context": "REVOKE",
-          "seed": "5db59f0baf9a64481d21f3c41ac1fc6d42a1f32fad03c1c0fbad6bd0d59ae42d"
-        },
-        {
-          "commitment_number": 65535,
-          "context": "ANNOUNCEMENT",
-          "seed": "6acb608701456832abb97ee94766df4fb9478d8d76ddeb6512447dcab6fe55a9"
-        },
-        {
-          "commitment_number": 4294967295,
-          "context": "COMMITMENT",
-          "seed": "bf1df75449cf976b9974e1d1508de737803e3295f0a5783ceebb68462f983238"
-        },
-        {
-          "commitment_number": 4294967295,
-          "context": "REVOKE",
-          "seed": "f1689a2ca22c51cf960a9b74fac2087c85084b9812765c78480e2c317f66894a"
-        },
-        {
-          "commitment_number": 4294967295,
-          "context": "ANNOUNCEMENT",
-          "seed": "b4dd5460a132df240379770f164989d503265480cd24db7196f043ca9bd9dd5a"
-        },
-        {
-          "commitment_number": 140737488355328,
-          "context": "COMMITMENT",
-          "seed": "caaa3d0d1107e1201222b3bbc1fe13c011ad9645596f336224671253bdff24bc"
-        },
-        {
-          "commitment_number": 140737488355328,
-          "context": "REVOKE",
-          "seed": "58589dad5203675a849c31a7d111300357bd82d3d4325c46586296f855b97ca7"
-        },
-        {
-          "commitment_number": 140737488355328,
-          "context": "ANNOUNCEMENT",
-          "seed": "33b26e7182aba3410d3b0b9b8f8a5722f9592c83a79b308ab57990751c4e2d97"
-        },
-        {
-          "commitment_number": 281474976710655,
-          "context": "COMMITMENT",
-          "seed": "923b941402b0972ae71a107e68a37c9cf1dba09b0f720bdad8e7ebb3d14a5a89"
-        },
-        {
-          "commitment_number": 281474976710655,
-          "context": "REVOKE",
-          "seed": "8985bafb884ae192188ee266a5f2cd75457e18f07774f2c47a72b2d81e5e5948"
-        },
-        {
-          "commitment_number": 281474976710655,
-          "context": "ANNOUNCEMENT",
-          "seed": "0664b0d9122ed488fe613c1d05966b21b1a1c2a04c259d2e0f3a37026a19b60b"
-        }
-      ]
+      }
     }
   },
   "tenant_registry": {
@@ -348,504 +202,6 @@
       {
         "name": "ckb, no tlcs, for remote",
         "for_remote": true,
-        "lock_layout": "legacy",
-        "funding_out_point": {
-          "tx_hash": "6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
-          "index": 0
-        },
-        "commitment_number": 0,
-        "delay_epoch": "1099511627777",
-        "fee_rate": "1000",
-        "cell_deps_count": 2,
-        "udt_type_script": null,
-        "to_local": "62000000000",
-        "to_remote": "18500000000",
-        "settlement_local": "62000000000",
-        "settlement_remote": "18500000000",
-        "local_reserved": "9900000000",
-        "remote_reserved": "6300000000",
-        "tlcs": [],
-        "settlement_witness": "00e5b099614920970b0ec3c35f979f4d1a070336d600f831c60500000000000000000000006b5e8d9ad1828550472e07fe80b39585cc0837d600ef92bd100000000000000000000000",
-        "lock_args": "7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a00000000000000000d192bbc331c35aebda34ea9953c40f79a54bab8900",
-        "tx_size": 456,
-        "fee": "456",
-        "transaction": {
-          "version": "0x0",
-          "cell_deps": [],
-          "header_deps": [],
-          "inputs": [
-            {
-              "since": "0x0",
-              "previous_output": {
-                "tx_hash": "0x6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
-                "index": "0x0"
-              }
-            }
-          ],
-          "outputs": [
-            {
-              "capacity": "0x1683c4e538",
-              "lock": {
-                "code_hash": "0x740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc90b1a748438afcdf81d8",
-                "hash_type": "type",
-                "args": "0x7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a00000000000000000d192bbc331c35aebda34ea9953c40f79a54bab8900"
-              },
-              "type": null
-            }
-          ],
-          "outputs_data": [
-            "0x"
-          ],
-          "witnesses": []
-        },
-        "settlement": {
-          "local_amount": "0x10bd92ef00",
-          "remote_amount": "0x5c631f800",
-          "local_settlement_pubkey": "034adbc2096a5117579d4f9a066e70902d7bee09d761b33398c240707f51cb590e",
-          "remote_settlement_pubkey": "032559e1b167552782cab5be4294260d51edfc36aef4ca7cc165b3b21b15e98e21",
-          "for_remote": true,
-          "tlcs": []
-        },
-        "digest": "0215a5c4bada400decca095d5869850b1f64d216469658d0d1431dd0f981d1a2"
-      },
-      {
-        "name": "ckb, three tlcs channel, opening, for remote",
-        "for_remote": true,
-        "lock_layout": "legacy",
-        "funding_out_point": {
-          "tx_hash": "6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
-          "index": 3
-        },
-        "commitment_number": 0,
-        "delay_epoch": "1099511627777",
-        "fee_rate": "1537",
-        "cell_deps_count": 2,
-        "udt_type_script": null,
-        "to_local": "62000000000",
-        "to_remote": "18500000000",
-        "settlement_local": "62000000000",
-        "settlement_remote": "18500000000",
-        "local_reserved": "9900000000",
-        "remote_reserved": "6300000000",
-        "tlcs": [],
-        "settlement_witness": "00e5b099614920970b0ec3c35f979f4d1a070336d600f831c60500000000000000000000006b5e8d9ad1828550472e07fe80b39585cc0837d600ef92bd100000000000000000000000",
-        "lock_args": "7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a00000000000000000d192bbc331c35aebda34ea9953c40f79a54bab8900",
-        "tx_size": 456,
-        "fee": "700",
-        "transaction": {
-          "version": "0x0",
-          "cell_deps": [],
-          "header_deps": [],
-          "inputs": [
-            {
-              "since": "0x0",
-              "previous_output": {
-                "tx_hash": "0x6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
-                "index": "0x3"
-              }
-            }
-          ],
-          "outputs": [
-            {
-              "capacity": "0x1683c4e444",
-              "lock": {
-                "code_hash": "0x740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc90b1a748438afcdf81d8",
-                "hash_type": "type",
-                "args": "0x7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a00000000000000000d192bbc331c35aebda34ea9953c40f79a54bab8900"
-              },
-              "type": null
-            }
-          ],
-          "outputs_data": [
-            "0x"
-          ],
-          "witnesses": []
-        },
-        "settlement": {
-          "local_amount": "0x10bd92ef00",
-          "remote_amount": "0x5c631f800",
-          "local_settlement_pubkey": "034adbc2096a5117579d4f9a066e70902d7bee09d761b33398c240707f51cb590e",
-          "remote_settlement_pubkey": "032559e1b167552782cab5be4294260d51edfc36aef4ca7cc165b3b21b15e98e21",
-          "for_remote": true,
-          "tlcs": []
-        },
-        "digest": "b6ce20061a4641b16f0d95dfaa0cbd195863b4de43156ab3dab58bf28de97016"
-      },
-      {
-        "name": "ckb, three tlcs, for remote",
-        "for_remote": true,
-        "lock_layout": "legacy",
-        "funding_out_point": {
-          "tx_hash": "6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
-          "index": 3
-        },
-        "commitment_number": 11,
-        "delay_epoch": "1099511627777",
-        "fee_rate": "1537",
-        "cell_deps_count": 2,
-        "udt_type_script": null,
-        "to_local": "62000000000",
-        "to_remote": "18500000000",
-        "settlement_local": "59750000000",
-        "settlement_remote": "16250000000",
-        "local_reserved": "9900000000",
-        "remote_reserved": "6300000000",
-        "tlcs": [
-          {
-            "id": 7,
-            "direction": "offered",
-            "hash_algorithm": "ckb-hash",
-            "amount": "1500000000",
-            "payment_hash": "6844f645bb03ff9d1c9c48ee5e9e971be09bf34a3612c81b20c2a5a1bff2a6b6",
-            "expiry_ms": "1723257890123",
-            "local_key_commitment_number": 5,
-            "remote_tlc_pubkey": "0378c31d73fe9439ddce50640776bf5a67c6eff3e3c0fac8f313f0307a7f384591"
-          },
-          {
-            "id": 2,
-            "direction": "received",
-            "hash_algorithm": "sha256",
-            "amount": "2250000000",
-            "payment_hash": "5b36757f3945408453a6282c4aba2c78bfaba94219e459932924b01f7fc09d1e",
-            "expiry_ms": "1750000000000",
-            "local_key_commitment_number": 0,
-            "remote_tlc_pubkey": "02472f54e4d91d996072f2f98051713867cd88833135c95d4d45414ff3bca2b8bf"
-          },
-          {
-            "id": 5,
-            "direction": "offered",
-            "hash_algorithm": "sha256",
-            "amount": "750000000",
-            "payment_hash": "c5403872f3e0258e74e8b2ae5aa77e4d8b8dc93c799288270fef73997f8d93f5",
-            "expiry_ms": "1699999999999",
-            "local_key_commitment_number": 1,
-            "remote_tlc_pubkey": "02d469124f0bc3cfcf094833b07ce97653eccd643eaa550da99492adba664393f8"
-          }
-        ],
-        "settlement_witness": "030380461c860000000000000000000000005b36757f3945408453a6282c4aba2c78bfaba9426b2f2504fef1935df010e231430ca2a9408d12c9e2175cb46376d77bf439d72adc5b73b74e47dbcc80e14e6800000040028017b42c000000000000000000000000c5403872f3e0258e74e8b2ae5aa77e4d8b8dc93c7b306c7090a4a63b2af9e2576ada8d249f2e08447c55efe3492d53c407fd929b9fdcb5a2bec596b0fff053650000004000002f68590000000000000000000000006844f645bb03ff9d1c9c48ee5e9e971be09bf34ad68b6e7796aa927fe4e8ec6358e43b2f8326be85762ca522e146b6a327c4899f6b5a9c27e66dde0f22d4b66600000040e5b099614920970b0ec3c35f979f4d1a070336d680b115400500000000000000000000006b5e8d9ad1828550472e07fe80b39585cc0837d680a87637100000000000000000000000",
-        "lock_args": "7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a0000000000000000b1b25e7a3c287433c40bfcd279b18ca4f24da5f1500",
-        "tx_size": 456,
-        "fee": "700",
-        "transaction": {
-          "version": "0x0",
-          "cell_deps": [],
-          "header_deps": [],
-          "inputs": [
-            {
-              "since": "0x0",
-              "previous_output": {
-                "tx_hash": "0x6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
-                "index": "0x3"
-              }
-            }
-          ],
-          "outputs": [
-            {
-              "capacity": "0x1683c4e444",
-              "lock": {
-                "code_hash": "0x740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc90b1a748438afcdf81d8",
-                "hash_type": "type",
-                "args": "0x7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a0000000000000000b1b25e7a3c287433c40bfcd279b18ca4f24da5f1500"
-              },
-              "type": null
-            }
-          ],
-          "outputs_data": [
-            "0x"
-          ],
-          "witnesses": []
-        },
-        "settlement": {
-          "local_amount": "0x103776a880",
-          "remote_amount": "0x54015b180",
-          "local_settlement_pubkey": "034adbc2096a5117579d4f9a066e70902d7bee09d761b33398c240707f51cb590e",
-          "remote_settlement_pubkey": "032559e1b167552782cab5be4294260d51edfc36aef4ca7cc165b3b21b15e98e21",
-          "for_remote": true,
-          "tlcs": [
-            {
-              "tlc_id": "0x2",
-              "local_key_commitment_number": "0x0",
-              "inbound": true,
-              "payment_hash": "0x5b36757f3945408453a6282c4aba2c78bfaba94219e459932924b01f7fc09d1e",
-              "payment_amount": "0x861c4680",
-              "hash_algorithm": "sha256",
-              "expiry": "0x1977420dc00",
-              "local_key_pubkey": "0388aeed6739a5cd88b28dfa527375491c69acfcd4b250a19e8df2ffd148924539",
-              "remote_key": "02472f54e4d91d996072f2f98051713867cd88833135c95d4d45414ff3bca2b8bf"
-            },
-            {
-              "tlc_id": "0x5",
-              "local_key_commitment_number": "0x1",
-              "inbound": false,
-              "payment_hash": "0xc5403872f3e0258e74e8b2ae5aa77e4d8b8dc93c799288270fef73997f8d93f5",
-              "payment_amount": "0x2cb41780",
-              "hash_algorithm": "sha256",
-              "expiry": "0x18bcfe567ff",
-              "local_key_pubkey": "02dc474ceab77bcaf979d93a687b3d02cd099f8fa65f516012a8f96572043bb821",
-              "remote_key": "02d469124f0bc3cfcf094833b07ce97653eccd643eaa550da99492adba664393f8"
-            },
-            {
-              "tlc_id": "0x7",
-              "local_key_commitment_number": "0x5",
-              "inbound": false,
-              "payment_hash": "0x6844f645bb03ff9d1c9c48ee5e9e971be09bf34a3612c81b20c2a5a1bff2a6b6",
-              "payment_amount": "0x59682f00",
-              "hash_algorithm": "ckb_hash",
-              "expiry": "0x1913a2ca54b",
-              "local_key_pubkey": "02918bb35297edef1961dfe328dcdab960fc011ffc08b7b58cbf7da87df219ac92",
-              "remote_key": "0378c31d73fe9439ddce50640776bf5a67c6eff3e3c0fac8f313f0307a7f384591"
-            }
-          ]
-        },
-        "digest": "b8ea1b9a421160f90c38bf63b2b6ee02dcc1aacd3f0244fd8ae7c91e0b6b1cb8"
-      },
-      {
-        "name": "ckb, three tlcs, for local",
-        "for_remote": false,
-        "lock_layout": "legacy",
-        "funding_out_point": {
-          "tx_hash": "6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
-          "index": 0
-        },
-        "commitment_number": 12,
-        "delay_epoch": "13194189864967",
-        "fee_rate": "1000",
-        "cell_deps_count": 2,
-        "udt_type_script": null,
-        "to_local": "62000000000",
-        "to_remote": "18500000000",
-        "settlement_local": "59750000000",
-        "settlement_remote": "16250000000",
-        "local_reserved": "9900000000",
-        "remote_reserved": "6300000000",
-        "tlcs": [
-          {
-            "id": 7,
-            "direction": "offered",
-            "hash_algorithm": "ckb-hash",
-            "amount": "1500000000",
-            "payment_hash": "6844f645bb03ff9d1c9c48ee5e9e971be09bf34a3612c81b20c2a5a1bff2a6b6",
-            "expiry_ms": "1723257890123",
-            "local_key_commitment_number": 5,
-            "remote_tlc_pubkey": "0378c31d73fe9439ddce50640776bf5a67c6eff3e3c0fac8f313f0307a7f384591"
-          },
-          {
-            "id": 2,
-            "direction": "received",
-            "hash_algorithm": "sha256",
-            "amount": "2250000000",
-            "payment_hash": "5b36757f3945408453a6282c4aba2c78bfaba94219e459932924b01f7fc09d1e",
-            "expiry_ms": "1750000000000",
-            "local_key_commitment_number": 0,
-            "remote_tlc_pubkey": "02472f54e4d91d996072f2f98051713867cd88833135c95d4d45414ff3bca2b8bf"
-          },
-          {
-            "id": 5,
-            "direction": "offered",
-            "hash_algorithm": "sha256",
-            "amount": "750000000",
-            "payment_hash": "c5403872f3e0258e74e8b2ae5aa77e4d8b8dc93c799288270fef73997f8d93f5",
-            "expiry_ms": "1699999999999",
-            "local_key_commitment_number": 1,
-            "remote_tlc_pubkey": "02d469124f0bc3cfcf094833b07ce97653eccd643eaa550da99492adba664393f8"
-          }
-        ],
-        "settlement_witness": "03038017b42c000000000000000000000000c5403872f3e0258e74e8b2ae5aa77e4d8b8dc93c7c55efe3492d53c407fd929b9fdcb5a2bec596b07b306c7090a4a63b2af9e2576ada8d249f2e0844fff053650000004001002f68590000000000000000000000006844f645bb03ff9d1c9c48ee5e9e971be09bf34a762ca522e146b6a327c4899f6b5a9c27e66dde0fd68b6e7796aa927fe4e8ec6358e43b2f8326be8522d4b666000000400280461c860000000000000000000000005b36757f3945408453a6282c4aba2c78bfaba942e2175cb46376d77bf439d72adc5b73b74e47dbcc6b2f2504fef1935df010e231430ca2a9408d12c980e14e68000000406b5e8d9ad1828550472e07fe80b39585cc0837d680a87637100000000000000000000000e5b099614920970b0ec3c35f979f4d1a070336d680b11540050000000000000000000000",
-        "lock_args": "4483f0fbfe1784b42de8fd2c7900febe16cf8c7907000003000c00a0000000000000000ce291deb0de8d8f0ea152d9bc6a7d42a55b0dcc1100",
-        "tx_size": 456,
-        "fee": "456",
-        "transaction": {
-          "version": "0x0",
-          "cell_deps": [],
-          "header_deps": [],
-          "inputs": [
-            {
-              "since": "0x0",
-              "previous_output": {
-                "tx_hash": "0x6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
-                "index": "0x0"
-              }
-            }
-          ],
-          "outputs": [
-            {
-              "capacity": "0x1683c4e538",
-              "lock": {
-                "code_hash": "0x740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc90b1a748438afcdf81d8",
-                "hash_type": "type",
-                "args": "0x4483f0fbfe1784b42de8fd2c7900febe16cf8c7907000003000c00a0000000000000000ce291deb0de8d8f0ea152d9bc6a7d42a55b0dcc1100"
-              },
-              "type": null
-            }
-          ],
-          "outputs_data": [
-            "0x"
-          ],
-          "witnesses": []
-        },
-        "settlement": {
-          "local_amount": "0x103776a880",
-          "remote_amount": "0x54015b180",
-          "local_settlement_pubkey": "034adbc2096a5117579d4f9a066e70902d7bee09d761b33398c240707f51cb590e",
-          "remote_settlement_pubkey": "032559e1b167552782cab5be4294260d51edfc36aef4ca7cc165b3b21b15e98e21",
-          "for_remote": false,
-          "tlcs": [
-            {
-              "tlc_id": "0x5",
-              "local_key_commitment_number": "0x1",
-              "inbound": false,
-              "payment_hash": "0xc5403872f3e0258e74e8b2ae5aa77e4d8b8dc93c799288270fef73997f8d93f5",
-              "payment_amount": "0x2cb41780",
-              "hash_algorithm": "sha256",
-              "expiry": "0x18bcfe567ff",
-              "local_key_pubkey": "02dc474ceab77bcaf979d93a687b3d02cd099f8fa65f516012a8f96572043bb821",
-              "remote_key": "02d469124f0bc3cfcf094833b07ce97653eccd643eaa550da99492adba664393f8"
-            },
-            {
-              "tlc_id": "0x7",
-              "local_key_commitment_number": "0x5",
-              "inbound": false,
-              "payment_hash": "0x6844f645bb03ff9d1c9c48ee5e9e971be09bf34a3612c81b20c2a5a1bff2a6b6",
-              "payment_amount": "0x59682f00",
-              "hash_algorithm": "ckb_hash",
-              "expiry": "0x1913a2ca54b",
-              "local_key_pubkey": "02918bb35297edef1961dfe328dcdab960fc011ffc08b7b58cbf7da87df219ac92",
-              "remote_key": "0378c31d73fe9439ddce50640776bf5a67c6eff3e3c0fac8f313f0307a7f384591"
-            },
-            {
-              "tlc_id": "0x2",
-              "local_key_commitment_number": "0x0",
-              "inbound": true,
-              "payment_hash": "0x5b36757f3945408453a6282c4aba2c78bfaba94219e459932924b01f7fc09d1e",
-              "payment_amount": "0x861c4680",
-              "hash_algorithm": "sha256",
-              "expiry": "0x1977420dc00",
-              "local_key_pubkey": "0388aeed6739a5cd88b28dfa527375491c69acfcd4b250a19e8df2ffd148924539",
-              "remote_key": "02472f54e4d91d996072f2f98051713867cd88833135c95d4d45414ff3bca2b8bf"
-            }
-          ]
-        },
-        "digest": "8fa862143333d1e3188f8e4168535ffca5765a784bb259bf387d2bdb6ea0edd8"
-      },
-      {
-        "name": "udt, two tlcs, for remote",
-        "for_remote": true,
-        "lock_layout": "legacy",
-        "funding_out_point": {
-          "tx_hash": "6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
-          "index": 0
-        },
-        "commitment_number": 11,
-        "delay_epoch": "1099511627777",
-        "fee_rate": "1000",
-        "cell_deps_count": 3,
-        "udt_type_script": {
-          "code_hash": "912f64f976947ed5467ff5e7ba4c87bd37f240cdbdba0b38da619372056ef827",
-          "hash_type": "type",
-          "args": "8612706980baca14e3d03ea4d77d185e6f7338cd6e98a0ea0cd17a69918f2578"
-        },
-        "to_local": "500000000000000000000",
-        "to_remote": "300000000000000000000",
-        "settlement_local": "400000000000000000000",
-        "settlement_remote": "250000000000000000000",
-        "local_reserved": "9900000000",
-        "remote_reserved": "6300000000",
-        "tlcs": [
-          {
-            "id": 1,
-            "direction": "offered",
-            "hash_algorithm": "ckb-hash",
-            "amount": "100000000000000000000",
-            "payment_hash": "54f6990dc5b918ebb7443496fb35503aa84ae6e6fc1049b74ee1c2fd4f7b119e",
-            "expiry_ms": "1731234567891",
-            "local_key_commitment_number": 3,
-            "remote_tlc_pubkey": "0397f7d412ed096800d678f2e2249304f96c29408f2e0470ff656933cac8e1a61d"
-          },
-          {
-            "id": 9,
-            "direction": "received",
-            "hash_algorithm": "sha256",
-            "amount": "50000000000000000000",
-            "payment_hash": "0bc6fbd2644683a080d640ea4ac39edbe19bad7d19ef3b5fb1b4350760eb6aeb",
-            "expiry_ms": "1745678901234",
-            "local_key_commitment_number": 8,
-            "remote_tlc_pubkey": "03cf3c60575091e8dfdf70f616bf07989762361a7d4fa3a6cc0dfef031e3268f3e"
-          }
-        ],
-        "settlement_witness": "0203000088b116afe3b502000000000000000bc6fbd2644683a080d640ea4ac39edbe19bad7dd8ba5649d5ba3310ba259b9bcabeec1c9f3e84cb469efa39bd439aa2a26ca616afcea5b0089ce2d335f20c680000004000000010632d5ec76b050000000000000054f6990dc5b918ebb7443496fb35503aa84ae6e67f24c37daedc70133f3485fc9f8079d7330823fac1db1ed2e9b49ff2835d5e1ac7ca5fd70e00a49e078b306700000040e5b099614920970b0ec3c35f979f4d1a070336d60000a877716b728d0d000000000000006b5e8d9ad1828550472e07fe80b39585cc0837d60000408cb5781daf1500000000000000",
-        "lock_args": "7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a0000000000000000b3dc88d007569d2845283e252332cb1afc8aeb58100",
-        "tx_size": 594,
-        "fee": "594",
-        "transaction": {
-          "version": "0x0",
-          "cell_deps": [],
-          "header_deps": [],
-          "inputs": [
-            {
-              "since": "0x0",
-              "previous_output": {
-                "tx_hash": "0x6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
-                "index": "0x0"
-              }
-            }
-          ],
-          "outputs": [
-            {
-              "capacity": "0x3c5985fae",
-              "lock": {
-                "code_hash": "0x740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc90b1a748438afcdf81d8",
-                "hash_type": "type",
-                "args": "0x7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a0000000000000000b3dc88d007569d2845283e252332cb1afc8aeb58100"
-              },
-              "type": {
-                "code_hash": "0x912f64f976947ed5467ff5e7ba4c87bd37f240cdbdba0b38da619372056ef827",
-                "hash_type": "type",
-                "args": "0x8612706980baca14e3d03ea4d77d185e6f7338cd6e98a0ea0cd17a69918f2578"
-              }
-            }
-          ],
-          "outputs_data": [
-            "0x000080186bf13a5e2b00000000000000"
-          ],
-          "witnesses": []
-        },
-        "settlement": {
-          "local_amount": "0x15af1d78b58c400000",
-          "remote_amount": "0xd8d726b7177a80000",
-          "local_settlement_pubkey": "034adbc2096a5117579d4f9a066e70902d7bee09d761b33398c240707f51cb590e",
-          "remote_settlement_pubkey": "032559e1b167552782cab5be4294260d51edfc36aef4ca7cc165b3b21b15e98e21",
-          "for_remote": true,
-          "tlcs": [
-            {
-              "tlc_id": "0x9",
-              "local_key_commitment_number": "0x8",
-              "inbound": true,
-              "payment_hash": "0x0bc6fbd2644683a080d640ea4ac39edbe19bad7d19ef3b5fb1b4350760eb6aeb",
-              "payment_amount": "0x2b5e3af16b1880000",
-              "hash_algorithm": "sha256",
-              "expiry": "0x19672921ff2",
-              "local_key_pubkey": "0387aa809d9ed71d4f6aef492a3a1c63e92147644c97b18909bdeb42508cc629ef",
-              "remote_key": "03cf3c60575091e8dfdf70f616bf07989762361a7d4fa3a6cc0dfef031e3268f3e"
-            },
-            {
-              "tlc_id": "0x1",
-              "local_key_commitment_number": "0x3",
-              "inbound": false,
-              "payment_hash": "0x54f6990dc5b918ebb7443496fb35503aa84ae6e6fc1049b74ee1c2fd4f7b119e",
-              "payment_amount": "0x56bc75e2d63100000",
-              "hash_algorithm": "ckb_hash",
-              "expiry": "0x193159f16d3",
-              "local_key_pubkey": "0297afa5512c32793c0cce2cb55c2ffc5714bd717b82ea16098b1eb832b671d533",
-              "remote_key": "0397f7d412ed096800d678f2e2249304f96c29408f2e0470ff656933cac8e1a61d"
-            }
-          ]
-        },
-        "digest": "412e8869fc4337f71fa379f56a1622bef30d524aa5793f15ee9a0d69b0dd1907"
-      },
-      {
-        "name": "ckb, no tlcs, for remote, full payment hash",
-        "for_remote": true,
-        "lock_layout": "full_payment_hash",
         "funding_out_point": {
           "tx_hash": "6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
           "index": 0
@@ -906,9 +262,70 @@
         "digest": "e657647747f0a460de52bc8a1435f126a2063612588e2f718e1bd98f76e4223e"
       },
       {
-        "name": "ckb, three tlcs, for remote, full payment hash",
+        "name": "ckb, three tlcs channel, opening, for remote",
         "for_remote": true,
-        "lock_layout": "full_payment_hash",
+        "funding_out_point": {
+          "tx_hash": "6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
+          "index": 3
+        },
+        "commitment_number": 0,
+        "delay_epoch": "1099511627777",
+        "fee_rate": "1537",
+        "cell_deps_count": 2,
+        "udt_type_script": null,
+        "to_local": "62000000000",
+        "to_remote": "18500000000",
+        "settlement_local": "62000000000",
+        "settlement_remote": "18500000000",
+        "local_reserved": "10000000000",
+        "remote_reserved": "6300000000",
+        "tlcs": [],
+        "settlement_witness": "00e5b099614920970b0ec3c35f979f4d1a070336d600f831c60500000000000000000000006b5e8d9ad1828550472e07fe80b39585cc0837d600d088c3100000000000000000000000",
+        "lock_args": "7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a00000000000000000a3fb323d57dc2dd514d0f7640d3a778b930ceb260001",
+        "tx_size": 457,
+        "fee": "702",
+        "transaction": {
+          "version": "0x0",
+          "cell_deps": [],
+          "header_deps": [],
+          "inputs": [
+            {
+              "since": "0x0",
+              "previous_output": {
+                "tx_hash": "0x6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
+                "index": "0x3"
+              }
+            }
+          ],
+          "outputs": [
+            {
+              "capacity": "0x1689bac542",
+              "lock": {
+                "code_hash": "0x740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc90b1a748438afcdf81d8",
+                "hash_type": "type",
+                "args": "0x7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a00000000000000000a3fb323d57dc2dd514d0f7640d3a778b930ceb260001"
+              },
+              "type": null
+            }
+          ],
+          "outputs_data": [
+            "0x"
+          ],
+          "witnesses": []
+        },
+        "settlement": {
+          "local_amount": "0x10c388d000",
+          "remote_amount": "0x5c631f800",
+          "local_settlement_pubkey": "034adbc2096a5117579d4f9a066e70902d7bee09d761b33398c240707f51cb590e",
+          "remote_settlement_pubkey": "032559e1b167552782cab5be4294260d51edfc36aef4ca7cc165b3b21b15e98e21",
+          "for_remote": true,
+          "tlcs": []
+        },
+        "digest": "a6ad90e9e9a84fbeb1bb02985e21bd829d43d063a6c9ad932797e719b853f39c"
+      },
+      {
+        "name": "ckb, three tlcs, for remote",
+        "for_remote": true,
         "funding_out_point": {
           "tx_hash": "6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
           "index": 3
@@ -1034,9 +451,8 @@
         "digest": "1de41d376d6dc08bd1246be2a827a25e4dd9c98792ecc8c782cfdb2ef9ea2ffa"
       },
       {
-        "name": "ckb, three tlcs, for local, full payment hash",
+        "name": "ckb, three tlcs, for local",
         "for_remote": false,
-        "lock_layout": "full_payment_hash",
         "funding_out_point": {
           "tx_hash": "6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
           "index": 0
@@ -1162,9 +578,8 @@
         "digest": "5f95fb69253d38b408d3277e48af56fb949059eb4903d5914a963f9b06ae8e9c"
       },
       {
-        "name": "udt, two tlcs, for remote, full payment hash",
+        "name": "udt, two tlcs, for remote",
         "for_remote": true,
-        "lock_layout": "full_payment_hash",
         "funding_out_point": {
           "tx_hash": "6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e",
           "index": 0
@@ -1300,7 +715,7 @@
         "udt_type_script": null,
         "to_local": "62000000000",
         "to_remote": "18500000000",
-        "local_reserved": "9900000000",
+        "local_reserved": "10000000000",
         "remote_reserved": "6300000000",
         "tx_size": 540,
         "local_fee": "540",
@@ -1320,7 +735,7 @@
           ],
           "outputs": [
             {
-              "capacity": "0x10bd92ece4",
+              "capacity": "0x10c388cde4",
               "lock": {
                 "code_hash": "0x74d3f63a22681bdb6ff6512866db95264338cfaee12f71e28b9f23c414990c9c",
                 "hash_type": "type",
@@ -1344,7 +759,7 @@
           ],
           "witnesses": []
         },
-        "digest": "73048f0688f60285fc97b79c561e3e45701cf6506dc15b1cbf44cac0a0d96aae"
+        "digest": "39f79e2995b3a1aac3e395c389d73c0e50ae8f2f01f634b9c8ed77e9cf542d7d"
       },
       {
         "name": "udt",
@@ -1372,7 +787,7 @@
         },
         "to_local": "500000000000000000000",
         "to_remote": "300000000000000000000",
-        "local_reserved": "9900000000",
+        "local_reserved": "10000000000",
         "remote_reserved": "6300000000",
         "tx_size": 779,
         "local_fee": "779",
@@ -1392,7 +807,7 @@
           ],
           "outputs": [
             {
-              "capacity": "0x24e15fff5",
+              "capacity": "0x2540be0f5",
               "lock": {
                 "code_hash": "0x74d3f63a22681bdb6ff6512866db95264338cfaee12f71e28b9f23c414990c9c",
                 "hash_type": "type",
@@ -1424,66 +839,13 @@
           ],
           "witnesses": []
         },
-        "digest": "3a7ebfaf26a35ec204b0af912f0f8d602bbcade0d8d9d14d4af0b8e31f688c25"
+        "digest": "d91750dc1d22972221a59503f279f70e634db9c6ede1efaad4c40f7781e9ce4f"
       }
     ],
     "revocation_cases": [
       {
         "name": "ckb, send side",
         "for_remote": false,
-        "lock_layout": "legacy",
-        "revoked_commitment_number": 4,
-        "payout_script": {
-          "code_hash": "014f879c667f549df6067c1797534f2b2de2312feff188d100669d4b8ad6f045",
-          "hash_type": "data1",
-          "args": "0682a2f376b830a421ddc7d3b8cf4bffb31bfdf2942f46780359b1ef4f107f36"
-        },
-        "delay_epoch": "1099511627777",
-        "fee_rate": "1000",
-        "cell_deps_count": 2,
-        "udt_type_script": null,
-        "to_local": "62000000000",
-        "to_remote": "18500000000",
-        "local_reserved": "9900000000",
-        "remote_reserved": "6300000000",
-        "fee": "456",
-        "output": "6d00000010000000180000006d00000038e5c4831600000055000000100000003000000031000000014f879c667f549df6067c1797534f2b2de2312feff188d100669d4b8ad6f04502200000000682a2f376b830a421ddc7d3b8cf4bffb31bfdf2942f46780359b1ef4f107f36",
-        "output_data": "00000000",
-        "commitment_lock_script_args": "4483f0fbfe1784b42de8fd2c7900febe16cf8c7901000000000100a00000000000000004",
-        "digest": "1a261982f6c8d24ed31954371791caee1447f2d126cfaf6a5d008131e984f2b5"
-      },
-      {
-        "name": "udt, receive side",
-        "for_remote": true,
-        "lock_layout": "legacy",
-        "revoked_commitment_number": 9,
-        "payout_script": {
-          "code_hash": "74d3f63a22681bdb6ff6512866db95264338cfaee12f71e28b9f23c414990c9c",
-          "hash_type": "type",
-          "args": "da694932ba803b4c07f6e3a9b6b2ea3f9c6c66c7"
-        },
-        "delay_epoch": "1099511627777",
-        "fee_rate": "1000",
-        "cell_deps_count": 3,
-        "udt_type_script": {
-          "code_hash": "912f64f976947ed5467ff5e7ba4c87bd37f240cdbdba0b38da619372056ef827",
-          "hash_type": "type",
-          "args": "8612706980baca14e3d03ea4d77d185e6f7338cd6e98a0ea0cd17a69918f2578"
-        },
-        "to_local": "500000000000000000000",
-        "to_remote": "300000000000000000000",
-        "local_reserved": "9900000000",
-        "remote_reserved": "6300000000",
-        "fee": "594",
-        "output": "b6000000100000001800000061000000ae5f98c5030000004900000010000000300000003100000074d3f63a22681bdb6ff6512866db95264338cfaee12f71e28b9f23c414990c9c0114000000da694932ba803b4c07f6e3a9b6b2ea3f9c6c66c755000000100000003000000031000000912f64f976947ed5467ff5e7ba4c87bd37f240cdbdba0b38da619372056ef82701200000008612706980baca14e3d03ea4d77d185e6f7338cd6e98a0ea0cd17a69918f2578",
-        "output_data": "10000000000080186bf13a5e2b00000000000000",
-        "commitment_lock_script_args": "7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a00000000000000009",
-        "digest": "7eff2332683b051309803c3890ee2889114f004cf5dde4bcc1b34d77838a9703"
-      },
-      {
-        "name": "ckb, send side, full payment hash",
-        "for_remote": false,
-        "lock_layout": "full_payment_hash",
         "revoked_commitment_number": 4,
         "payout_script": {
           "code_hash": "014f879c667f549df6067c1797534f2b2de2312feff188d100669d4b8ad6f045",
@@ -1503,6 +865,33 @@
         "output_data": "00000000",
         "commitment_lock_script_args": "4483f0fbfe1784b42de8fd2c7900febe16cf8c7901000000000100a00000000000000004",
         "digest": "cae34cda391727885e27f5541ef594d1545aaa7f0296d5b9a1bb7663d80f0c15"
+      },
+      {
+        "name": "udt, receive side",
+        "for_remote": true,
+        "revoked_commitment_number": 9,
+        "payout_script": {
+          "code_hash": "74d3f63a22681bdb6ff6512866db95264338cfaee12f71e28b9f23c414990c9c",
+          "hash_type": "type",
+          "args": "da694932ba803b4c07f6e3a9b6b2ea3f9c6c66c7"
+        },
+        "delay_epoch": "1099511627777",
+        "fee_rate": "1000",
+        "cell_deps_count": 3,
+        "udt_type_script": {
+          "code_hash": "912f64f976947ed5467ff5e7ba4c87bd37f240cdbdba0b38da619372056ef827",
+          "hash_type": "type",
+          "args": "8612706980baca14e3d03ea4d77d185e6f7338cd6e98a0ea0cd17a69918f2578"
+        },
+        "to_local": "500000000000000000000",
+        "to_remote": "300000000000000000000",
+        "local_reserved": "10000000000",
+        "remote_reserved": "6300000000",
+        "fee": "595",
+        "output": "b6000000100000001800000061000000ad408ecb030000004900000010000000300000003100000074d3f63a22681bdb6ff6512866db95264338cfaee12f71e28b9f23c414990c9c0114000000da694932ba803b4c07f6e3a9b6b2ea3f9c6c66c755000000100000003000000031000000912f64f976947ed5467ff5e7ba4c87bd37f240cdbdba0b38da619372056ef82701200000008612706980baca14e3d03ea4d77d185e6f7338cd6e98a0ea0cd17a69918f2578",
+        "output_data": "10000000000080186bf13a5e2b00000000000000",
+        "commitment_lock_script_args": "7ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a00000000000000009",
+        "digest": "fb2b37b470609dba7a4eacf95c131787027fc911f9e8cfb1aae65aedb8246b51"
       }
     ],
     "announcement_cases": [
@@ -1564,10 +953,7 @@
           "hash_type": "data",
           "args": ""
         },
-        "reserved": {
-          "legacy": "9900000000",
-          "full_payment_hash": "10000000000"
-        }
+        "reserved": "10000000000"
       },
       {
         "name": "20-byte args",
@@ -1576,10 +962,7 @@
           "hash_type": "type",
           "args": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
         },
-        "reserved": {
-          "legacy": "9900000000",
-          "full_payment_hash": "10000000000"
-        }
+        "reserved": "10000000000"
       },
       {
         "name": "56-byte args",
@@ -1588,10 +971,7 @@
           "hash_type": "data1",
           "args": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
         },
-        "reserved": {
-          "legacy": "9900000000",
-          "full_payment_hash": "10000000000"
-        }
+        "reserved": "10000000000"
       },
       {
         "name": "57-byte args",
@@ -1600,10 +980,7 @@
           "hash_type": "data2",
           "args": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
         },
-        "reserved": {
-          "legacy": "9900000000",
-          "full_payment_hash": "10000000000"
-        }
+        "reserved": "10000000000"
       },
       {
         "name": "58-byte args",
@@ -1612,10 +989,7 @@
           "hash_type": "type",
           "args": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
         },
-        "reserved": {
-          "legacy": "10000000000",
-          "full_payment_hash": "10000000000"
-        }
+        "reserved": "10000000000"
       },
       {
         "name": "100-byte args",
@@ -1624,10 +998,7 @@
           "hash_type": "type",
           "args": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
         },
-        "reserved": {
-          "legacy": "14200000000",
-          "full_payment_hash": "14200000000"
-        }
+        "reserved": "14200000000"
       }
     ]
   },

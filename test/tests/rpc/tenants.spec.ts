@@ -1,6 +1,13 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
-import type { RegisterTenantParams } from "../../../src/rpc";
-import { RPC_TENANT_RUNTIME_STATUSES, decodeLspNodeStatus, decodeRegisterTenantResult, encodeRegisterTenantParams } from "../../../src/rpc";
+import type { RegisterTenantParams, RevokeTenantTokensParams } from "../../../src/rpc";
+import {
+    RPC_TENANT_RUNTIME_STATUSES,
+    decodeLspNodeStatus,
+    decodeRegisterTenantResult,
+    decodeRevokeTenantTokensResult,
+    encodeRegisterTenantParams,
+    encodeRevokeTenantTokensParams,
+} from "../../../src/rpc";
 import { refusal } from "../../utils/refusal";
 import { RPC_RESULT_PATH as RESULT, resultField as result } from "../../utils/rpc-answers";
 import { toLspNodeStatus, toRegisterTenantParams, toRegisterTenantResult, withoutNulls } from "../../utils/rpc-typed";
@@ -53,9 +60,13 @@ const ACTIVE_TENANT = {
     runtime_status: "active",
 };
 
-const REGISTERED = { tenant: COLD_TENANT, access_token: ACCESS_TOKEN };
+const EXPIRES_AT = "0x19b76daa800";
 
-const REGISTERED_ACTIVE = { tenant: ACTIVE_TENANT, access_token: ACCESS_TOKEN };
+const REGISTERED = { tenant: COLD_TENANT, access_token: ACCESS_TOKEN, expires_at_ms: EXPIRES_AT };
+
+const REGISTERED_ACTIVE = { tenant: ACTIVE_TENANT, access_token: ACCESS_TOKEN, expires_at_ms: EXPIRES_AT };
+
+const REVOKED = { tenant_id: TENANT_ID, token_epoch: "0x2" };
 
 const NODE_ID = "0255e0d170cb368fd5bc1e8d6d199d778e65c3ff096ae15ef9dedef2b8da98aa0d";
 
@@ -155,7 +166,16 @@ describe("lsp_register_tenant", () => {
                     runtimeStatus: "cold",
                 },
                 accessToken: ACCESS_TOKEN,
+                expiresAtMs: 0x19b76daa800n,
             });
+        });
+
+        it("reads the token's expiry from 0 up to the U64 bound", () => {
+            expect(decodeRegisterTenantResult(result({ ...REGISTERED, expires_at_ms: "0x0" })).expiresAtMs).toBe(0n);
+            expect(decodeRegisterTenantResult(result({ ...REGISTERED, expires_at_ms: U64_MAX_HEX })).expiresAtMs).toBe(2n ** 64n - 1n);
+            expect(refusal(() => decodeRegisterTenantResult(result({ ...REGISTERED, expires_at_ms: ABOVE_U64 }))).message).toBe(
+                `${RESULT}.expires_at_ms must be at most 18446744073709551615`,
+            );
         });
 
         it("reads an active tenant with its root signer and its channels in the node's order, the ids as the wire string", () => {
@@ -198,7 +218,7 @@ describe("lsp_register_tenant", () => {
             const loose = {
                 ...REGISTERED_ACTIVE,
                 tenant: { ...ACTIVE_TENANT, watchtower_node_id: 5, channels: [{ ...CKB_CHANNEL, capacity: "0x0" }, UDT_CHANNEL] },
-                expires_at: null,
+                token_epoch: null,
             };
             expect(decodeRegisterTenantResult(result(loose))).toEqual(decodeRegisterTenantResult(result(REGISTERED_ACTIVE)));
         });
@@ -267,6 +287,13 @@ describe("lsp_register_tenant", () => {
             ["access_token", undefined],
             ["access_token", null],
             ["access_token", 1],
+            ["expires_at_ms", undefined],
+            ["expires_at_ms", null],
+            ["expires_at_ms", 1767225600000],
+            ["expires_at_ms", "1767225600000"],
+            ["expires_at_ms", "0x019b76daa800"],
+            ["expires_at_ms", "0x19B76DAA800"],
+            ["expires_at_ms", ABOVE_U64],
         ])("refuses %s = %p, naming the field from the result", (path, value) => {
             expect(refusal(() => decodeRegisterTenantResult(result(withField(REGISTERED_ACTIVE, path, value)))).path).toBe(
                 `${RESULT}.${path}`,
@@ -289,6 +316,78 @@ describe("lsp_register_tenant", () => {
 
         it.each([null, [], ACCESS_TOKEN])("refuses the result %p, which is not an object", (value) => {
             expect(refusal(() => decodeRegisterTenantResult(result(value))).message).toBe(`${RESULT} must be an object`);
+        });
+    });
+});
+
+describe("lsp_revoke_tenant_tokens", () => {
+    describe("encodeRevokeTenantTokensParams", () => {
+        it("writes the tenant id as the bare hex its registration returned", () => {
+            const wire = encodeRevokeTenantTokensParams({ tenantId: TENANT_ID });
+            expect(wire).toEqual({ tenant_id: TENANT_ID });
+            expect(Object.keys(wire)).toEqual(["tenant_id"]);
+        });
+
+        it.each([
+            ["with the 0x prefix", `0x${TENANT_ID}`],
+            ["of 31 bytes", "4d".repeat(31)],
+            ["of 33 bytes", "4d".repeat(33)],
+            ["in uppercase", TENANT_ID.toUpperCase()],
+            ["of an odd length", `${TENANT_ID}4`],
+            ["in fiber's legacy operator form", "ops-1"],
+            ["empty", ""],
+            ["absent", undefined],
+            ["null", null],
+            ["as bytes", hexToBytes(TENANT_ID)],
+        ])("refuses a tenant id %s", (_, tenantId) => {
+            expect(() => encodeRevokeTenantTokensParams({ tenantId } as RevokeTenantTokensParams)).toThrow(
+                new TypeError("tenantId must be 32 bytes of lowercase hex without a 0x prefix"),
+            );
+        });
+    });
+
+    describe("decodeRevokeTenantTokensResult", () => {
+        it("reads the tenant id as the wire string and the new token epoch as an integer", () => {
+            expect(decodeRevokeTenantTokensResult(result(REVOKED))).toEqual({ tenantId: TENANT_ID, tokenEpoch: 2n });
+        });
+
+        it("reads the token epoch from 0 up to the U64 bound", () => {
+            expect(decodeRevokeTenantTokensResult(result({ ...REVOKED, token_epoch: "0x0" })).tokenEpoch).toBe(0n);
+            expect(decodeRevokeTenantTokensResult(result({ ...REVOKED, token_epoch: U64_MAX_HEX })).tokenEpoch).toBe(2n ** 64n - 1n);
+            expect(refusal(() => decodeRevokeTenantTokensResult(result({ ...REVOKED, token_epoch: ABOVE_U64 }))).message).toBe(
+                `${RESULT}.token_epoch must be at most 18446744073709551615`,
+            );
+        });
+
+        it("ignores the members it does not read", () => {
+            expect(decodeRevokeTenantTokensResult(result({ ...REVOKED, revoked: true }))).toEqual({ tenantId: TENANT_ID, tokenEpoch: 2n });
+        });
+
+        it.each([
+            ["tenant_id", undefined],
+            ["tenant_id", null],
+            ["tenant_id", `0x${TENANT_ID}`],
+            ["tenant_id", "4d".repeat(31)],
+            ["tenant_id", TENANT_ID.toUpperCase()],
+            ["tenant_id", "ops-1"],
+            ["tenant_id", 1],
+            ["token_epoch", undefined],
+            ["token_epoch", null],
+            ["token_epoch", 2],
+            ["token_epoch", "2"],
+            ["token_epoch", "0x02"],
+            ["token_epoch", "0xA"],
+            ["token_epoch", ABOVE_U64],
+        ])("refuses %s = %p, naming the field from the result", (path, value) => {
+            expect(refusal(() => decodeRevokeTenantTokensResult(result(withField(REVOKED, path, value)))).path).toBe(`${RESULT}.${path}`);
+        });
+
+        it("refuses at the first field that fails, in the order of the wire", () => {
+            expect(refusal(() => decodeRevokeTenantTokensResult(result({}))).path).toBe(`${RESULT}.tenant_id`);
+        });
+
+        it.each([null, [], TENANT_ID])("refuses the result %p, which is not an object", (value) => {
+            expect(refusal(() => decodeRevokeTenantTokensResult(result(value))).message).toBe(`${RESULT} must be an object`);
         });
     });
 });

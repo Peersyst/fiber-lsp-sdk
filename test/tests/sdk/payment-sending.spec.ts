@@ -2,7 +2,7 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 import type { UnsignedInvoice } from "../../../src/invoice";
 import { InvoiceError, encodeInvoice } from "../../../src/invoice";
 import { DebitIntentError, PolicyEngine, SignerStore } from "../../../src/policy";
-import { FiberRpcClient, RpcError, RpcResponseError, RpcTransportError } from "../../../src/rpc";
+import { FiberRpcClient, RpcError, RpcResponseError, RpcTransportError, RpcUnauthorizedError } from "../../../src/rpc";
 import type { IFetchLike } from "../../../src/rpc";
 import type {
     SdkErrorCode,
@@ -63,8 +63,8 @@ const RECORD_KEY = `fiber-lsp-sdk:payment-history:${PAYMENT_HASH}`;
 const INDEX_KEY = "fiber-lsp-sdk:payment-history";
 
 // Fiber's refusal of a send it finds no route for, which leaves a `Failed` row.
-const ROUTE_FAILURE = "Send payment error: Failed to build route, PathFind error: no path found";
-const NOT_FOUND = `InvalidParameter: Payment session not found: Hash256(0x${PAYMENT_HASH})`;
+const ROUTE_FAILURE = "Build payment route error: Failed to build route, PathFind error: no path found";
+const NOT_FOUND = `InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: Hash256(0x${PAYMENT_HASH}), upstream_tlc_key: None }`;
 
 // Another tenant's invoice of 2.5 CKB, as fiber writes a tenant's.
 const INVOICE: UnsignedInvoice = {
@@ -817,44 +817,44 @@ describe("transferSdkPayment", () => {
             [
                 "a single path short of outbound liquidity",
                 "insufficient_balance",
-                "Send payment error: Failed to build route, Insufficient balance: max outbound liquidity 0 is insufficient, required amount: 250000000",
+                "Build payment route error: Failed to build route, Insufficient balance: max outbound liquidity 0 is insufficient, required amount: 250000000",
             ],
             [
                 "every path together short of outbound liquidity",
                 "insufficient_balance",
-                "Send payment error: Failed to build route, Insufficient balance: total outbound liquidity 249999999 is insufficient, required amount: 340282366920938463463374607431768211455",
+                "Build payment route error: Failed to build route, Insufficient balance: total outbound liquidity 249999999 is insufficient, required amount: 340282366920938463463374607431768211455",
             ],
             [
                 "a hop past its outbound liquidity",
                 "insufficient_balance",
-                "Send payment error: Failed to build route, Insufficient balance: route hop amount 251250000 exceeds outbound liquidity 7",
+                "Build payment route error: Failed to build route, Insufficient balance: route hop amount 251250000 exceeds outbound liquidity 7",
             ],
             ["no path", "no_route", ROUTE_FAILURE],
             [
                 "a hop's minimum TLC",
                 "no_route",
-                "Send payment error: Failed to build route, Path find failed for min_tlc_value error: 1000",
+                "Build payment route error: Failed to build route, Path find failed for min_tlc_value error: 1000",
             ],
             [
                 "a hop past its channel's capacity",
                 "no_route",
-                "Send payment error: Failed to build route, Insufficient balance: route hop amount 251250000 exceeds channel capacity 100000000",
+                "Build payment route error: Failed to build route, Insufficient balance: route hop amount 251250000 exceeds channel capacity 100000000",
             ],
             ["too few MPP routes", "no_route", "Send payment error: Failed to build enough routes for MPP payment"],
             [
                 "a budget below the trampoline's floor",
                 "fee_budget_too_low",
-                "Send payment error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: recommend_minimal_fee=250000, maximal_fee=2500000 current_fee=0",
+                "Build payment route error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: recommend_minimal_fee=250000, maximal_fee=2500000 current_fee=0",
             ],
             [
                 "a budget below the first hop's fee",
                 "fee_budget_too_low",
-                "Send payment error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: first_hop_fee=12 current_fee=11",
+                "Build payment route error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: first_hop_fee=12 current_fee=11",
             ],
             [
                 "a budget leaving a trampoline hop no fee",
                 "fee_budget_too_low",
-                "Send payment error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: fee for a trampoline hop is zero",
+                "Build payment route error: Failed to build route, Graph other error: max_fee_amount is too low for trampoline routing: fee for a trampoline hop is zero",
             ],
             [
                 "a budget below a direct route's fee",
@@ -874,21 +874,34 @@ describe("transferSdkPayment", () => {
             expect(h.pollNow).not.toHaveBeenCalled();
         });
 
+        it("refuses the node's refusal of the token as unauthorized, the intent closed and the hash no longer watched", async () => {
+            const h = harness();
+            h.node.error(-32999, "Unauthorized");
+            const error = await rejection(transferSdkPayment(h.context, stringOf()));
+            expectSdkError(error, new SdkError("unauthorized", "the node refuses the token: Unauthorized"));
+            expect((error as SdkError).cause).toBeInstanceOf(RpcUnauthorizedError);
+            expect((error as SdkError).cause).toMatchObject({ method: "send_payment", code: -32999, message: "Unauthorized" });
+            expect(storedAt(h.storage, INTENT_KEY)).toEqual({ ...INTENT, open: false });
+            expect(storedAt(h.storage, ACTIVITY_KEY)).toEqual(watching());
+            expect(storedAt(h.storage, RECORD_KEY)).toEqual(failedStored("the node refuses the token: Unauthorized"));
+            expect(h.pollNow).not.toHaveBeenCalled();
+        });
+
         it.each<[string, number, string]>([
             [
                 "a number written signed",
                 -32000,
-                "Send payment error: Failed to build route, Insufficient balance: max outbound liquidity -1 is insufficient, required amount: 250000000",
+                "Build payment route error: Failed to build route, Insufficient balance: max outbound liquidity -1 is insufficient, required amount: 250000000",
             ],
             [
                 "a number written as a fraction",
                 -32000,
-                "Send payment error: Failed to build route, Insufficient balance: route hop amount 2.5 exceeds outbound liquidity 7",
+                "Build payment route error: Failed to build route, Insufficient balance: route hop amount 2.5 exceeds outbound liquidity 7",
             ],
             [
                 "a number missing",
                 -32000,
-                "Send payment error: Failed to build route, Insufficient balance: total outbound liquidity  is insufficient, required amount: 1",
+                "Build payment route error: Failed to build route, Insufficient balance: total outbound liquidity  is insufficient, required amount: 1",
             ],
             ["text past it", -32000, `${ROUTE_FAILURE} `],
             ["its start cut", -32000, "Failed to build route, PathFind error: no path found"],
@@ -991,7 +1004,7 @@ describe("transferSdkPayment", () => {
         it.each<[string, string]>([
             [
                 "its payment actor still running",
-                `Payment session already exists, stop start new payment actor for Hash256(0x${PAYMENT_HASH})`,
+                `Payment session already exists for PaymentSessionKey { payment_hash: Hash256(0x${PAYMENT_HASH}), upstream_tlc_key: None }`,
             ],
             [
                 "a session created",
@@ -1006,8 +1019,8 @@ describe("transferSdkPayment", () => {
                 `InvalidParameter: Payment session already exists: Hash256(0x${PAYMENT_HASH}) with payment session status: Success`,
             ],
             [
-                "a failed session with attempts still in flight",
-                `InvalidParameter: Payment session Hash256(0x${PAYMENT_HASH}) has attempts that are in flight state, can not retry`,
+                "a failed session with channel work outstanding",
+                `InvalidParameter: Payment session Hash256(0x${PAYMENT_HASH}) has outstanding channel work, can not retry`,
             ],
         ])(
             "refuses as payment_session_exists fiber's answer to %s under the hash, the intent and the watch kept for the step",
@@ -1032,7 +1045,7 @@ describe("transferSdkPayment", () => {
             [
                 "its actor under another hash",
                 -32000,
-                `Payment session already exists, stop start new payment actor for Hash256(0x${OTHER_HASH})`,
+                `Payment session already exists for PaymentSessionKey { payment_hash: Hash256(0x${OTHER_HASH}), upstream_tlc_key: None }`,
             ],
             [
                 "a session under another hash",
@@ -1045,16 +1058,20 @@ describe("transferSdkPayment", () => {
                 `InvalidParameter: Payment session already exists: Hash256(0x${PAYMENT_HASH}) with payment session status: Failed`,
             ],
             [
-                "attempts in flight under another hash",
+                "channel work outstanding under another hash",
                 -32000,
-                `InvalidParameter: Payment session Hash256(0x${OTHER_HASH}) has attempts that are in flight state, can not retry`,
+                `InvalidParameter: Payment session Hash256(0x${OTHER_HASH}) has outstanding channel work, can not retry`,
             ],
             [
                 "the hash without fiber's Hash256 form",
                 -32000,
-                `Payment session already exists, stop start new payment actor for 0x${PAYMENT_HASH}`,
+                `Payment session already exists for PaymentSessionKey { payment_hash: 0x${PAYMENT_HASH}, upstream_tlc_key: None }`,
             ],
-            ["another code", -32602, `Payment session already exists, stop start new payment actor for Hash256(0x${PAYMENT_HASH})`],
+            [
+                "another code",
+                -32602,
+                `Payment session already exists for PaymentSessionKey { payment_hash: Hash256(0x${PAYMENT_HASH}), upstream_tlc_key: None }`,
+            ],
         ])(
             "refuses as payment_rejected a text like those but naming %s, the intent closed and the hash unwatched",
             async (_, code, text) => {
@@ -1501,7 +1518,7 @@ describe("prepareSdkTransfer", () => {
 
 describe("classifySdkPaymentFailure", () => {
     it("names the hash it was given in a session's refusal, and takes another hash's as a plain refusal", () => {
-        const text = `Payment session already exists, stop start new payment actor for Hash256(0x${OTHER_HASH})`;
+        const text = `Payment session already exists for PaymentSessionKey { payment_hash: Hash256(0x${OTHER_HASH}), upstream_tlc_key: None }`;
         const error = new RpcError("send_payment", -32000, text);
         expect(classifySdkPaymentFailure(error, OTHER_HASH).code).toBe("payment_session_exists");
         expect(classifySdkPaymentFailure(error, PAYMENT_HASH).code).toBe("payment_rejected");

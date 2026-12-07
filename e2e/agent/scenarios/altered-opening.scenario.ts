@@ -16,7 +16,7 @@ import { fiberNodes, toHexQuantity } from "./utils/fiber-node";
 import { ensurePublicChannels } from "./utils/public-channels";
 import { OPEN_STEPS, ScenarioDevice, signingSteps } from "./utils/scenario-device";
 
-// Takes the script's args past both commitment lock layouts' 57 and 58 bytes, so the peer's reserve over it moves too.
+// Takes the script's args past the commitment lock's 58 bytes, so the peer's reserve over it moves too.
 const EXTRA_ARGS_HEX = "ab".repeat(64);
 
 type Answer = Record<string, unknown>;

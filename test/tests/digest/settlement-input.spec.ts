@@ -55,7 +55,6 @@ const TERMS: CommitmentSettlementTerms = {
     localReservedCkbShannons: 4_200_000_000n,
     remoteReservedCkbShannons: 6_300_000_000n,
     commitmentLock: COMMITMENT_LOCK_TESTNET,
-    lockLayout: "legacy",
 };
 
 // Fiber's witness amounts: 58_750_000_000 and 18_500_000_000 after the TLCs, each with its side's reserve added.
@@ -106,7 +105,6 @@ const EXPECTED: CommitmentTxInput = {
         },
     ],
     commitmentLock: COMMITMENT_LOCK_TESTNET,
-    lockLayout: "legacy",
 };
 
 function convert(settlement: Partial<SigningSettlement>, terms: Partial<CommitmentSettlementTerms> = {}): CommitmentTxInput {
@@ -267,15 +265,18 @@ describe("settlementToCommitmentInput", () => {
     });
 
     describe("the TLCs", () => {
-        it("takes up to 255 and refuses the next", () => {
-            expect(convert({ tlcs: Array.from({ length: 255 }, () => OFFERED_TLC) }).tlcs).toHaveLength(255);
-            expect(() => convert({ tlcs: Array.from({ length: 256 }, () => OFFERED_TLC) })).toThrow(
-                new TypeError("settlement.tlcs must be an array of at most 255 TLCs"),
+        it.each([253, 254])("takes %i, up to fiber's witness cap", (count) => {
+            expect(convert({ tlcs: Array.from({ length: count }, () => OFFERED_TLC) }).tlcs).toHaveLength(count);
+        });
+
+        it("refuses 255, one past the witness cap", () => {
+            expect(() => convert({ tlcs: Array.from({ length: 255 }, () => OFFERED_TLC) })).toThrow(
+                new TypeError("settlement.tlcs must be an array of at most 254 TLCs"),
             );
         });
 
         it.each([undefined, null, {}])("refuses the list %p", (tlcs) => {
-            expect(() => convert({ tlcs: tlcs as never })).toThrow(new TypeError("settlement.tlcs must be an array of at most 255 TLCs"));
+            expect(() => convert({ tlcs: tlcs as never })).toThrow(new TypeError("settlement.tlcs must be an array of at most 254 TLCs"));
         });
 
         it("refuses a TLC that is not an object, naming it", () => {

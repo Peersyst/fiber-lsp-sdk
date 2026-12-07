@@ -72,7 +72,6 @@ export function settlementToCommitmentInput(
         remoteReservedCkbShannons: terms.remoteReservedCkbShannons,
         tlcs: settlement.tlcs.map((tlc, index) => toSettlementTlc(keys, tlc, `settlement.tlcs[${index}]`)),
         commitmentLock: terms.commitmentLock,
-        lockLayout: terms.lockLayout,
     };
 }
 

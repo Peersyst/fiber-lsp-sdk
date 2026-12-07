@@ -1,7 +1,7 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { deriveChannelKeys } from "../../../../src/derivation";
 import type { SignSession } from "../../../../src/policy";
-import { assertSignSession, buildSessionCommitment } from "../../../../src/policy/utils";
+import { assertSignSession, assertSignSessionShape } from "../../../../src/policy/utils";
 import { loadInteropVectors } from "../../../utils/interop-vectors";
 
 const vectors = loadInteropVectors();
@@ -20,23 +20,12 @@ function session(overrides: Partial<SignSession> = {}): SignSession {
     return { orderedPublicKeys: [LOCAL_PUBKEY, REMOTE_PUBKEY], aggregatedNonce: AGGREGATED_NONCE, message: MESSAGE, ...overrides };
 }
 
-describe("buildSessionCommitment", () => {
-    // Stored format: a changed commitment reopens every slot already served, so this is never repinned.
-    it("pins the v1 commitment of a session", () => {
-        expect(buildSessionCommitment(session())).toBe("a53e6cd816bb9b553393cd6873df581552619d884c7a1880f37e36bb4af2137f");
-    });
-
-    it("is deterministic", () => {
-        expect(buildSessionCommitment(session())).toBe(buildSessionCommitment(session()));
-    });
-
-    it.each([
-        ["the key order", session({ orderedPublicKeys: [REMOTE_PUBKEY, LOCAL_PUBKEY] })],
-        ["a key", session({ orderedPublicKeys: [LOCAL_PUBKEY, OTHER_PUBKEY] })],
-        ["the aggregated nonce", session({ aggregatedNonce: hexToBytes("02".repeat(33) + "04".repeat(33)) })],
-        ["the message", session({ message: hexToBytes("00".repeat(31) + "01") })],
-    ])("changes when %s changes", (_, other) => {
-        expect(buildSessionCommitment(other)).not.toBe(buildSessionCommitment(session()));
+describe("assertSignSessionShape", () => {
+    it("hands back the two keys in the order the node sent them", () => {
+        expect(assertSignSessionShape(session({ orderedPublicKeys: [REMOTE_PUBKEY, LOCAL_PUBKEY] }))).toEqual([
+            REMOTE_PUBKEY,
+            LOCAL_PUBKEY,
+        ]);
     });
 
     it.each([
@@ -47,9 +36,15 @@ describe("buildSessionCommitment", () => {
         ["a public key that is not bytes", session({ orderedPublicKeys: [LOCAL_PUBKEY, "02".repeat(33) as unknown as Uint8Array] })],
         ["two identical public keys", session({ orderedPublicKeys: [LOCAL_PUBKEY, LOCAL_PUBKEY] })],
         ["a 65-byte aggregated nonce", session({ aggregatedNonce: AGGREGATED_NONCE.slice(1) })],
+        ["an aggregated nonce that is not bytes", session({ aggregatedNonce: "02".repeat(66) as unknown as Uint8Array })],
         ["a 31-byte message", session({ message: MESSAGE.slice(1) })],
-    ])("refuses to commit to a session with %s", (_, malformed) => {
-        expect(() => buildSessionCommitment(malformed)).toThrow(TypeError);
+        ["a 33-byte message", session({ message: Uint8Array.of(...MESSAGE, 0) })],
+    ])("refuses a session with %s", (_, malformed) => {
+        expect(() => assertSignSessionShape(malformed)).toThrow(TypeError);
+    });
+
+    it.each([null, undefined, "session"])("refuses a session that is not an object, %p", (malformed) => {
+        expect(() => assertSignSessionShape(malformed as never)).toThrow(TypeError);
     });
 });
 
@@ -61,8 +56,8 @@ describe("assertSignSession", () => {
     it.each([
         ["first", signable()],
         ["second", signable({ orderedPublicKeys: [REMOTE_PUBKEY, LOCAL_PUBKEY] })],
-    ])("accepts a session with the channel funding key %s", (_, accepted) => {
-        expect(() => assertSignSession(KEYS, accepted)).not.toThrow();
+    ])("accepts a session with the channel funding key %s, and hands back its keys in order", (_, accepted) => {
+        expect(assertSignSession(KEYS, accepted)).toEqual(accepted.orderedPublicKeys);
     });
 
     it.each([

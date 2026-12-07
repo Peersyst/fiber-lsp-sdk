@@ -1,30 +1,35 @@
-import { hexToBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { CellDep, Script, Transaction } from "../../../src/common";
+import { deriveChannelKeys, deriveChannelSeed } from "../../../src/derivation";
 import { COMMITMENT_LOCK_TESTNET } from "../../../src/digest";
 import { ChannelPinError, ChannelRegistrationError, PolicyEngine, SignerStore } from "../../../src/policy";
 import { FiberRpcClient, RpcError, RpcResponseError, RpcTransportError } from "../../../src/rpc";
+import type { RpcListedChannelState } from "../../../src/rpc";
 import type { SdkChannelOpeningOptions, SdkChannelOpening } from "../../../src/sdk";
 import {
     ActivityTracker,
     DEFAULT_COMMITMENT_DELAY_EPOCH,
     DEFAULT_COMMITMENT_FEE_RATE,
+    DEFAULT_INITIAL_COMMITMENTS_TIMEOUT_MS,
     DeviceChannelList,
     IndexAllocator,
     PendingOpeningStore,
     SDK_NETWORK_PRESETS,
+    SDK_INITIAL_COMMITMENTS_RECHECK_MS,
     SDK_OPENING_ACCEPT_RECHECK_MS,
     SdkError,
     buildChannelSigningStep,
     buildWatchtowerSigningStep,
-    computeSdkChannelReserves,
+    computeSdkChannelReserve,
     openSdkChannel,
     prepareSdkChannelOpen,
     redeliverSdkChannelOpening,
     submitSdkFundingTx,
 } from "../../../src/sdk";
-import { SignerDispatch } from "../../../src/signer";
+import { SignerDispatch, getPublicNonce } from "../../../src/signer";
 import { TimerMock } from "../../mocks/common";
 import { InMemorySignerStorage } from "../../mocks/policy";
+import { RandomBytesMock } from "../../mocks/signer";
 import type { SentCall } from "../../mocks/rpc";
 import { ScriptedNode } from "../../mocks/rpc";
 import { flush } from "../../utils/flush";
@@ -52,6 +57,10 @@ const OPENING_KEY = "fiber-lsp-sdk:opening";
 const ACTIVITY_KEY = "fiber-lsp-sdk:activity";
 const DEVICE_CHANNELS_KEY = "fiber-lsp-sdk:device-channels";
 const RECORD_KEY = `fiber-lsp-sdk:channel:${INDEX}`;
+const NEXT_RECORD_KEY = `fiber-lsp-sdk:channel:${NEXT_INDEX}`;
+// The alias of each index's temporary id, which names its record from the opening's material on.
+const TEMPORARY_ALIAS_KEY = "fiber-lsp-sdk:alias:0x430b1784c55c59a553ef3819657e979dbf790314a562e82126a08b001536087b";
+const NEXT_TEMPORARY_ALIAS_KEY = "fiber-lsp-sdk:alias:0x63ca059703d587ab5aeb1bcfad724d7d2d464a940b5cdd8d93832218da25f357";
 
 // The device's keys and material at INDEX of the master seed; the peer's keys and scripts are the signing vectors'.
 const DEVICE_FUNDING_PUBKEY = "033d7405b9260f20ed7352346928485f216a78f7f1a4cda82b629fc651d4e8dbfd";
@@ -122,6 +131,13 @@ const CELL_DEPS_STORED = [
 const PLACEHOLDER_WITNESS = `0x5500000010000000550000005500000041000000${"00".repeat(65)}`;
 const SIGNED_WITNESS = `0x5500000010000000550000005500000041000000${"5a".repeat(65)}`;
 
+// The public nonce of the device's channel at an index over the RandomBytesMock's draw of a counter, as the wire writes it.
+function openingNonceWire(channelIndex: number, counter: number): string {
+    const seed = new Uint8Array(32);
+    new DataView(seed.buffer).setUint32(28, counter);
+    return `0x${bytesToHex(getPublicNonce(deriveChannelKeys(deriveChannelSeed(MASTER_SEED, channelIndex)), seed))}`;
+}
+
 const OPEN_PARAMS = {
     pubkey: LSP_PUBKEY,
     funding_amount: "0x10c388d000",
@@ -134,17 +150,16 @@ const OPEN_PARAMS = {
         base_public_keys: { funding_pubkey: DEVICE_FUNDING_PUBKEY, tlc_base_key: DEVICE_TLC_BASE_PUBKEY },
         first_commitment_point: "031fb5b38f7f6b559a8a9eb93fc318be7e62af08631c235d984fd77da5d25d7e79",
         second_commitment_point: "03a027c76a39d0d90fbf9ee8e5ddb5ca42c49334b2d3ec71ed5d65eda71e9ac786",
-        commitment_nonce:
-            "0x026d654c7bd8a073be43dc25f034bd48a169b6de15f8a764906ebf57e065816d2a0287422bc94dacecfe8e6f019a3436e42a86e9ee4b6b60978e5eb68b54900fcc46",
-        next_commitment_nonce:
-            "0x02a5a4dc2d880d459a73b9d1b738b7b09a584ddd5488af511d5896ddc341c4f6f802771d7f39e263471a9bc4754fbabd4448b38b6bd9c30ba9a1a656207670a93911",
-        revocation_nonce:
-            "0x0385aa2e1d0acb77b798d3ef40f3374cb7039a66671b71bb62c5319e50f5aeed4f039906feb99aeeaa86a2e49d19932ba03ffec6165ba4ec543e71740f330e8eaae7",
+        // The device's first 67 draws: the counter's 1 to 67, each in the last four bytes of 32.
+        commitment_nonce: openingNonceWire(INDEX, 1),
+        next_commitment_nonce: openingNonceWire(INDEX, 2),
+        revocation_nonce: openingNonceWire(INDEX, 3),
+        v2_nonces: Array.from({ length: 64 }, (_, offset) => openingNonceWire(INDEX, 4 + offset)),
     },
 };
 
-// The RPC vector's opening over the keys and scripts above: 720 CKB funded, 285 CKB from the peer, both reserves 100 CKB
-// under the full payment hash layout, the funding cell first and a change output for each party.
+// The RPC vector's opening over the keys and scripts above: 720 CKB funded, 285 CKB from the peer, both reserves 100 CKB,
+// the funding cell first and a change output for each party.
 const UNSIGNED_TX_WIRE = {
     version: "0x0",
     cell_deps: [
@@ -238,6 +253,10 @@ const SUBMIT_CALL: SentCall = {
     params: { channel_id: CHANNEL_ID, signed_funding_tx: { ...UNSIGNED_TX_WIRE, witnesses: [SIGNED_WITNESS, SIGNED_WITNESS] } },
 };
 const SUBMIT_ANSWER = { channel_id: CHANNEL_ID, funding_tx_hash: `0x${FUNDING_TX_HASH}` };
+// Fiber's answer to a funding tx submitted before the peer's commitment signature verified, with the state it printed.
+const EARLY_FUNDING =
+    "Invalid state: Cannot submit signed external funding tx until peer CommitmentSigned is verified; " +
+    "state NegotiatingFunding(NegotiatingFundingFlags(AWAITING_EXTERNAL_FUNDING))";
 const ONLY_PENDING_CALL: SentCall = { method: "list_channels", params: { only_pending: true } };
 const INTERRUPTION = "tenant opening interrupted; retry the same request: timeout";
 // tenantTemporaryChannelId(DEVICE_TLC_BASE_PUBKEY), computed apart from the SDK.
@@ -250,7 +269,7 @@ const ABORTED = { state_name: "Closed", state_flags: "FUNDING_ABORTED" };
 const PINS = {
     fundedShannons: AMOUNT,
     localCloseScript: USER_LOCK_HEX,
-    localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: "10000000000" },
+    localReservedCkbShannons: "10000000000",
     udtTypeScript: null,
     liquidCapacityShannons: "80500000000",
     commitmentFeeRate: "1000",
@@ -263,14 +282,29 @@ const PINS = {
     fundingCapacityShannons: "100500000000",
 };
 
+// Where fiber takes the funding tx, as `list_channels` writes it and the channel step keeps it.
+const BOTH_SIGNED_FLAGS = ["OUR_COMMITMENT_SIGNED_SENT", "THEIR_COMMITMENT_SIGNED_SENT", "COMMITMENT_SIGNED_SENT"];
+
 type Harness = {
     storage: InMemorySignerStorage;
     store: SignerStore;
     policy: PolicyEngine;
     node: ScriptedNode;
     timer: TimerMock;
+    random: RandomBytesMock;
+    listedStates: Map<string, RpcListedChannelState>;
+    // By default, the node lists both first commitments signed on the opening's tick.
+    pollNow: jest.Mock<void, []>;
     options: SdkChannelOpeningOptions;
 };
+
+// The channel step's work on the tick: the node lists every channel the device listed where fiber takes its funding tx.
+function signInitialCommitments(storage: InMemorySignerStorage, listedStates: Map<string, RpcListedChannelState>): void {
+    const { channelIds } = asRecord(storedAt(storage, DEVICE_CHANNELS_KEY), "device channels") as { channelIds: string[] };
+    for (const channelId of channelIds) {
+        listedStates.set(channelId, { channelId, stateName: "SigningCommitment", stateFlags: BOTH_SIGNED_FLAGS });
+    }
+}
 
 function harness(): Harness {
     const storage = new InMemorySignerStorage();
@@ -278,6 +312,9 @@ function harness(): Harness {
     const policy = new PolicyEngine(store);
     const node = new ScriptedNode();
     const timer = new TimerMock();
+    const random = new RandomBytesMock();
+    const listedStates = new Map<string, RpcListedChannelState>();
+    const pollNow = jest.fn<void, []>(() => signInitialCommitments(storage, listedStates));
     const options: SdkChannelOpeningOptions = {
         network: SDK_NETWORK_PRESETS.testnet,
         lspPubkey: hexToBytes(LSP_PUBKEY),
@@ -291,13 +328,17 @@ function harness(): Harness {
             fundingLockCellDepsCount: 2,
             millisecondsPerEpoch: 14_400_000,
             policy,
+            randomBytes: random.randomBytes,
         }),
         allocator: new IndexAllocator(store, () => NOW_MS),
         activity: new ActivityTracker(store),
         channels: new DeviceChannelList(store),
         openings: new PendingOpeningStore(store),
+        listedStates,
+        poller: { pollNow },
+        initialCommitmentsTimeoutMs: DEFAULT_INITIAL_COMMITMENTS_TIMEOUT_MS,
     };
-    return { storage, store, policy, node, timer, options };
+    return { storage, store, policy, node, timer, random, listedStates, pollNow, options };
 }
 
 async function rechecked(h: Harness, call: Promise<unknown>): Promise<unknown> {
@@ -437,6 +478,8 @@ describe("prepareSdkChannelOpen", () => {
         expect(writes(h.storage)).toEqual([
             ALLOCATOR_KEY,
             OPENING_KEY,
+            RECORD_KEY,
+            TEMPORARY_ALIAS_KEY,
             OPENING_KEY,
             RECORD_KEY,
             ALIAS_KEY,
@@ -473,13 +516,80 @@ describe("prepareSdkChannelOpen", () => {
         expect(h.node.calls()).toEqual([openCall(), signingStatusCall(CHANNEL_ID)]);
     });
 
+    describe("the first two commitments", () => {
+        it("asks the poller for one tick once the channel is pinned, watched and listed", async () => {
+            const h = harness();
+            let listed: unknown;
+            h.pollNow.mockImplementation(() => {
+                listed = storedAt(h.storage, DEVICE_CHANNELS_KEY);
+                signInitialCommitments(h.storage, h.listedStates);
+            });
+            h.node.result(OPEN_ANSWER);
+            await expect(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK)).resolves.toStrictEqual(OPENING);
+            expect(h.pollNow).toHaveBeenCalledTimes(1);
+            expect(listed).toEqual({ version: 1, channelIds: [CHANNEL_ID] });
+            expect(h.timer.delays).toEqual([]);
+        });
+
+        it("hands the tx out only once the node lists both signed, rechecking what the channel step keeps meanwhile", async () => {
+            const h = harness();
+            h.pollNow.mockImplementation(() => undefined);
+            h.node.result(OPEN_ANSWER);
+            let prepared = false;
+            const call = prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK).then((opening) => {
+                prepared = true;
+                return opening;
+            });
+            await flush();
+            h.timer.advance(SDK_INITIAL_COMMITMENTS_RECHECK_MS);
+            await flush();
+            expect(prepared).toBe(false);
+            signInitialCommitments(h.storage, h.listedStates);
+            h.timer.advance(SDK_INITIAL_COMMITMENTS_RECHECK_MS);
+            await expect(call).resolves.toStrictEqual(OPENING);
+            expect(h.timer.delays).toEqual([SDK_INITIAL_COMMITMENTS_RECHECK_MS, SDK_INITIAL_COMMITMENTS_RECHECK_MS]);
+        });
+
+        it("refuses as initial_commitments_pending past the deadline, the opening kept named, and the same call resumes it", async () => {
+            const h = harness();
+            h.options = { ...h.options, initialCommitmentsTimeoutMs: SDK_INITIAL_COMMITMENTS_RECHECK_MS };
+            h.pollNow.mockImplementationOnce(() => undefined);
+            h.node.result(OPEN_ANSWER);
+            const outcome = rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
+            await flush();
+            h.timer.advance(SDK_INITIAL_COMMITMENTS_RECHECK_MS);
+            const error = await outcome;
+            expect(error).toBeInstanceOf(SdkError);
+            expect(error).toMatchObject({
+                code: "initial_commitments_pending",
+                message:
+                    `the device has not signed channel ${CHANNEL_ID}'s first two commitments within ` +
+                    `${SDK_INITIAL_COMMITMENTS_RECHECK_MS} ms; the same call resumes the opening`,
+            });
+            expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, CHANNEL_ID));
+            expect(storedAt(h.storage, DEVICE_CHANNELS_KEY)).toEqual({ version: 1, channelIds: [CHANNEL_ID] });
+            h.node.result({ channels: [{ channel_id: CHANNEL_ID, state: OPENING_STATE }] }).result(OPEN_ANSWER);
+            await expect(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK)).resolves.toStrictEqual(OPENING);
+            expect(h.node.calls()).toEqual([openCall(), ONLY_PENDING_CALL, openCall()]);
+        });
+    });
+
     // Fiber holds no watch row before the funding: a watchtower tick that saw the channel listed but unwatched would drop it.
     it.each(Array.from({ length: 41 }, (_, offset) => offset))(
         "keeps the channel listed when a watchtower tick starts %i microtasks into the pin's last writes",
         async (offset) => {
             const h = harness();
             const { rpc, store, policy, dispatch, activity, channels } = h.options;
-            const step = buildWatchtowerSigningStep({ rpc, store, policy, dispatch, activity, channels, emit: () => undefined });
+            const step = buildWatchtowerSigningStep({
+                rpc,
+                store,
+                policy,
+                dispatch,
+                activity,
+                channels,
+                now: () => NOW_MS,
+                emit: () => undefined,
+            });
             const pinFundingCell = policy.pinFundingCell.bind(policy);
             let tick: Promise<void> = Promise.resolve();
             jest.spyOn(policy, "pinFundingCell").mockImplementationOnce(async (...args) => {
@@ -524,7 +634,7 @@ describe("prepareSdkChannelOpen", () => {
             expect(error).toBeInstanceOf(RpcResponseError);
             expect(error).toMatchObject({ method: "open_channel_with_external_funding", path: "response.result.opening_context" });
             expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, null));
-            expect(writes(h.storage)).toEqual([ALLOCATOR_KEY, OPENING_KEY]);
+            expect(writes(h.storage)).toEqual([ALLOCATOR_KEY, OPENING_KEY, RECORD_KEY, TEMPORARY_ALIAS_KEY]);
         });
 
         it("keeps it through an interruption fiber answers as an error, and the next call resends the identical request", async () => {
@@ -586,7 +696,7 @@ describe("prepareSdkChannelOpen", () => {
                 });
                 expect((error as SdkError).cause).toEqual(new RpcError("open_channel_with_external_funding", -32000, message));
                 expect(storedAt(h.storage, OPENING_KEY)).toEqual({ version: 2, opening: null });
-                expect(writes(h.storage)).toEqual([ALLOCATOR_KEY, OPENING_KEY, OPENING_KEY]);
+                expect(writes(h.storage)).toEqual([ALLOCATOR_KEY, OPENING_KEY, RECORD_KEY, TEMPORARY_ALIAS_KEY, OPENING_KEY]);
                 h.node.result(nextIndexAnswer());
                 await expect(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK)).resolves.toMatchObject({ channelId: NEXT_CHANNEL_ID });
                 expect(h.node.calls()).toEqual([openCall(), expect.objectContaining({ method: "open_channel_with_external_funding" })]);
@@ -640,7 +750,7 @@ describe("prepareSdkChannelOpen", () => {
                     expect(h.node.calls()).toEqual([openCall(), ONLY_PENDING_CALL, ONLY_PENDING_CALL]);
                     expect(h.timer.delays).toEqual([SDK_OPENING_ACCEPT_RECHECK_MS]);
                     expect(storedAt(h.storage, OPENING_KEY)).toEqual({ version: 2, opening: null });
-                    expect(writes(h.storage)).toEqual([ALLOCATOR_KEY, OPENING_KEY, OPENING_KEY]);
+                    expect(writes(h.storage)).toEqual([ALLOCATOR_KEY, OPENING_KEY, RECORD_KEY, TEMPORARY_ALIAS_KEY, OPENING_KEY]);
                     h.node.result(nextIndexAnswer());
                     await expect(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK)).resolves.toMatchObject({
                         channelId: NEXT_CHANNEL_ID,
@@ -665,7 +775,7 @@ describe("prepareSdkChannelOpen", () => {
                 expect(h.node.calls()).toEqual([openCall(), ONLY_PENDING_CALL, ONLY_PENDING_CALL]);
             });
 
-            // Fiber lists an accepted opening as unaccepted a moment longer (`fiber/channel.rs:639-649`).
+            // Fiber lists an accepted opening as unaccepted a moment longer (`fiber/channel.rs:685-700`).
             it.each<[string, (h: Harness) => void]>([
                 ["the record moved, the temporary id gone", (h) => h.node.result({ channels: [] })],
                 [
@@ -789,7 +899,7 @@ describe("prepareSdkChannelOpen", () => {
             await expect(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK)).resolves.toStrictEqual(OPENING);
             expect(h.node.calls()).toEqual([openCall(), ONLY_PENDING_CALL, openCall()]);
             expect(h.storage.map.get(RECORD_KEY)).toBe(record);
-            expect(writes(h.storage)).toHaveLength(9);
+            expect(writes(h.storage)).toHaveLength(11);
         });
 
         it("drops one whose channel the node aborted, and opens under a fresh index", async () => {
@@ -809,7 +919,7 @@ describe("prepareSdkChannelOpen", () => {
             h.node.result({ channels: [{ channel_id: CHANNEL_ID, state: ABORTED }] }).reject(new Error("offline"));
             await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
             // No write clears the other call's opening before the fresh one replaces it.
-            expect(writes(h.storage)).toEqual([ALLOCATOR_KEY, OPENING_KEY]);
+            expect(writes(h.storage)).toEqual([ALLOCATOR_KEY, OPENING_KEY, NEXT_RECORD_KEY, NEXT_TEMPORARY_ALIAS_KEY]);
         });
 
         it("drops one whose channel the node aborted even when no fresh index can be allocated", async () => {
@@ -890,7 +1000,7 @@ describe("prepareSdkChannelOpen", () => {
                 message: "the node's opening is refused: openingContext.commitmentDelayEpoch is 1099511627776, not the 1099511627777 asked",
             });
             expect(storedAt(h.storage, OPENING_KEY)).toEqual({ version: 2, opening: null });
-            expect(writes(h.storage)).toEqual([ALLOCATOR_KEY, OPENING_KEY, OPENING_KEY]);
+            expect(writes(h.storage)).toEqual([ALLOCATOR_KEY, OPENING_KEY, RECORD_KEY, TEMPORARY_ALIAS_KEY, OPENING_KEY]);
         });
 
         it("keeps it, named, when pinning fails short of a conflict, and the same call then pins what is left", async () => {
@@ -1135,16 +1245,17 @@ describe("prepareSdkChannelOpen", () => {
             });
         });
 
-        it("is opening_conflict when the resumed index holds a channel of another funded amount", async () => {
+        it("is opening_conflict when the resumed index holds a channel of another funded amount, asking the node nothing", async () => {
             const h = seeded(pendingOf(INDEX, null));
             await h.policy.registerChannel(OTHER_ID, INDEX, "50000000000", USER_LOCK);
-            h.node.result(OPEN_ANSWER);
             const error = await conflictOf(h);
             expect(error.cause).toBeInstanceOf(ChannelRegistrationError);
-            expect(error.cause).toMatchObject({
-                message: `channel index ${INDEX} is already registered with another funded amount or close script`,
-            });
-            expect(await h.store.resolveChannelIndex(CHANNEL_ID)).toBeNull();
+            expect(error.message).toBe(
+                `channel index ${INDEX} conflicts with the device's record: ` +
+                    `channel index ${INDEX} is already registered with another funded amount or close script`,
+            );
+            expect(h.node.calls()).toEqual([]);
+            expect(await h.store.resolveChannelIndex(TEMPORARY_ID)).toBeNull();
         });
 
         it("is opening_conflict when the resumed index already serves another channel", async () => {
@@ -1152,7 +1263,7 @@ describe("prepareSdkChannelOpen", () => {
             await h.policy.registerChannel(OTHER_ID, INDEX, AMOUNT, USER_LOCK);
             await h.store.updateChannelRecord(INDEX, (current) => {
                 if (current === null) throw new Error("the index holds no record");
-                return { ...current, lastSignedCommitmentNumbers: { "COMMITMENT:local": 0 } };
+                return { ...current, lastSignedCommitmentNumbers: { "revocation:local": 0 } };
             });
             h.node.result(OPEN_ANSWER);
             const error = await conflictOf(h);
@@ -1239,13 +1350,23 @@ describe("prepareSdkChannelOpen", () => {
     describe("a broken store", () => {
         it.each([
             ["channel record", RECORD_KEY, `stored value at ${RECORD_KEY} is not a channel policy record`],
-            ["channel alias", ALIAS_KEY, `stored value at ${ALIAS_KEY} is not a channel index`],
-        ])("lets a corrupt %s through as itself, not a conflict, keeping the pending opening, named", async (_, key, message) => {
+            ["temporary id's alias", TEMPORARY_ALIAS_KEY, `stored value at ${TEMPORARY_ALIAS_KEY} is not a channel index`],
+        ])("lets a corrupt %s through as itself, keeping the pending opening and asking the node nothing", async (_, key, message) => {
             const h = seeded(pendingOf(INDEX, null));
             h.storage.map.set(key, JSON.stringify({ corrupt: true }));
-            h.node.result(OPEN_ANSWER);
             const error = await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
             expect(error).toEqual(new TypeError(message));
+            expect(error).not.toBeInstanceOf(SdkError);
+            expect(h.node.calls()).toEqual([]);
+            expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, null));
+        });
+
+        it("lets a corrupt alias of the channel's id through as itself, not a conflict, keeping the pending opening, named", async () => {
+            const h = seeded(pendingOf(INDEX, null));
+            h.storage.map.set(ALIAS_KEY, JSON.stringify({ corrupt: true }));
+            h.node.result(OPEN_ANSWER);
+            const error = await rejection(prepareSdkChannelOpen(h.options, AMOUNT, USER_LOCK));
+            expect(error).toEqual(new TypeError(`stored value at ${ALIAS_KEY} is not a channel index`));
             expect(error).not.toBeInstanceOf(ChannelRegistrationError);
             expect(error).not.toBeInstanceOf(SdkError);
             expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, CHANNEL_ID));
@@ -1269,9 +1390,9 @@ describe("prepareSdkChannelOpen", () => {
             ],
             [
                 "an amount one below the device's least reserve",
-                "9899999999",
+                "9999999999",
                 USER_LOCK,
-                new RangeError("fundedShannons 9899999999 is below the 9900000000 the device's reserve takes over that close script"),
+                new RangeError("fundedShannons 9999999999 is below the 10000000000 the device's reserve takes over that close script"),
             ],
             [
                 "an amount of a u64's whole capacity",
@@ -1315,7 +1436,7 @@ describe("prepareSdkChannelOpen", () => {
         });
 
         it.each([
-            ["the device's least reserve", "9900000000", "0x24e160300"],
+            ["the device's least reserve", "10000000000", "0x2540be400"],
             ["one below a u64's whole capacity", "18446744073709551614", "0xfffffffffffffffe"],
         ])("asks the node for an amount of %s", async (_, amount, wire) => {
             const h = harness();
@@ -1332,7 +1453,7 @@ describe("submitSdkFundingTx", () => {
         h.node.result(SUBMIT_ANSWER);
         await expect(submitSdkFundingTx(h.options, CHANNEL_ID, SIGNED_TX)).resolves.toBeUndefined();
         expect(h.node.calls().at(-1)).toEqual(SUBMIT_CALL);
-        expect(writes(h.storage)).toHaveLength(9);
+        expect(writes(h.storage)).toHaveLength(11);
     });
 
     it.each<[string, string, unknown]>([
@@ -1446,7 +1567,22 @@ describe("submitSdkFundingTx", () => {
         expect(h.node.calls().at(-1)).toEqual(SUBMIT_CALL);
     });
 
+    it("refuses the node's answer to a tx sent before the first two commitments as initial_commitments_pending", async () => {
+        const h = await opened();
+        h.node.error(-32000, EARLY_FUNDING);
+        const error = await rejection(submitSdkFundingTx(h.options, CHANNEL_ID, SIGNED_TX));
+        expect(error).toBeInstanceOf(SdkError);
+        expect(error).toMatchObject({
+            code: "initial_commitments_pending",
+            message: `the node takes channel ${CHANNEL_ID}'s funding tx only once the first two commitments are signed: ${EARLY_FUNDING}`,
+            cause: new RpcError("submit_signed_funding_tx", -32000, EARLY_FUNDING),
+        });
+        expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, CHANNEL_ID));
+    });
+
     it.each<[string, number, string]>([
+        ["the early refusal under another code", -32602, EARLY_FUNDING],
+        ["an answer that only ends like the early refusal", -32000, `Failed: ${EARLY_FUNDING}`],
         ["another refusal", -32000, "Invalid parameter: the funding tx does not match"],
         ["the repeated answer under another code", -32602, "Repeated processing message: Signed funding tx has already been submitted"],
         [
@@ -1616,6 +1752,21 @@ describe("openSdkChannel", () => {
                 },
             },
         ]);
+    });
+
+    it("never hands the host's signer a tx whose first two commitments the device has not signed", async () => {
+        const h = harness();
+        h.options = { ...h.options, initialCommitmentsTimeoutMs: 1 };
+        h.pollNow.mockImplementation(() => undefined);
+        const sign = jest.fn(async () => SIGNED_TX.witnesses);
+        h.node.result(OPEN_ANSWER);
+        const outcome = rejection(openSdkChannel(h.options, "deposit-1", AMOUNT, USER_LOCK, sign));
+        await flush();
+        h.timer.advance(1);
+        expect(await outcome).toMatchObject({ code: "initial_commitments_pending" });
+        expect(sign).not.toHaveBeenCalled();
+        expect(h.node.calls()).toEqual([openCall()]);
+        expect(storedAt(h.storage, OPENING_KEY)).toEqual(pendingOf(INDEX, CHANNEL_ID, AMOUNT, "deposit-1"));
     });
 
     it("lets the host's refusal through, keeping the opening for a retry that resumes it", async () => {
@@ -1862,11 +2013,11 @@ describe("openSdkChannel", () => {
         ["no lock, before the signer", AMOUNT, undefined, undefined, undefined, new TypeError("userLock must be an object")],
         [
             "an amount below the device's reserve",
-            "9899999999",
+            "9999999999",
             USER_LOCK,
             async () => SIGNED_TX.witnesses,
             undefined,
-            new RangeError("fundedShannons 9899999999 is below the 9900000000 the device's reserve takes over that close script"),
+            new RangeError("fundedShannons 9999999999 is below the 10000000000 the device's reserve takes over that close script"),
         ],
         [
             "cell deps that are not a list",
@@ -1979,27 +2130,24 @@ describe("redeliverSdkChannelOpening", () => {
     });
 });
 
-describe("computeSdkChannelReserves", () => {
-    it("computes the device's reserve over the lock under each layout, the ones the opening registers", async () => {
-        expect(computeSdkChannelReserves(USER_LOCK)).toStrictEqual({ legacy: "9900000000", fullPaymentHash: "10000000000" });
+describe("computeSdkChannelReserve", () => {
+    it("computes the device's reserve over the lock, the one the opening registers", async () => {
+        expect(computeSdkChannelReserve(USER_LOCK)).toBe("10000000000");
         const h = await opened();
-        expect((await h.store.getChannelRecord(INDEX))?.pins.localReservedCkbShannons).toStrictEqual(computeSdkChannelReserves(USER_LOCK));
+        expect((await h.store.getChannelRecord(INDEX))?.pins.localReservedCkbShannons).toBe(computeSdkChannelReserve(USER_LOCK));
     });
 
-    it.each<[string, number, string, string]>([
-        ["no args", 0, "9900000000", "10000000000"],
-        ["the 57 bytes of args of the legacy commitment lock", 57, "9900000000", "10000000000"],
-        ["the 58 bytes of args of the full payment hash commitment lock", 58, "10000000000", "10000000000"],
-        ["59 bytes of args, past both", 59, "10100000000", "10100000000"],
-    ])("sizes a lock with %s at no fewer args than each layout's commitment lock", (_, length, legacy, fullPaymentHash) => {
-        expect(computeSdkChannelReserves({ ...USER_LOCK, args: new Uint8Array(length) })).toStrictEqual({ legacy, fullPaymentHash });
+    it.each<[string, number, string]>([
+        ["no args", 0, "10000000000"],
+        ["the 58 bytes of args of the commitment lock", 58, "10000000000"],
+        ["59 bytes of args, one past the commitment lock's", 59, "10100000000"],
+        ["60 bytes of args", 60, "10200000000"],
+    ])("sizes a lock with %s at no fewer args than the commitment lock", (_, length, reserve) => {
+        expect(computeSdkChannelReserve({ ...USER_LOCK, args: new Uint8Array(length) })).toBe(reserve);
     });
 
     it("reads the lock's args alone: another code hash and hash type size it the same", () => {
-        expect(computeSdkChannelReserves({ ...PEER_LOCK, hashType: "data2" })).toStrictEqual({
-            legacy: "9900000000",
-            fullPaymentHash: "10000000000",
-        });
+        expect(computeSdkChannelReserve({ ...PEER_LOCK, hashType: "data2" })).toBe("10000000000");
     });
 
     it.each<[string, unknown, string]>([
@@ -2025,6 +2173,6 @@ describe("computeSdkChannelReserves", () => {
             "userLock.args must be a Uint8Array",
         ],
     ])("refuses %s, naming the field", (_, lock, message) => {
-        expect(refusalOf(TypeError, () => computeSdkChannelReserves(lock as Script))).toEqual(new TypeError(message));
+        expect(refusalOf(TypeError, () => computeSdkChannelReserve(lock as Script))).toEqual(new TypeError(message));
     });
 });

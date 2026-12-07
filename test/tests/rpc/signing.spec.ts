@@ -1,5 +1,11 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
-import type { NextChannelSignerMaterial, SubmitChannelSignatureParams, SubmitWatchtowerSignatureParams } from "../../../src/rpc";
+import type { Transaction } from "../../../src/common";
+import type {
+    NextChannelSignerMaterial,
+    RpcCommitmentPoint,
+    SubmitChannelSignatureParams,
+    SubmitWatchtowerSignatureParams,
+} from "../../../src/rpc";
 import {
     FiberRpcClient,
     RPC_SUBMISSION_RESULTS,
@@ -36,21 +42,64 @@ const URL = "http://fiber.example:8227";
 const CHANNEL_ID = `0x${"11".repeat(32)}`;
 const REQUEST_ID = "7e".repeat(32);
 const PARTIAL_SIGNATURE = "5c".repeat(32);
-const NEXT_POINT = `02${"a1".repeat(32)}`;
-const NEXT_COMMITMENT_NONCE = `02${"b1".repeat(32)}03${"b2".repeat(32)}`;
-const NEXT_REVOCATION_NONCE = `02${"b3".repeat(32)}03${"b4".repeat(32)}`;
+const FIRST_POINT = `02${"a1".repeat(32)}`;
+const SECOND_POINT = `03${"a2".repeat(32)}`;
+const NONCE = `02${"b1".repeat(32)}03${"b2".repeat(32)}`;
+const OTHER_NONCE = `02${"b3".repeat(32)}03${"b4".repeat(32)}`;
 const RECOVERABLE_SIGNATURE = `${"9a".repeat(64)}01`;
 
 const NEXT_MATERIAL: NextChannelSignerMaterial = {
-    nextCommitmentPoint: hexToBytes(NEXT_POINT),
-    nextCommitmentNonce: hexToBytes(NEXT_COMMITMENT_NONCE),
-    nextRevocationNonce: hexToBytes(NEXT_REVOCATION_NONCE),
+    v2Nonces: [hexToBytes(NONCE)],
+    commitmentPoints: [
+        { commitmentNumber: 5, point: hexToBytes(FIRST_POINT) },
+        { commitmentNumber: 6, point: hexToBytes(SECOND_POINT) },
+    ],
 };
 
 const NEXT_MATERIAL_WIRE = {
-    next_commitment_point: NEXT_POINT,
-    next_commitment_nonce: `0x${NEXT_COMMITMENT_NONCE}`,
-    next_revocation_nonce: `0x${NEXT_REVOCATION_NONCE}`,
+    v2_nonces: [`0x${NONCE}`],
+    commitment_points: [
+        ["0x5", FIRST_POINT],
+        ["0x6", SECOND_POINT],
+    ],
+};
+
+const SIGNED_TRANSACTION: Transaction = {
+    version: 0,
+    cellDeps: [{ outPoint: { txHash: hexToBytes("2c".repeat(32)), index: 1 }, depType: "dep_group" }],
+    headerDeps: [],
+    inputs: [
+        { since: 0xa000000000000006n, previousOutput: { txHash: hexToBytes("5f".repeat(32)), index: 0 } },
+        { since: 0n, previousOutput: { txHash: hexToBytes("6e".repeat(32)), index: 2 } },
+    ],
+    outputs: [
+        {
+            capacityShannons: 0x8bb2c97000n,
+            lock: { codeHash: hexToBytes("9b".repeat(32)), hashType: "type", args: hexToBytes("36".repeat(20)) },
+            type: null,
+        },
+    ],
+    outputsData: [new Uint8Array()],
+    witnesses: [hexToBytes("000000000000000000000000000000000102ff"), hexToBytes("55".repeat(85))],
+};
+
+const SIGNED_TRANSACTION_WIRE = {
+    version: "0x0",
+    cell_deps: [{ out_point: { tx_hash: `0x${"2c".repeat(32)}`, index: "0x1" }, dep_type: "dep_group" }],
+    header_deps: [],
+    inputs: [
+        { since: "0xa000000000000006", previous_output: { tx_hash: `0x${"5f".repeat(32)}`, index: "0x0" } },
+        { since: "0x0", previous_output: { tx_hash: `0x${"6e".repeat(32)}`, index: "0x2" } },
+    ],
+    outputs: [
+        {
+            capacity: "0x8bb2c97000",
+            lock: { code_hash: `0x${"9b".repeat(32)}`, hash_type: "type", args: `0x${"36".repeat(20)}` },
+            type: null,
+        },
+    ],
+    outputs_data: ["0x"],
+    witnesses: ["0x000000000000000000000000000000000102ff", `0x${"55".repeat(85)}`],
 };
 
 const SUBMIT_CHANNEL: SubmitChannelSignatureParams = {
@@ -64,6 +113,7 @@ const SUBMIT_WATCHTOWER: SubmitWatchtowerSignatureParams = {
     channelId: CHANNEL_ID,
     requestId: hexToBytes(REQUEST_ID),
     signature: hexToBytes(RECOVERABLE_SIGNATURE),
+    signedTransaction: SIGNED_TRANSACTION,
 };
 
 const NO_SIGNATURE_REQUIRED = { channel_id: CHANNEL_ID, status: { type: "NoSignatureRequired" } };
@@ -124,7 +174,7 @@ describe("decodeRpcSigningStatusResult", () => {
 
 describe("submit_channel_signature", () => {
     describe("encodeSubmitChannelSignatureParams", () => {
-        it("writes the ids and the signature with their prefix, and the material with its three members", () => {
+        it("writes the ids and the signature with their prefix, and the material's nonces and numbered points", () => {
             const wire = encodeSubmitChannelSignatureParams(SUBMIT_CHANNEL);
             expect(wire).toEqual({
                 channel_id: CHANNEL_ID,
@@ -133,10 +183,38 @@ describe("submit_channel_signature", () => {
                 next_material: NEXT_MATERIAL_WIRE,
             });
             expect(Object.keys(wire)).toEqual(["channel_id", "request_id", "partial_signature", "next_material"]);
-            expect(Object.keys(wire.next_material ?? {})).toEqual([
-                "next_commitment_point",
-                "next_commitment_nonce",
-                "next_revocation_nonce",
+            expect(Object.keys(wire.next_material ?? {})).toEqual(["v2_nonces", "commitment_points"]);
+        });
+
+        it("writes an empty commitment_points, as fiber's serde does, for a material that installs none", () => {
+            const nextMaterial: NextChannelSignerMaterial = { v2Nonces: [hexToBytes(NONCE)], commitmentPoints: [] };
+            expect(encodeSubmitChannelSignatureParams({ ...SUBMIT_CHANNEL, nextMaterial }).next_material).toEqual({
+                v2_nonces: [`0x${NONCE}`],
+                commitment_points: [],
+            });
+        });
+
+        it("writes the nonces and points in their order, up to fiber's batch bounds", () => {
+            const v2Nonces = Array.from({ length: 128 }, (_, index) => hexToBytes(index % 2 === 0 ? NONCE : OTHER_NONCE));
+            const commitmentPoints = Array.from({ length: 16 }, (_, index) => ({
+                commitmentNumber: index,
+                point: hexToBytes(FIRST_POINT),
+            }));
+            const wire = encodeSubmitChannelSignatureParams({ ...SUBMIT_CHANNEL, nextMaterial: { v2Nonces, commitmentPoints } });
+            expect(wire.next_material?.v2_nonces).toHaveLength(128);
+            expect(wire.next_material?.v2_nonces.slice(0, 2)).toEqual([`0x${NONCE}`, `0x${OTHER_NONCE}`]);
+            expect(wire.next_material?.commitment_points.map(([number]) => number)).toEqual(
+                Array.from({ length: 16 }, (_, index) => `0x${index.toString(16)}`),
+            );
+        });
+
+        it("writes a point's number up to the largest safe integer", () => {
+            const nextMaterial: NextChannelSignerMaterial = {
+                v2Nonces: [hexToBytes(NONCE)],
+                commitmentPoints: [{ commitmentNumber: Number.MAX_SAFE_INTEGER, point: hexToBytes(FIRST_POINT) }],
+            };
+            expect(encodeSubmitChannelSignatureParams({ ...SUBMIT_CHANNEL, nextMaterial }).next_material?.commitment_points).toEqual([
+                ["0x1fffffffffffff", FIRST_POINT],
             ]);
         });
 
@@ -187,44 +265,120 @@ describe("submit_channel_signature", () => {
             ],
             ["a next material as a string", { nextMaterial: "none" }, new TypeError("nextMaterial must be an object or null")],
             [
-                "a next point of 32 bytes",
-                { nextMaterial: { ...NEXT_MATERIAL, nextCommitmentPoint: new Uint8Array(32) } },
-                new TypeError("nextMaterial.nextCommitmentPoint must be 33 bytes, got 32"),
+                "a material without its nonces",
+                { nextMaterial: { commitmentPoints: [] } },
+                new TypeError("nextMaterial.v2Nonces must be an array"),
             ],
             [
-                "a next point of 34 bytes",
-                { nextMaterial: { ...NEXT_MATERIAL, nextCommitmentPoint: new Uint8Array(34) } },
-                new TypeError("nextMaterial.nextCommitmentPoint must be 33 bytes, got 34"),
+                "a material without a nonce",
+                { nextMaterial: { ...NEXT_MATERIAL, v2Nonces: [] } },
+                new TypeError("nextMaterial.v2Nonces must have between 1 and 128 entries"),
             ],
             [
-                "a missing next point",
-                { nextMaterial: { ...NEXT_MATERIAL, nextCommitmentPoint: undefined } },
-                new TypeError("nextMaterial.nextCommitmentPoint must be a Uint8Array"),
+                "a material with 129 nonces, one past fiber's batch",
+                { nextMaterial: { ...NEXT_MATERIAL, v2Nonces: Array.from({ length: 129 }, () => hexToBytes(NONCE)) } },
+                new TypeError("nextMaterial.v2Nonces must have between 1 and 128 entries"),
             ],
             [
-                "a next commitment nonce of 65 bytes",
-                { nextMaterial: { ...NEXT_MATERIAL, nextCommitmentNonce: new Uint8Array(65) } },
-                new TypeError("nextMaterial.nextCommitmentNonce must be 66 bytes, got 65"),
+                "a nonce of 65 bytes",
+                { nextMaterial: { ...NEXT_MATERIAL, v2Nonces: [new Uint8Array(65)] } },
+                new TypeError("nextMaterial.v2Nonces[0] must be 66 bytes, got 65"),
             ],
             [
-                "a next commitment nonce of 67 bytes",
-                { nextMaterial: { ...NEXT_MATERIAL, nextCommitmentNonce: new Uint8Array(67) } },
-                new TypeError("nextMaterial.nextCommitmentNonce must be 66 bytes, got 67"),
+                "a nonce of 67 bytes",
+                { nextMaterial: { ...NEXT_MATERIAL, v2Nonces: [hexToBytes(NONCE), new Uint8Array(67)] } },
+                new TypeError("nextMaterial.v2Nonces[1] must be 66 bytes, got 67"),
             ],
             [
-                "a next commitment nonce as hex",
-                { nextMaterial: { ...NEXT_MATERIAL, nextCommitmentNonce: `0x${NEXT_COMMITMENT_NONCE}` } },
-                new TypeError("nextMaterial.nextCommitmentNonce must be a Uint8Array"),
+                "a nonce as hex",
+                { nextMaterial: { ...NEXT_MATERIAL, v2Nonces: [`0x${NONCE}`] } },
+                new TypeError("nextMaterial.v2Nonces[0] must be a Uint8Array"),
             ],
             [
-                "a next revocation nonce of 65 bytes",
-                { nextMaterial: { ...NEXT_MATERIAL, nextRevocationNonce: new Uint8Array(65) } },
-                new TypeError("nextMaterial.nextRevocationNonce must be 66 bytes, got 65"),
+                "a hole among the nonces",
+                { nextMaterial: { ...NEXT_MATERIAL, v2Nonces: new Array<Uint8Array>(1) } },
+                new TypeError("nextMaterial.v2Nonces[0] must be a Uint8Array"),
             ],
             [
-                "a next revocation nonce of 33 bytes",
-                { nextMaterial: { ...NEXT_MATERIAL, nextRevocationNonce: new Uint8Array(33) } },
-                new TypeError("nextMaterial.nextRevocationNonce must be 66 bytes, got 33"),
+                "nonces as one string",
+                { nextMaterial: { ...NEXT_MATERIAL, v2Nonces: `0x${NONCE}` } },
+                new TypeError("nextMaterial.v2Nonces must be an array"),
+            ],
+            [
+                "a material without its points",
+                { nextMaterial: { v2Nonces: [hexToBytes(NONCE)] } },
+                new TypeError("nextMaterial.commitmentPoints must be an array"),
+            ],
+            [
+                "a material with 17 points, one past fiber's batch",
+                {
+                    nextMaterial: {
+                        ...NEXT_MATERIAL,
+                        commitmentPoints: Array.from({ length: 17 }, (_, index) => ({
+                            commitmentNumber: index,
+                            point: hexToBytes(FIRST_POINT),
+                        })),
+                    },
+                },
+                new TypeError("nextMaterial.commitmentPoints must have at most 16 entries"),
+            ],
+            [
+                "a point that is no object",
+                { nextMaterial: { ...NEXT_MATERIAL, commitmentPoints: [FIRST_POINT] } },
+                new TypeError("nextMaterial.commitmentPoints[0] must be an object"),
+            ],
+            [
+                "a hole among the points",
+                { nextMaterial: { ...NEXT_MATERIAL, commitmentPoints: new Array<RpcCommitmentPoint>(1) } },
+                new TypeError("nextMaterial.commitmentPoints[0] must be an object"),
+            ],
+            [
+                "a point without its number",
+                { nextMaterial: { ...NEXT_MATERIAL, commitmentPoints: [{ point: hexToBytes(FIRST_POINT) }] } },
+                new RangeError(
+                    "nextMaterial.commitmentPoints[0].commitmentNumber must be an integer between 0 and 9007199254740991, got undefined",
+                ),
+            ],
+            [
+                "a point numbered negatively",
+                { nextMaterial: { ...NEXT_MATERIAL, commitmentPoints: [{ commitmentNumber: -1, point: hexToBytes(FIRST_POINT) }] } },
+                new RangeError(
+                    "nextMaterial.commitmentPoints[0].commitmentNumber must be an integer between 0 and 9007199254740991, got -1",
+                ),
+            ],
+            [
+                "a point numbered past the largest safe integer",
+                {
+                    nextMaterial: {
+                        ...NEXT_MATERIAL,
+                        commitmentPoints: [{ commitmentNumber: Number.MAX_SAFE_INTEGER + 1, point: hexToBytes(FIRST_POINT) }],
+                    },
+                },
+                new RangeError(
+                    "nextMaterial.commitmentPoints[0].commitmentNumber must be an integer between 0 and 9007199254740991, got 9007199254740992",
+                ),
+            ],
+            [
+                "a point numbered with a fraction",
+                { nextMaterial: { ...NEXT_MATERIAL, commitmentPoints: [{ commitmentNumber: 1.5, point: hexToBytes(FIRST_POINT) }] } },
+                new RangeError(
+                    "nextMaterial.commitmentPoints[0].commitmentNumber must be an integer between 0 and 9007199254740991, got 1.5",
+                ),
+            ],
+            [
+                "a point of 32 bytes",
+                { nextMaterial: { ...NEXT_MATERIAL, commitmentPoints: [{ commitmentNumber: 5, point: new Uint8Array(32) }] } },
+                new TypeError("nextMaterial.commitmentPoints[0].point must be 33 bytes, got 32"),
+            ],
+            [
+                "a point of 34 bytes",
+                { nextMaterial: { ...NEXT_MATERIAL, commitmentPoints: [{ commitmentNumber: 5, point: new Uint8Array(34) }] } },
+                new TypeError("nextMaterial.commitmentPoints[0].point must be 33 bytes, got 34"),
+            ],
+            [
+                "a point without its key",
+                { nextMaterial: { ...NEXT_MATERIAL, commitmentPoints: [{ commitmentNumber: 5 }] } },
+                new TypeError("nextMaterial.commitmentPoints[0].point must be a Uint8Array"),
             ],
         ])("refuses %s", (_, change, expected) => {
             expect(() => encodeSubmitChannelSignatureParams({ ...SUBMIT_CHANNEL, ...change } as SubmitChannelSignatureParams)).toThrow(
@@ -236,16 +390,21 @@ describe("submit_channel_signature", () => {
 
 describe("submit_watchtower_signature", () => {
     describe("encodeSubmitWatchtowerSignatureParams", () => {
-        it("writes the ids and the recoverable signature with their prefix", () => {
+        it("writes the ids and the recoverable signature with their prefix, and the signed transaction in CKB's JSON", () => {
             const wire = encodeSubmitWatchtowerSignatureParams(SUBMIT_WATCHTOWER);
-            expect(wire).toEqual({ channel_id: CHANNEL_ID, request_id: `0x${REQUEST_ID}`, signature: `0x${RECOVERABLE_SIGNATURE}` });
-            expect(Object.keys(wire)).toEqual(["channel_id", "request_id", "signature"]);
+            expect(wire).toEqual({
+                channel_id: CHANNEL_ID,
+                request_id: `0x${REQUEST_ID}`,
+                signature: `0x${RECOVERABLE_SIGNATURE}`,
+                signed_transaction: SIGNED_TRANSACTION_WIRE,
+            });
+            expect(Object.keys(wire)).toEqual(["channel_id", "request_id", "signature", "signed_transaction"]);
         });
 
         it.each(submitWatchtower.params.map((entry) => [entry.name, entry] as const))(
             "writes the %s case as fiber's serde does",
             (_, entry) => {
-                expect(encodeSubmitWatchtowerSignatureParams(toSubmitWatchtowerSignatureParams(entry.values))).toEqual(
+                expect(withoutNulls(encodeSubmitWatchtowerSignatureParams(toSubmitWatchtowerSignatureParams(entry.values)))).toEqual(
                     withoutNulls(entry.json),
                 );
             },
@@ -265,6 +424,23 @@ describe("submit_watchtower_signature", () => {
             ["a signature of 66 bytes", { signature: new Uint8Array(66) }, new TypeError("signature must be 65 bytes, got 66")],
             ["a signature as hex", { signature: `0x${RECOVERABLE_SIGNATURE}` }, new TypeError("signature must be a Uint8Array")],
             ["a missing signature", { signature: undefined }, new TypeError("signature must be a Uint8Array")],
+            ["a missing signed transaction", { signedTransaction: undefined }, new TypeError("signedTransaction must be an object")],
+            ["a signed transaction given as null", { signedTransaction: null }, new TypeError("signedTransaction must be an object")],
+            [
+                "a signed transaction as wire JSON",
+                { signedTransaction: SIGNED_TRANSACTION_WIRE },
+                new RangeError("signedTransaction.version must be an integer between 0 and 4294967295, got 0x0"),
+            ],
+            [
+                "a signed transaction with a code hash of 31 bytes",
+                { signedTransaction: withField(SIGNED_TRANSACTION, "outputs[0].lock.codeHash", new Uint8Array(31)) },
+                new TypeError("signedTransaction.outputs[0].lock.codeHash must be 32 bytes, got 31"),
+            ],
+            [
+                "a signed transaction with a funding witness as hex",
+                { signedTransaction: withField(SIGNED_TRANSACTION, "witnesses[1]", `0x${"55".repeat(85)}`) },
+                new TypeError("signedTransaction.witnesses[1] must be a Uint8Array"),
+            ],
         ])("refuses %s", (_, change, expected) => {
             expect(() =>
                 encodeSubmitWatchtowerSignatureParams({ ...SUBMIT_WATCHTOWER, ...change } as SubmitWatchtowerSignatureParams),

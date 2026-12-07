@@ -35,19 +35,21 @@ export function sdkRefusal(step: () => unknown): SdkError {
     return refusalOf(SdkError, step);
 }
 
-// The device's refusal of each watchtower variant fiber refuses, its record holding both views' commitments.
+// The device's refusal of each watchtower variant fiber refuses, its record holding both views' commitments. Fiber asks a TLC's
+// timeout for a since only a wallet cell carries, and the device refuses that first.
 export const WATCHTOWER_VARIANT_REFUSALS: Readonly<Record<string, string>> = {
-    "foreign destination": "watchtower destination: output 1 must pay the approved destination, with no type and no data",
+    "remainder to a foreign lock": "watchtower remainder: output 0 is not the remainder fiber's watchtower leaves",
     "altered remainder": "watchtower remainder: output 0 is not the remainder fiber's watchtower leaves",
     "foreign TLC":
-        "watchtower source: input 0, spent with a since, must be the cell of the last local or remote commitment signed, or of the " +
-        "remote one before it, and the settlement body is none of theirs",
+        "watchtower timeout: the spend needs an input whose since is the absolute timestamp 0x4000000068f07bd0 or later, which only a " +
+        "wallet cell carries, and the device funds a spend from its payout alone",
     "key of another number": "watchtower key: TLC 0 does not settle to the device's TLC key at commitment number 5",
     "moved balance":
         "watchtower source: input 0, spent with a zero since, is no cell descending from a signed commitment: the remote view's commitment " +
         "holds another balance 0 than the settlement body, which has not settled it, and the local view's commitment holds another " +
         "balance 0 than the settlement body, which has not settled it",
-    // A descendant's body is the lock's to hold against its args: the remainder, which commits the next body, is the device's.
-    "uncommitted witness": "watchtower remainder: output 0 is not the remainder fiber's watchtower leaves",
+    "uncommitted witness":
+        "watchtower timeout: the spend needs an input whose since is the absolute timestamp 0x4000000068f07bd0 or later, which only a " +
+        "wallet cell carries, and the device funds a spend from its payout alone",
     "remainder paid out": "watchtower remainder: output 0 is not the remainder fiber's watchtower leaves",
 };

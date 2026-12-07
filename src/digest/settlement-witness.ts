@@ -18,14 +18,8 @@ import {
 } from "../common";
 import type { FiberChannelKeys } from "../derivation";
 import { MAX_COMMITMENT_NUMBER, deriveTlcKey, pubkeyOf } from "../derivation";
-import {
-    COMMITMENT_LOCK_LAYOUTS,
-    MAX_SETTLEMENT_TLCS,
-    MAX_SINCE_PAYLOAD,
-    SINCE_ABSOLUTE_TIMESTAMP_FLAG,
-    WITNESS_PAYMENT_HASH_LENGTHS,
-} from "./digest.constants";
-import type { CommitmentLockLayout, SettlementTlc } from "./digest.types";
+import { MAX_SETTLEMENT_TLCS, MAX_SINCE_PAYLOAD, SINCE_ABSOLUTE_TIMESTAMP_FLAG } from "./digest.constants";
+import type { SettlementTlc } from "./digest.types";
 
 export type SettlementWitnessInput = {
     /**
@@ -42,26 +36,24 @@ export type SettlementWitnessInput = {
     localAmountShannons: bigint;
     remoteAmountShannons: bigint;
     tlcs: SettlementTlc[];
-    lockLayout: CommitmentLockLayout;
 };
 
 /**
  * Port of fiber's `settlement_data_to_witness`, whose blake160 the commitment lock args commit to.
  * @param keys The channel's secrets.
  * @param input The witness inputs.
- * @returns The `73 + n * (65 + h)` bytes, `h` 20 under `legacy` and 32 under `fullPaymentHash`.
+ * @returns The `73 + n * 97` bytes.
  */
 export function buildSettlementWitness(keys: FiberChannelKeys, input: SettlementWitnessInput): Uint8Array {
-    const { forRemote, remoteTlcBasePubkey, localAmountShannons, remoteAmountShannons, tlcs, lockLayout } = input;
+    const { forRemote, remoteTlcBasePubkey, localAmountShannons, remoteAmountShannons, tlcs } = input;
     assertBytes("remoteTlcBasePubkey", remoteTlcBasePubkey, COMPRESSED_POINT_LENGTH);
     assertUnsignedBigInt("localAmountShannons", localAmountShannons, MAX_AMOUNT_SHANNONS);
     assertUnsignedBigInt("remoteAmountShannons", remoteAmountShannons, MAX_AMOUNT_SHANNONS);
     if (!Array.isArray(tlcs) || tlcs.length > MAX_SETTLEMENT_TLCS) {
         throw new TypeError(`tlcs must be an array of at most ${MAX_SETTLEMENT_TLCS} TLCs`);
     }
-    assertOneOf("lockLayout", lockLayout, COMMITMENT_LOCK_LAYOUTS);
 
-    const records = orderTlcs(tlcs, forRemote).map((tlc) => buildTlcRecord(keys, tlc, forRemote, lockLayout));
+    const records = orderTlcs(tlcs, forRemote).map((tlc) => buildTlcRecord(keys, tlc, forRemote));
     const localHash = blake160(pubkeyOf(keys.tlcBaseKey));
     const remoteHash = blake160(remoteTlcBasePubkey);
     const localBlock = concatBytes(localHash, uint128Le(localAmountShannons));
@@ -95,10 +87,9 @@ function orderTlcs(tlcs: SettlementTlc[], forRemote: boolean): SettlementTlc[] {
  * @param keys The channel's secrets.
  * @param tlc The TLC.
  * @param forRemote Flips the direction flag and swaps the key hashes.
- * @param lockLayout Sizes the payment hash the record binds.
- * @returns The 85 bytes under `legacy`, 97 under `fullPaymentHash`.
+ * @returns The 97 bytes.
  */
-function buildTlcRecord(keys: FiberChannelKeys, tlc: SettlementTlc, forRemote: boolean, lockLayout: CommitmentLockLayout): Uint8Array {
+function buildTlcRecord(keys: FiberChannelKeys, tlc: SettlementTlc, forRemote: boolean): Uint8Array {
     assertUnsignedInteger("tlc.id", tlc.id, Number.MAX_SAFE_INTEGER);
     assertUnsignedBigInt("tlc.amountShannons", tlc.amountShannons, MAX_AMOUNT_SHANNONS);
     assertBytes("tlc.paymentHash", tlc.paymentHash, PAYMENT_HASH_LENGTH);
@@ -118,11 +109,5 @@ function buildTlcRecord(keys: FiberChannelKeys, tlc: SettlementTlc, forRemote: b
     const remoteHash = blake160(tlc.remoteTlcPubkey);
     const keyHashes = forRemote ? [remoteHash, localHash] : [localHash, remoteHash];
     const since = SINCE_ABSOLUTE_TIMESTAMP_FLAG | (tlc.expiryMs / MILLISECONDS_PER_SECOND);
-    return concatBytes(
-        Uint8Array.of(flag),
-        uint128Le(tlc.amountShannons),
-        tlc.paymentHash.slice(0, WITNESS_PAYMENT_HASH_LENGTHS[lockLayout]),
-        ...keyHashes,
-        uint64Le(since),
-    );
+    return concatBytes(Uint8Array.of(flag), uint128Le(tlc.amountShannons), tlc.paymentHash, ...keyHashes, uint64Le(since));
 }

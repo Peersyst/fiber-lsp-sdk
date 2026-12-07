@@ -104,7 +104,7 @@ function generatedInvoices(count: number): UnsignedInvoice[] {
 
 describe("invoice interop vectors", () => {
     it("declares the fiber release they were generated with, and the payee key of its secret", () => {
-        expect(vectors.fiber_ref).toBe("d8dd6d28");
+        expect(vectors.fiber_ref).toBe("b6f722f5");
         expect(bytesToHex(secp256k1.getPublicKey(PAYEE_SECRET_KEY, true))).toBe(vectors.payee_public_key);
     });
 

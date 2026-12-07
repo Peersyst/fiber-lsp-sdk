@@ -1,4 +1,5 @@
 import type { WireError } from "../wire";
+import { RPC_UNAUTHORIZED_CODE } from "./rpc.constants";
 import type { RpcMethod } from "./rpc.types";
 
 export class RpcTransportError extends Error {
@@ -37,6 +38,18 @@ export class RpcError extends Error {
         this.name = "RpcError";
         this.method = method;
         this.code = code;
+    }
+}
+
+export class RpcUnauthorizedError extends RpcError {
+    /**
+     * Creates the node's refusal of the token: absent, expired, revoked, or without the right to the method.
+     * @param method Method that was called.
+     * @param message The node's message, verbatim.
+     */
+    constructor(method: RpcMethod, message: string) {
+        super(method, RPC_UNAUTHORIZED_CODE, message);
+        this.name = "RpcUnauthorizedError";
     }
 }
 

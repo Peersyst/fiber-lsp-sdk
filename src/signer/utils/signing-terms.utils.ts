@@ -2,14 +2,13 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import type { CellOutput, Transaction } from "../../common";
 import { moleculeScript } from "../../common";
 import type { FiberChannelKeys } from "../../derivation";
-import type { CommitmentLockLayout, RevocationInput } from "../../digest";
+import type { RevocationInput } from "../../digest";
 import {
+    COMMITMENT_LOCK_ARGS_LENGTH,
     computeRevocationContentMessage,
     computeTxMessage,
-    findCommitmentLockLayout,
     readClosingTx,
     readCommitmentLockDelay,
-    readCommitmentLockLayout,
     readCommitmentLockVersion,
     settlementToCommitmentInput,
 } from "../../digest";
@@ -102,12 +101,16 @@ function buildCommitmentOperation(
     if (output === undefined) throw new TypeError("the commitment tx must create the commitment cell");
     assertCkbOutput("the commitment cell", output);
     const args = output.lock.args;
-    const lockLayout = readCommitmentLockLayout(args);
-    // Bytes 28..36 of the lock args, big-endian (`fiber-lsp-sdk/src/commitment.rs:642`).
+    // A revocation's 36 bytes read the same version and delay, and carry no settlement for the gate to rebuild.
+    if (args.length !== COMMITMENT_LOCK_ARGS_LENGTH) {
+        throw new TypeError(`the commitment cell's lock args must be ${COMMITMENT_LOCK_ARGS_LENGTH} bytes, got ${args.length}`);
+    }
+    // Bytes 28..36 of the lock args, big-endian; the slot's number on both lines (`fiber-lsp-sdk/src/commitment.rs:354-359`).
     const commitmentNumber = readCommitmentLockVersion(args);
-    // A sent commitment's version is the slot's number; a received one carries the peer's.
-    if (transition === "SendCommitmentSigned" && commitmentNumber !== slot.commitmentNumber) {
-        throw new TypeError(`the commitment sent at slot ${slot.commitmentNumber} must carry that version, not ${commitmentNumber}`);
+    if (commitmentNumber !== slot.commitmentNumber) {
+        throw new TypeError(
+            `the ${transition} commitment at slot ${slot.commitmentNumber} must carry that version, not ${commitmentNumber}`,
+        );
     }
     const commitmentInput = settlementToCommitmentInput(
         keys,
@@ -116,7 +119,7 @@ function buildCommitmentOperation(
             fundingOutPoint: input.previousOutput,
             remoteFundingPubkey: peerFundingPubkey,
             commitmentDelayEpoch: readCommitmentLockDelay(args),
-            ...readChannelTerms(pins, lockLayout, network),
+            ...readChannelTerms(pins, network),
         },
         commitmentNumber,
     );
@@ -147,7 +150,7 @@ function buildRevocationOperation(
     const { slot, transition } = request;
     assertCkbOutput("the revocation output", output);
     const revokedCommitmentNumber = readCommitmentLockVersion(commitmentLockArgs);
-    // Fiber revokes the version one below the slot's (`fiber-lib/src/fiber/channel.rs:8172`, `:10352`).
+    // Fiber revokes the version one below the slot's (`fiber-lib/src/fiber/channel.rs:11130-11132`).
     if (revokedCommitmentNumber + 1 !== slot.commitmentNumber) {
         throw new TypeError(
             `the revocation at slot ${slot.commitmentNumber} must revoke version ${slot.commitmentNumber - 1}, not ${revokedCommitmentNumber}`,
@@ -164,7 +167,7 @@ function buildRevocationOperation(
         payoutScript: output.lock,
         remoteFundingPubkey: peerFundingPubkey,
         commitmentDelayEpoch: readCommitmentLockDelay(commitmentLockArgs),
-        ...readChannelTerms(pins, readPinnedLockLayout(pins), network),
+        ...readChannelTerms(pins, network),
     };
     return { operation: { kind: "revocation", input }, commitmentNumber: revokedCommitmentNumber, view: forRemote ? "remote" : "local" };
 }
@@ -172,11 +175,10 @@ function buildRevocationOperation(
 /**
  * Reads the terms a commitment and a revocation share and no request states.
  * @param pins The channel's pins.
- * @param lockLayout The layout the device's reserve is computed under.
  * @param network The signing network.
  * @returns The shared part of both inputs.
  */
-function readChannelTerms(pins: ChannelPins, lockLayout: CommitmentLockLayout, network: SigningNetwork) {
+function readChannelTerms(pins: ChannelPins, network: SigningNetwork) {
     // In the engine's order, so both refuse on the same term first.
     const liquidCapacityShannons = readPinnedTerm(pins, "liquidCapacityShannons");
     const commitmentFeeRate = readPinnedTerm(pins, "commitmentFeeRate");
@@ -186,10 +188,9 @@ function readChannelTerms(pins: ChannelPins, lockLayout: CommitmentLockLayout, n
         cellDepsCount: network.fundingLockCellDepsCount,
         udtTypeScript: null,
         liquidCapacityShannons,
-        localReservedCkbShannons: BigInt(pins.localReservedCkbShannons[lockLayout]),
+        localReservedCkbShannons: BigInt(pins.localReservedCkbShannons),
         remoteReservedCkbShannons,
         commitmentLock: network.commitmentLock,
-        lockLayout,
     };
 }
 
@@ -205,22 +206,6 @@ function readPinnedTerm(pins: ChannelPins, field: NumericTermsPin): bigint {
         refusePolicyRequest("policy_refusal", `the message is a function of ${field}, which the host has not pinned for the channel yet`);
     }
     return BigInt(value);
-}
-
-/**
- * Reads the lock layout a commitment pinned, which a revocation's 36-byte args do not carry.
- * @param pins The channel's pins.
- * @returns The layout.
- */
-function readPinnedLockLayout(pins: ChannelPins): CommitmentLockLayout {
-    const layout = findCommitmentLockLayout(pins.lockLayout);
-    if (layout === null) {
-        refusePolicyRequest(
-            "policy_refusal",
-            "a revocation is sized under the lock layout, which no commitment of the channel has pinned yet",
-        );
-    }
-    return layout;
 }
 
 /**

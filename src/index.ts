@@ -14,21 +14,23 @@ export type {
     Transaction,
 } from "./common";
 export { BIP39_SEED_LENGTH, DERIVATION_SCHEME_VERSION, MAX_ACCOUNT_INDEX, deriveMasterSeed } from "./derivation";
-export type { IAsyncSignerStorage, ISignerStorage, NonceReuseMode, WatchtowerKeyPurpose } from "./policy";
+export type { IAsyncSignerStorage, ISignerStorage, WatchtowerKeyPurpose } from "./policy";
 export type { ChannelSigningTransition } from "./protocol";
 export { InvoiceError, decodeInvoice, encodeInvoice, findInvoiceAttribute } from "./invoice";
 export type { Invoice, InvoiceAttribute, InvoiceAttributeType, InvoiceCurrency, UnsignedInvoice } from "./invoice";
-export { RPC_CALL_FAILED_CODE, RPC_UNAUTHORIZED_CODE, RpcError, RpcResponseError, RpcTransportError } from "./rpc";
+export { RPC_CALL_FAILED_CODE, RPC_UNAUTHORIZED_CODE, RpcError, RpcResponseError, RpcTransportError, RpcUnauthorizedError } from "./rpc";
 export type {
     FetchInit,
     FetchResponseLike,
     IFetchLike,
     LspNodeStatus,
     RegisterTenantParams,
+    RevokeTenantTokensResult,
     RpcMethod,
     TenantChannelOpeningContext,
 } from "./rpc";
 export {
+    DEFAULT_INITIAL_COMMITMENTS_TIMEOUT_MS,
     DEFAULT_POLL_INTERVAL_MS,
     FiberLspSdk,
     LspOperatorClient,
@@ -43,7 +45,7 @@ export {
     SDK_PAYMENT_DIRECTIONS,
     SDK_PAYMENT_RECORD_STATUSES,
     SdkError,
-    computeSdkChannelReserves,
+    computeSdkChannelReserve,
     computeSdkInvoiceExpiryMs,
     readSdkPayableInvoice,
 } from "./sdk";
@@ -60,7 +62,6 @@ export type {
     SdkChannelOpening,
     SdkChannelOpeningState,
     SdkChannelOpeningStatus,
-    SdkChannelReserves,
     SdkChannelState,
     SdkCloseOptions,
     SdkErrorCode,
@@ -94,4 +95,4 @@ export {
     deriveTenantId,
     verifyTenantRegistration,
 } from "./signer";
-export type { SignerRefusal } from "./signer";
+export type { IRandomBytes, SignerRefusal } from "./signer";

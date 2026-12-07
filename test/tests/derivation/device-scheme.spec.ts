@@ -1,17 +1,9 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { MAX_CHANNEL_INDEX, MAX_COMMITMENT_NUMBER, MAX_INVOICE_INDEX, NONCE_CONTEXTS } from "../../../src/derivation/derivation.constants";
-import type { NonceContext } from "../../../src/derivation/derivation.types";
-import {
-    deriveChannelSeed,
-    deriveHoldInvoicePreimage,
-    deriveNonceSeed,
-    deriveWalletIdentityKey,
-} from "../../../src/derivation/device-scheme";
-import { deriveChannelKeys } from "../../../src/derivation/fiber-scheme";
+import { MAX_CHANNEL_INDEX, MAX_INVOICE_INDEX } from "../../../src/derivation/derivation.constants";
+import { deriveChannelSeed, deriveHoldInvoicePreimage, deriveWalletIdentityKey } from "../../../src/derivation/device-scheme";
 
 const MASTER_SEED = new Uint8Array(32).fill(0x24);
 const OTHER_MASTER_SEED = new Uint8Array(32).fill(0x25);
-const channelKeys = deriveChannelKeys(deriveChannelSeed(MASTER_SEED, 0));
 
 describe("deriveWalletIdentityKey", () => {
     it("returns a deterministic 32-byte key", () => {
@@ -113,48 +105,6 @@ describe("deriveHoldInvoicePreimage", () => {
     });
 });
 
-describe("deriveNonceSeed", () => {
-    it("returns a deterministic 32-byte seed", () => {
-        expect(deriveNonceSeed(channelKeys, 0, "COMMITMENT")).toHaveLength(32);
-        expect(bytesToHex(deriveNonceSeed(channelKeys, 0, "COMMITMENT"))).toBe(bytesToHex(deriveNonceSeed(channelKeys, 0, "COMMITMENT")));
-    });
-
-    it("is distinct per context", () => {
-        const seeds = new Set(NONCE_CONTEXTS.map((context) => bytesToHex(deriveNonceSeed(channelKeys, 4, context))));
-        expect(seeds.size).toBe(NONCE_CONTEXTS.length);
-    });
-
-    it("is distinct per commitment number", () => {
-        const seeds = new Set([0, 1, 2, 1000, MAX_COMMITMENT_NUMBER].map((n) => bytesToHex(deriveNonceSeed(channelKeys, n, "COMMITMENT"))));
-        expect(seeds.size).toBe(5);
-    });
-
-    it("is distinct per channel", () => {
-        const otherChannel = deriveChannelKeys(deriveChannelSeed(MASTER_SEED, 1));
-        expect(bytesToHex(deriveNonceSeed(otherChannel, 0, "COMMITMENT"))).not.toBe(
-            bytesToHex(deriveNonceSeed(channelKeys, 0, "COMMITMENT")),
-        );
-    });
-
-    it("rejects an out-of-range commitment number", () => {
-        expect(() => deriveNonceSeed(channelKeys, 2 ** 48, "COMMITMENT")).toThrow(RangeError);
-    });
-
-    // A close signs in the commitment slot, as fiber does.
-    it.each(["SETTLE", "CLOSE"])("rejects the unknown context %s", (context) => {
-        const unknownContext = context as unknown as NonceContext;
-        expect(() => deriveNonceSeed(channelKeys, 0, unknownContext)).toThrow(
-            new TypeError("context must be one of COMMITMENT, REVOKE, ANNOUNCEMENT"),
-        );
-    });
-
-    // It validates nothing itself: the guards of what it composes do.
-    it("rejects channel keys with malformed secrets", () => {
-        expect(() => deriveNonceSeed({ ...channelKeys, commitmentSeed: new Uint8Array(31) }, 0, "COMMITMENT")).toThrow(TypeError);
-        expect(() => deriveNonceSeed({ ...channelKeys, musig2BaseNonce: new Uint8Array(31) }, 0, "COMMITMENT")).toThrow(TypeError);
-    });
-});
-
 describe("scheme v1 outputs", () => {
     // The recoverability contract: changing these strands existing channels, so a change needs a new scheme version.
     it("derives the pinned wallet identity key", () => {
@@ -174,12 +124,6 @@ describe("scheme v1 outputs", () => {
         );
         expect(bytesToHex(deriveHoldInvoicePreimage(MASTER_SEED, MAX_INVOICE_INDEX))).toBe(
             "97789786d535e8c1711ed07d498a9bb68ff8e158d392b8d8ea160b929dacce79",
-        );
-    });
-
-    it("derives the pinned nonce seed", () => {
-        expect(bytesToHex(deriveNonceSeed(channelKeys, 0, "COMMITMENT"))).toBe(
-            "c5d7b4a3d7a2e57d1c58c96e0f01463ccb927a991cb2820a87011718f43c51f5",
         );
     });
 });

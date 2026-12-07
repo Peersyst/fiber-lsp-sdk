@@ -12,7 +12,7 @@ import { assertWatchtowerKeyPurpose } from "../policy";
  * Signs a watchtower spend as fiber's `sign_onchain` does: recoverable ECDSA over the tx message, the recovery id last.
  * @param keys The channel's four secrets.
  * @param purpose The key the spend's unlock needs.
- * @param transaction The spend as fiber's watchtower built it.
+ * @param transaction The spend as funded, the unlock's signature still 65 zero bytes.
  * @returns The 65-byte signature, `r`, `s` and the recovery id.
  */
 export function signOnchain(keys: FiberChannelKeys, purpose: WatchtowerKeyPurpose, transaction: Transaction): Uint8Array {

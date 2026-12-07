@@ -8,33 +8,37 @@ Guidance for AI coding agents working on this repository.
 device (a mobile wallet) holds the channel keys, derives all channel secrets from a host-provided master seed, produces musig2
 (BIP-327) partial signatures on request, and enforces a signing policy so it never blind-signs.
 
-Upstream reference: `nervosnetwork/fiber` @ `d8dd6d28`, the head of the hosted-LSP PR (nervosnetwork/fiber#1623), where the
-key derivation is byte for byte the one of `b71a61c3` (v0.9.0-rc7). The key derivation scheme ports fiber's
-`InMemorySigner` derivation (`crates/fiber-types/src/channel.rs`) byte for byte; re-validate it against new fiber releases.
+Upstream reference: `nervosnetwork/fiber` @ `b6f722f5` (`v0.11.0-rc2`), the first tag with the hosted LSP merged
+(nervosnetwork/fiber#1623 and #1783), where the key derivation is byte for byte the one of `b71a61c3` (v0.9.0-rc7). The key
+derivation scheme ports fiber's `InMemorySigner` derivation (`crates/fiber-types/src/channel.rs`) byte for byte; re-validate
+it against new fiber releases.
 
 ## Hard constraints
 
 - **Runtimes**: the SDK must run unmodified in Node, browsers, and React Native (Hermes). No platform APIs anywhere in `src/`
-  (lint-enforced): no `node:*` imports, no globals like `process` or `window`. Every external effect is injected: `ISignerStorage`,
-  `fetch`, a timer. `fetch` and the timer (`setTimeout`, `clearTimeout`) default to the runtime's globals, read from
-  `globalThis` once at construction, because all three runtimes have them; the storage has no global every runtime shares.
-  The clock is `Date.now`, which is the language's; no RNG is injected or drawn.
+  (lint-enforced): no `node:*` imports, no globals like `process`, `window` or `crypto`. Every external effect is injected:
+  `ISignerStorage`, `fetch`, a timer, a source of randomness (`randomBytes`). `fetch`, the timer (`setTimeout`, `clearTimeout`)
+  and the randomness (`crypto.getRandomValues`) default to the runtime's globals, read from `globalThis` once at construction,
+  because Node and browsers have them all and Hermes all but `getRandomValues`, which the app polyfills or replaces with its
+  own `randomBytes`; a runtime without either fails there with the `SdkError` `randomness_unavailable`. The storage has no
+  global every runtime shares. The clock is `Date.now`, which is the language's.
 - **Dependencies**: runtime deps are exactly `@noble/curves`, `@noble/hashes`, `@scure/bip32`, `@scure/btc-signer`, declared as
   caret ranges (`^2.2.0`) so a host app on the same major converges on a single copy instead of installing a second one; a host
   still on v1 installs both lines until it upgrades, and pinning exactly would make that permanent.
   Do not add runtime dependencies, and do not pin these to exact versions; the caret floor must stay at the lowest version whose
   API the SDK actually uses. Dev dependencies stay pinned exactly.
-- **Determinism**: every derivation (channel seeds, keys, nonces) is a deterministic function of the master seed. The derivation
-  scheme is versioned and additive-only: changing it breaks recoverability of existing channels.
+- **Determinism**: every derivation (channel seeds, keys, hold invoice preimages) is a deterministic function of the master
+  seed. The derivation scheme is versioned and additive-only: changing it breaks recoverability of existing channels. Nonces
+  are not derived: each is drawn fresh, and only the storage can bring one back.
 - **Secrets**: the master seed enters once via the constructor and stays in SDK memory (`deriveTenantId` also reads it, keeps
   nothing and returns only the public id). No API returns a private key, except
   `deriveMasterSeed`, a pure function that returns to the host the seed the host itself will pass back in. No SDK instance
-  ever holds anything above the master seed.
-- **Signing safety**: deterministic nonces + persisted sign-once store; never sign two different messages for the same
-  (channel, commitment number, context) slot. Policy checks run before every signature; no blind signing. The one exception
-  is the `nonceReuse: "allow"` mode, off by default, which serves a second session on a slot because Fiber's current nonce
-  lifecycle asks for one, and never a third: three signatures under one deterministic nonce solve for the funding key. It goes
-  when Fiber's nonces are strict.
+  ever holds anything above the master seed. The storage holds no key: a nonce's stored seed gives nothing without the
+  funding key its generation mixes in.
+- **Signing safety**: every nonce of the pool is bound to one content. It is persisted, the storage's `set` awaited, before
+  the material that publishes it goes out, and bound to the content's hash in the same write as the signature's record; the
+  same nonce under another content is refused (BIP-327 lets a secret nonce sign once; three signatures under one solve for the
+  funding key), the same content signed again idempotently. Policy checks run before every signature; no blind signing.
 
 ## Layout
 
@@ -46,12 +50,12 @@ src/
                   settlement unlock a watchtower's spend carries; the funding lock's args and the channel id an opening is
                   checked against
   invoice/        Fiber's invoice string, read and written bit for bit: bech32m, the arithmetic coder, the molecule, the signature
-  signer/         The entry of a signing request over fiber's status, musig2 signing engine, the public material, the tenant identity,
-                  the watchtower's on-chain signature
-  policy/         Policy engine + persisted per-channel records
+  signer/         The entry of a signing request over fiber's status, musig2 signing engine, the public material and the fresh
+                  nonces it publishes, the tenant identity, the watchtower's on-chain signature
+  policy/         Policy engine + persisted per-channel records, each channel's nonce pool among them
   wire/           How fiber writes values in JSON, the readers that refuse anything else, and the writers that produce it
-  protocol/       Fiber's two signing statuses, read strictly: the channel's transitions, slots, plaintexts and peer's evidence,
-                  and the watchtower's spends
+  protocol/       Fiber's two signing statuses, read strictly: the channel's transitions, slots, nonce bindings, plaintexts and
+                  peer's evidence, and the watchtower's spends and backoff
   rpc/            Typed fiber JSON-RPC client
   sdk/            Public facade wiring the above
   index.ts        Public entrypoint; every export here is a published commitment
@@ -133,7 +137,7 @@ serialization of the same value says which one it is (`moleculeScript`).
 A module's name inside a name is no proof of where it belongs: several are plain words too. The `Wire` suffix says a type is
 a wire form, whoever owns it: `RpcChannelWire` is `rpc`'s. `Signer` is also the device's name across the SDK: `ISignerStorage`
 and `SignerStore` are `policy`'s. And `session` and `digest` name things other modules own: `SignSession` and
-`SESSION_COMMITMENT_LABEL` are `policy`'s, `SigningSessionEvidence` is `protocol`'s, `MESSAGE_DIGEST_LENGTH` is `common`'s.
+`assertSignSession` are `policy`'s, `SigningSessionEvidence` is `protocol`'s, `MESSAGE_DIGEST_LENGTH` is `common`'s.
 
 ### Barrels
 
@@ -190,8 +194,3 @@ an upstream quirk, the reason a bound exists, an invariant a reader would otherw
 - The SDK-owned derivations are additionally pinned by hardcoded values in `test/tests/derivation/device-scheme.spec.ts`. They are
   the recoverability contract, not a snapshot to update: changing them strands existing channels.
 - Policy: test every refusal path and the idempotent already-signed path, not just the happy path.
-- `test/utils/nonce-cap-bypass.ts` lets the node double's flows run past Fiber's nonce cap by serving a third session on
-  a slot. The e2e agent's `NonceCapBypassStorage` (`e2e/agent/src/nonce-cap-bypass.ts`, behind `--nonce-cap-bypass`, off
-  by default) defeats the cap too, for the agent or, through the scenario device's `nonceCapBypass`, for a single
-  scenario. All are test-only and never move to `src/`; they are deleted, and the double moved to Fiber's new nonce
-  lifecycle, once Fiber's nonces are strict, before the release.

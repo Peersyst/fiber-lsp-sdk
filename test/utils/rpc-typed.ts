@@ -14,6 +14,8 @@ import type {
     OpenTenantChannelResult,
     RegisterTenantParams,
     RegisterTenantResult,
+    RevokeTenantTokensParams,
+    RevokeTenantTokensResult,
     RpcChannel,
     RpcChannelIdParams,
     RpcChannelState,
@@ -42,6 +44,7 @@ import {
     encodeOpenChannelWithExternalFundingParams,
     encodeOpenTenantChannelParams,
     encodeRegisterTenantParams,
+    encodeRevokeTenantTokensParams,
     encodeRpcChannelIdParams,
     encodeRpcPaymentHashParams,
     encodeSendPaymentParams,
@@ -74,6 +77,7 @@ import type {
     PaymentVector,
     RegisterTenantParamsVector,
     RegisterTenantResultVector,
+    RevokeTenantTokensResultVector,
     RpcVectorShapes,
     SendPaymentParamsVector,
     SettleInvoiceParamsVector,
@@ -85,8 +89,10 @@ import type {
     SubmitSignedFundingTxResultVector,
     SubmitWatchtowerSignatureParamsVector,
     TenantChannelOpeningContextVector,
+    TenantIdParamsVector,
     TransactionVector,
-    WatchtowerSignatureRequiredVector,
+    WatchtowerBackoffVector,
+    WatchtowerExternalFundingRequiredVector,
     WatchtowerSigningStatusResultVector,
 } from "./rpc-vectors";
 import { isTenantOpenParams } from "./rpc-vectors";
@@ -96,6 +102,11 @@ const HASH_ALGORITHMS = Object.fromEntries(Object.entries(HASH_ALGORITHM_WIRE).m
     string,
     TlcHashAlgorithm
 >;
+
+// Fiber's `U64Hex` and `U32Hex`: lowercase, no leading zero.
+function uintHex(decimal: string): string {
+    return `0x${BigInt(decimal).toString(16)}`;
+}
 
 function toCellDep(vector: CellDepVector): CellDep {
     return { outPoint: toOutPoint(vector.out_point), depType: vector.dep_type as DepType };
@@ -154,6 +165,7 @@ export function toOpenTenantChannelParams(vector: OpenTenantChannelParamsVector)
         shutdownScript: toScript(vector.shutdown_script),
         fundingLockScript: toScript(vector.funding_lock_script),
         signerMaterial: {
+            v2Nonces: material.v2_nonces.map((nonce) => hexToBytes(nonce)),
             fundingPubkey: hexToBytes(material.funding_pubkey),
             tlcBaseKey: hexToBytes(material.tlc_base_key),
             firstCommitmentPoint: hexToBytes(material.first_commitment_point),
@@ -197,24 +209,41 @@ export function toShutdownChannelParams(vector: ShutdownChannelParamsVector): Sh
     return params;
 }
 
-function toWatchtowerSignatureRequiredWire(vector: WatchtowerSignatureRequiredVector): Record<string, unknown> {
+type WatchtowerRequestVector = WatchtowerExternalFundingRequiredVector | WatchtowerBackoffVector;
+
+function toWatchtowerStatusWire(vector: WatchtowerRequestVector): Record<string, unknown> {
+    if (vector.status === "Backoff") {
+        return {
+            type: vector.status,
+            retry_after_ms: uintHex(vector.retry_after_ms),
+            consecutive_expired_requests: uintHex(vector.consecutive_expired_requests),
+        };
+    }
     const purpose = vector.key_purpose;
-    return {
+    const status: Record<string, unknown> = {
         type: vector.status,
         request_id: wireHex(vector.request_id),
         content: {
             key_purpose:
                 purpose.commitment_number === null
                     ? { type: purpose.name }
-                    : { type: purpose.name, commitment_number: `0x${BigInt(purpose.commitment_number).toString(16)}` },
+                    : { type: purpose.name, commitment_number: uintHex(purpose.commitment_number) },
             transaction: encodeTransaction("transaction", toTransaction(vector.transaction)),
         },
+        expires_at_ms: uintHex(vector.expires_at_ms),
     };
+    // Fiber leaves the member out when it is `None`.
+    if (vector.required_expiry_since !== null) status.required_expiry_since = uintHex(vector.required_expiry_since);
+    return status;
+}
+
+function isWatchtowerRequest(vector: SigningStatusResultVector | WatchtowerSigningStatusResultVector): vector is WatchtowerRequestVector {
+    return vector.status === "ExternalFundingRequired" || vector.status === "Backoff";
 }
 
 // Fiber writes a unit variant as its tag alone, positioned where the decoder leaves it.
 export function toRpcSigningStatusResult(vector: SigningStatusResultVector | WatchtowerSigningStatusResultVector): RpcSigningStatusResult {
-    const status = "request_id" in vector ? toWatchtowerSignatureRequiredWire(vector) : { type: vector.status };
+    const status = isWatchtowerRequest(vector) ? toWatchtowerStatusWire(vector) : { type: vector.status };
     return { channelId: wireHex(vector.channel_id), status: { value: status, path: `${RPC_RESULT_PATH}.status` } };
 }
 
@@ -228,15 +257,22 @@ export function toSubmitChannelSignatureParams(vector: SubmitChannelSignaturePar
             material === null
                 ? null
                 : {
-                      nextCommitmentPoint: hexToBytes(material.next_commitment_point),
-                      nextCommitmentNonce: hexToBytes(material.next_commitment_nonce),
-                      nextRevocationNonce: hexToBytes(material.next_revocation_nonce),
+                      v2Nonces: material.v2_nonces.map((nonce) => hexToBytes(nonce)),
+                      commitmentPoints: material.commitment_points.map((entry) => ({
+                          commitmentNumber: entry.commitment_number,
+                          point: hexToBytes(entry.point),
+                      })),
                   },
     };
 }
 
 export function toSubmitWatchtowerSignatureParams(vector: SubmitWatchtowerSignatureParamsVector): SubmitWatchtowerSignatureParams {
-    return { channelId: wireHex(vector.channel_id), requestId: hexToBytes(vector.request_id), signature: hexToBytes(vector.signature) };
+    return {
+        channelId: wireHex(vector.channel_id),
+        requestId: hexToBytes(vector.request_id),
+        signature: hexToBytes(vector.signature),
+        signedTransaction: toTransaction(vector.signed_transaction),
+    };
 }
 
 export function toRpcSubmissionResult(vector: SubmissionResultVector): RpcSubmissionResult {
@@ -272,7 +308,15 @@ function toLspTenantChannel(vector: LspTenantChannelVector): LspTenantChannel {
 }
 
 export function toRegisterTenantResult(vector: RegisterTenantResultVector): RegisterTenantResult {
-    return { tenant: toLspTenantStatus(vector.tenant), accessToken: vector.access_token };
+    return { tenant: toLspTenantStatus(vector.tenant), accessToken: vector.access_token, expiresAtMs: BigInt(vector.expires_at_ms) };
+}
+
+export function toRevokeTenantTokensParams(vector: TenantIdParamsVector): RevokeTenantTokensParams {
+    return { tenantId: vector.tenant_id };
+}
+
+export function toRevokeTenantTokensResult(vector: RevokeTenantTokensResultVector): RevokeTenantTokensResult {
+    return { tenantId: vector.tenant_id, tokenEpoch: BigInt(vector.token_epoch) };
 }
 
 export function toLspNodeStatus(vector: LspNodeStatusVector): LspNodeStatus {
@@ -383,6 +427,7 @@ export const RPC_PARAMS_ENCODERS: { [Method in RpcMethod]: (values: RpcVectorSha
     get_watchtower_signing_status: (values) => encodeRpcChannelIdParams(toRpcChannelIdParams(values)),
     submit_watchtower_signature: (values) => encodeSubmitWatchtowerSignatureParams(toSubmitWatchtowerSignatureParams(values)),
     lsp_register_tenant: (values) => encodeRegisterTenantParams(toRegisterTenantParams(values)),
+    lsp_revoke_tenant_tokens: (values) => encodeRevokeTenantTokensParams(toRevokeTenantTokensParams(values)),
     lsp_get_status: () => null,
 };
 

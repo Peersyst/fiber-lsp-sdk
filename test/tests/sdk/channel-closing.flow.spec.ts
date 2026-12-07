@@ -12,11 +12,10 @@ import { InMemorySignerStorage } from "../../mocks/policy";
 import { flush } from "../../utils/flush";
 import { asArray, asRecord } from "../../utils/json-shape";
 import { signInvoice } from "../../utils/invoice-signing";
-import { forgetSecondSession } from "../../utils/nonce-cap-bypass";
 import { rejection } from "../../utils/rejection";
 import { loadSigningVectors, toCkbCellDep, watchtowerApprovalOf } from "../../utils/signing-vectors";
 import { writes } from "../../utils/stored-records";
-import { FUNDED, LSP_PUBKEY, TENANT_NODE_URL, post, tenantNode, tick } from "../../utils/tenant-flow";
+import { FUNDED, LSP_PUBKEY, TENANT_NODE_URL, post, settleOpening, signFundingInputs, tenantNode, tick } from "../../utils/tenant-flow";
 import type { InMemoryTenantNode, TenantNodeForceClose } from "../../utils/tenant-node";
 
 const vectors = loadSigningVectors();
@@ -29,7 +28,6 @@ const APPROVAL = watchtowerApprovalOf(vectors);
 const FORCE_CLOSE: TenantNodeForceClose = {
     fundingCellDeps: vectors.watchtower.funding_cell_deps.map(toCkbCellDep),
     settlementCellDeps: vectors.watchtower.settlement_cell_deps.map(toCkbCellDep),
-    nodeLock: APPROVAL.destination,
     medianTimeMs: "1760600000000",
     preimages: [],
     commitmentsBack: 0,
@@ -132,7 +130,6 @@ const CLOSED_TICK = ["list_channels", "get_watchtower_signing_status"];
 
 type ClosingFlow = { node: InMemoryTenantNode; sdk: FiberLspSdk; storage: InMemorySignerStorage; timer: TimerMock; events: SdkEvent[] };
 
-// Fiber's nonce lifecycle signs the open's two commitments on one slot, and a payment's fulfil a third time.
 function flow(watchtower?: SdkWatchtowerOptions): ClosingFlow {
     const node = tenantNode([OPENING_INDEX], () => NOW_MS);
     const timer = new TimerMock();
@@ -145,10 +142,8 @@ function flow(watchtower?: SdkWatchtowerOptions): ClosingFlow {
         fetch: node.fetch,
         timer,
         now: () => NOW_MS,
-        nonceReuse: "allow",
         ...(watchtower === undefined ? {} : { watchtower }),
     });
-    node.bypassNonceCap((slot) => forgetSecondSession(storage, OPENING_INDEX, slot));
     const events: SdkEvent[] = [];
     sdk.onEvent((event) => events.push(event));
     return { node, sdk, storage, timer, events };
@@ -158,10 +153,9 @@ async function opened(watchtower?: SdkWatchtowerOptions): Promise<ClosingFlow> {
     const h = flow(watchtower);
     h.sdk.connect();
     await flush();
-    // The double compares the funding tx's raw data alone, which the host's witnesses leave as it is.
-    await h.sdk.openChannel("opening-1", FUNDED, USER_LOCK, (unsigned) => Promise.resolve(unsigned.witnesses));
-    await tick(h, 3);
-    expect(eventsOf(h)).toEqual(["SIGNING SendCommitmentSigned signed", "SIGNING CompleteReceivedCommitment warning", "CHANNEL_READY"]);
+    await settleOpening(h.timer, h.sdk.openChannel("opening-1", FUNDED, USER_LOCK, signFundingInputs));
+    await tick(h, 1);
+    expect(eventsOf(h)).toEqual(["SIGNING CompleteReceivedCommitment signed", "SIGNING SendCommitmentSigned signed", "CHANNEL_READY"]);
     h.events.length = 0;
     return h;
 }
@@ -259,7 +253,7 @@ describe("the cooperative close over the tenant node", () => {
             params: { channel_id: OPENING_CHANNEL_ID, close_script: USER_LOCK_WIRE },
         });
         expect(methods(h, from)).toEqual(["shutdown_channel", ...CLOSE_TICK, ...CLOSED_TICK]);
-        expect(requests(h)).toEqual(["SendClosingSigned Commitment@2 Applied"]);
+        expect(requests(h)).toEqual(["SendClosingSigned Closing@0 Applied"]);
         expect(eventsOf(h)).toEqual(["SIGNING SendClosingSigned signed", "CHANNEL_CLOSED opening"]);
         // 1000 shannons per kilobyte over the close's 528 bytes, from the device's share alone: the peer's answer states a rate of 0.
         expect(closeOutputsOf(h)).toEqual([
@@ -331,7 +325,7 @@ describe("the cooperative close over the tenant node", () => {
         expect(error).toMatchObject({
             method: "shutdown_channel",
             code: -32000,
-            message: "Invalid state: Unable to process shutdown command, as there are pending outbound tlcs",
+            message: "Invalid state: Pending outbound TLCs prevent shutdown",
         });
         expect(methods(h, from)).toEqual(["shutdown_channel", "list_channels"]);
         expect(await watchedChannels(h)).toEqual([OPENING_CHANNEL_ID]);
@@ -346,7 +340,7 @@ describe("the cooperative close over the tenant node", () => {
         expect(requests(h)).toEqual([
             "SendCommitmentSigned Commitment@2 Applied",
             "CompleteReceivedRevokeAndAck Revocation@2 Applied",
-            "CompleteReceivedCommitment Commitment@3 Applied",
+            "CompleteReceivedCommitment Commitment@2 Applied",
             "SendRevokeAndAck Revocation@2 Applied",
         ]);
         // The offered TLC taken out of the balance: what the close pays once the payee fulfils it.
@@ -380,7 +374,7 @@ describe("the cooperative close over the tenant node", () => {
             "SendRevokeAndAck Revocation@3 Applied",
             "SendCommitmentSigned Commitment@3 Applied",
             "CompleteReceivedRevokeAndAck Revocation@3 Applied",
-            "SendClosingSigned Commitment@4 Applied",
+            "SendClosingSigned Closing@0 Applied",
         ]);
         // The device's output is its balance once the payment left it, less the close's fee.
         expect(closeOutputsOf(h)).toEqual([
@@ -393,11 +387,11 @@ describe("the cooperative close over the tenant node", () => {
             "SIGNING SendCommitmentSigned signed",
             "SIGNING CompleteReceivedRevokeAndAck signed",
             "SIGNING CompleteReceivedCommitment signed",
-            "SIGNING SendRevokeAndAck warning",
-            "SIGNING CompleteReceivedCommitment warning",
             "SIGNING SendRevokeAndAck signed",
-            "SIGNING SendCommitmentSigned warning",
-            "SIGNING CompleteReceivedRevokeAndAck warning",
+            "SIGNING CompleteReceivedCommitment signed",
+            "SIGNING SendRevokeAndAck signed",
+            "SIGNING SendCommitmentSigned signed",
+            "SIGNING CompleteReceivedRevokeAndAck signed",
             "PAYMENT_SENT payment",
             "SIGNING SendClosingSigned signed",
             "CHANNEL_CLOSED opening",
@@ -423,7 +417,7 @@ describe("the cooperative close over the tenant node", () => {
         ]);
         await tick(h, 2);
         expect(methods(h, from)).toEqual(["list_channels", ...CLOSE_TICK, ...CLOSED_TICK]);
-        expect(requests(h)).toEqual(["SendClosingSigned Commitment@2 Applied"]);
+        expect(requests(h)).toEqual(["SendClosingSigned Closing@0 Applied"]);
         expect(eventsOf(h)).toEqual(["SIGNING SendClosingSigned signed", "CHANNEL_CLOSED opening"]);
         expect(await h.sdk.listChannels()).toEqual([await closedAs(h, "cooperative")]);
     });
@@ -432,7 +426,7 @@ describe("the cooperative close over the tenant node", () => {
         const h = await opened();
         h.node.peerShutdown({ closeScript: OTHER_PEER_LOCK });
         await tick(h, 2);
-        expect(requests(h)).toEqual(["SendClosingSigned Commitment@2 unanswered"]);
+        expect(requests(h)).toEqual(["SendClosingSigned Closing@0 unanswered"]);
         expect(eventsOf(h)).toEqual(["SIGNING SendClosingSigned refused policy_refusal"]);
         const [refusal] = h.events;
         expect(refusal).toMatchObject({
@@ -552,6 +546,23 @@ describe("the forced close over the tenant node", () => {
         expect(h.node.onchain.map((tx) => `${tx.by} ${tx.what}`)).toEqual(["node local commitment", "node settlement"]);
     });
 
+    it("cancels the request the device left unsigned: the node asks for nothing more and the close completes", async () => {
+        const h = await opened(APPROVAL);
+        await transferredThenAsleep(h);
+        expect(requests(h)).toEqual(["SendCommitmentSigned Commitment@2 Applied", "CompleteReceivedRevokeAndAck Revocation@2 unanswered"]);
+        h.events.length = 0;
+        await h.sdk.forceCloseChannel(OPENING_CHANNEL_ID);
+        h.sdk.connect();
+        await tick(h, 2);
+        expect(requests(h)).toEqual(["SendCommitmentSigned Commitment@2 Applied", "CompleteReceivedRevokeAndAck Revocation@2 unanswered"]);
+        expect(eventsOf(h)).toEqual([]);
+        h.node.confirmForceClose(FORCE_CLOSE);
+        await tick(h, 3);
+        expect(eventsOf(h)).toEqual(["CHANNEL_CLOSED opening", "WATCHTOWER_SIGNING signed"]);
+        expect(requests(h)).toEqual(["SendCommitmentSigned Commitment@2 Applied", "CompleteReceivedRevokeAndAck Revocation@2 unanswered"]);
+        expect(h.node.onchain.map((tx) => `${tx.by} ${tx.what}`)).toEqual(["node local commitment", "node settlement"]);
+    });
+
     it("force closes a channel this device holds no record of: the node confirms it, and no CHANNEL_CLOSED comes since nothing watches it", async () => {
         const h = await opened();
         const lostTimer = new TimerMock();
@@ -563,7 +574,6 @@ describe("the forced close over the tenant node", () => {
             fetch: h.node.fetch,
             timer: lostTimer,
             now: () => NOW_MS,
-            nonceReuse: "allow",
         });
         const events: SdkEvent[] = [];
         lost.onEvent((event) => events.push(event));
@@ -690,20 +700,30 @@ describe("the tenant node's shutdown_channel", () => {
 
 describe("the tenant node's peerShutdown", () => {
     it.each<[string, bigint, string]>([
-        [
-            "at the first fee rate whose fee the peer's share cannot pay",
-            35_227_272_730n,
-            "fiber's node refuses a shutdown whose fee the peer's share cannot pay",
-        ],
-        [
-            "below the commitment fee rate",
-            999n,
-            "fiber's node answers no shutdown below the commitment fee rate: the double leaves the wait out",
-        ],
-    ])("throws on a shutdown %s, the channel staying ready", async (_, feeRate, message) => {
+        ["at the first fee rate whose fee the peer's share cannot pay", 35_227_272_730n, "Invalid state: Invalid V2 shutdown state or fee"],
+        ["one under the commitment fee rate", 999n, "Invalid state: V2 shutdown fee does not allow automatic acceptance"],
+    ])("refuses a shutdown %s with fiber's text, the channel staying ready", async (_, feeRate, message) => {
         const h = await opened();
-        expect(() => h.node.peerShutdown({ feeRate })).toThrow(new Error(message));
+        expect(h.node.peerShutdown({ feeRate })).toBe(message);
         expect(await h.sdk.listChannels()).toEqual([{ ...LISTED, state: "ready" }]);
+    });
+
+    it("answers a shutdown at the highest fee rate the peer's share pays, the channel closing", async () => {
+        const h = await opened();
+        expect(h.node.peerShutdown({ feeRate: 35_227_272_729n })).toBeNull();
+        expect(await h.sdk.listChannels()).toEqual([{ ...LISTED, state: "closing" }]);
+    });
+
+    it("refuses a shutdown while the peer's add is still announced with fiber's text, the channel staying ready", async () => {
+        const h = await opened();
+        h.node.receivePayment({
+            paymentHash: PAYMENT_HASH.slice(2),
+            amountShannons: "1000000000",
+            hashAlgorithm: "ckb-hash",
+            expiryMs: "1791453600000",
+        });
+        expect(h.node.peerShutdown()).toBe("Invalid state: Pending inbound TLCs prevent shutdown");
+        expect(await h.sdk.listChannels()).toEqual([{ ...LISTED, state: "ready", receivedTlcBalanceShannons: "1000000000" }]);
     });
 
     it("throws on a shutdown while the device's add is still announced, which the double does not model", async () => {
@@ -712,9 +732,9 @@ describe("the tenant node's peerShutdown", () => {
         expect(() => h.node.peerShutdown()).toThrow(new Error("the double shuts down only once no TLC's add is still announced"));
     });
 
-    it("throws on a shutdown on a channel already closing", async () => {
+    it("throws on a second shutdown of the peer's, which the double does not model", async () => {
         const h = await opened();
         h.node.peerShutdown();
-        expect(() => h.node.peerShutdown()).toThrow(new Error("a channel ShuttingDown does not shut down"));
+        expect(() => h.node.peerShutdown()).toThrow(new Error("the double takes no second shutdown of the peer's"));
     });
 });

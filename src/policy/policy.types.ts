@@ -1,13 +1,12 @@
 import type { Script, TlcDirection, TlcHashAlgorithm, Transaction } from "../common";
-import type { NonceContext } from "../derivation";
-import type { ChannelAnnouncementInput, ClosingTxInput, CommitmentLockLayout, CommitmentTxInput, RevocationInput } from "../digest";
+import type { ChannelAnnouncementInput, ClosingTxInput, CommitmentTxInput, RevocationInput } from "../digest";
+import type { ChannelNonceBinding, ChannelNonceSlot, ChannelSigningContent, ChannelSigningRequest } from "../protocol";
 import type {
     CHANNEL_POLICY_RECORD_VERSION,
     CHANNEL_TERMS_PINS,
     DEBIT_INTENT_ERROR_CODES,
     FIRST_SIGHT_CHANNEL_PINS,
     HOLD_INVOICE_ERROR_CODES,
-    NONCE_REUSE_MODES,
     PAYMENT_RECORD_VERSION,
     POLICY_VIEWS,
     SIGNING_LANES,
@@ -17,14 +16,8 @@ export type DebitIntentErrorCode = (typeof DEBIT_INTENT_ERROR_CODES)[number];
 
 export type HoldInvoiceErrorCode = (typeof HOLD_INVOICE_ERROR_CODES)[number];
 
-export type SignSlot = `${NonceContext}:${number}`;
-
-export type NonceReuseMode = (typeof NONCE_REUSE_MODES)[number];
-
-export type NonceCounter = "local" | "remote";
-
 /**
- * One monotonic sequence per fiber counter: the two revocation lanes advance on different events.
+ * One monotonic sequence per revoked commitment's owner, and the announcement's: a commitment's own sequence is its view's.
  */
 export type SigningLane = (typeof SIGNING_LANES)[number];
 
@@ -46,14 +39,15 @@ export type SignedCommitmentRecord = {
      * adds the funding lock's cell deps.
      */
     txHash: string;
-    /**
-     * Absent, with `settlementWitness`, from a commitment signed before the record kept them: no watchtower spend starts there.
-     */
-    source?: RecordedCell;
+    source: RecordedCell;
     /**
      * Lowercase hex; the cell's lock args carry its blake160.
      */
-    settlementWitness?: string;
+    settlementWitness: string;
+    /**
+     * How many times it was signed again under another nonce, absent for none.
+     */
+    rotations?: number;
 };
 
 /**
@@ -66,6 +60,10 @@ export type PreviousRemoteCommitmentRecord = {
      * Lowercase hex.
      */
     settlementWitness: string;
+    /**
+     * Its view's, kept since a preimage is released only into every commitment the peer has not revoked.
+     */
+    tlcs: PolicyViewTlc[];
 };
 
 export type WatchtowerKeyPurpose = { kind: "settlement" } | { kind: "tlc"; commitmentNumber: number };
@@ -89,13 +87,17 @@ export type WatchtowerSpendRecord = {
      */
     tlcEntry: string | null;
     /**
-     * CKB's `calc_tx_hash`, lowercase hex: what tells a repeat of the same spend.
+     * CKB's `calc_tx_hash` of the template fiber issued, lowercase hex: what tells a repeat of the same spend.
      */
-    txHash: string;
+    templateHash: string;
     /**
      * The commitment lock cell the spend leaves at output 0, `null` once no party is left to settle.
      */
     remainder: RecordedCell | null;
+    /**
+     * The template's payout as the device funded it: with the template, the transaction signed and submitted, byte for byte.
+     */
+    payout: RecordedCell;
     /**
      * Lowercase hex, `null` until the signer records it.
      */
@@ -116,14 +118,25 @@ export type RevocationEvidence = {
 };
 
 /**
- * A session `allow` served on a slot after its first; at most one per slot, since a third session solves for the funding key.
+ * A nonce the device published, which signs one content ever.
  */
-export type NonceReuseEntry = {
-    sessionCommitment: string;
+export type ChannelNonceRecord = {
     /**
-     * Lowercase hex.
+     * Lowercase hex: the name a request's binding gives it.
      */
-    message: string;
+    publicNonce: string;
+    /**
+     * Lowercase hex. No secret without the funding key, which the generation mixes in and the storage never holds.
+     */
+    seed: string;
+    /**
+     * The content hash of the request it signs, lowercase hex: `null` until the claim that signs it, and fixed from then on.
+     */
+    boundContent: string | null;
+    /**
+     * The content hash of the request whose answer published it, lowercase hex, `null` for the opening's: what a retry resends.
+     */
+    publishedWith: string | null;
 };
 
 export type ChannelPolicyRecord = {
@@ -134,16 +147,12 @@ export type ChannelPolicyRecord = {
     channelId: string;
     lastSignedCommitmentNumbers: Partial<Record<SigningLane, number>>;
     /**
-     * Sign-once registry: the commitment to the session each slot served, not to its message alone.
+     * The pool, in the order its material lists them, persisted before that material leaves the device.
      */
-    signedSessions: Partial<Record<SignSlot, string>>;
-    /**
-     * Written under `allow` only, so a sweep of the store shows what the permissive mode let through.
-     */
-    nonceReuse: Partial<Record<SignSlot, NonceReuseEntry>>;
+    nonces: ChannelNonceRecord[];
     commitmentHashes: Partial<Record<PolicyView, SignedCommitmentRecord>>;
     /**
-     * Absent until a remote commitment is signed after one the record kept the cell of.
+     * Absent until a remote commitment is signed after another.
      */
     previousRemoteCommitment?: PreviousRemoteCommitmentRecord;
     /**
@@ -177,10 +186,7 @@ export type ChannelPins = {
      * Molecule hex.
      */
     localCloseScript: string;
-    /**
-     * One per layout, since fiber counts the close script's args at no less than the lock's; the pinned `lockLayout` picks.
-     */
-    localReservedCkbShannons: Record<CommitmentLockLayout, string>;
+    localReservedCkbShannons: string;
     /**
      * CKB channels only, until the multi-asset shape is decided.
      */
@@ -211,13 +217,13 @@ export type PolicyViewTlc = {
     direction: TlcDirection;
     hashAlgorithm: TlcHashAlgorithm;
     /**
-     * First 20 bytes, lowercase hex: the key of the payment records under both layouts, and all a `legacy` witness binds.
+     * First 20 bytes, lowercase hex: the key of the payment records.
      */
     boundPaymentHash: string;
     /**
-     * The whole 32-byte hash, lowercase hex, when the layout binds it; `null` under `legacy`.
+     * The whole 32-byte hash, lowercase hex.
      */
-    fullPaymentHash: string | null;
+    fullPaymentHash: string;
     amountShannons: string;
     expirySeconds: string;
 };
@@ -311,6 +317,8 @@ export type HoldInvoiceReleaseReading = Pick<HoldInvoiceReleaseTiming, "releaseM
 export type HoldInvoiceReleaseChannel = {
     pins: Pick<ChannelPins, "commitmentDelayEpoch">;
     views: Record<PolicyView, Pick<PolicyViewSnapshot, "tlcs">>;
+    previousRemoteCommitment?: Pick<PreviousRemoteCommitmentRecord, "commitmentNumber" | "tlcs">;
+    revocations: Pick<RevocationEvidence, "version">[];
 };
 
 export type SignerRecordFormat<T> = {
@@ -343,24 +351,50 @@ export type SignOperationKind = SignOperation["kind"];
 export type PolicySignRequest = {
     channelId: string;
     /**
-     * Not always the number inside the message; the context follows from the operation.
+     * The pool nonce the node names for the request, and whose commitment it is allocated for.
      */
-    slot: { commitmentNumber: number; counter: NonceCounter | null };
+    binding: ChannelNonceBinding;
+    slot: ChannelNonceSlot;
     session: SignSession;
+    /**
+     * The plaintext as the node sent it: the content hash commits to it, and its blake2b must be the session's message.
+     */
+    content: ChannelSigningContent;
     operation: SignOperation;
+    /**
+     * Drawn for the answer, bound to nothing and published with the request's content hash; a repeat drops them.
+     */
+    responseNonces: ChannelNonceRecord[];
 };
 
-export type SignSlotRef = {
-    context: NonceContext;
-    commitmentNumber: number;
+export type ChannelContentHashInput = Pick<ChannelSigningRequest, "binding" | "slot" | "keyAggregation" | "aggNonce" | "content">;
+
+export type SignSlotClaim = ChannelNonceSlot & {
+    /**
+     * `null` for a commitment, ordered by its view's versions instead, and for a close, which no sequence orders.
+     */
+    lane: SigningLane | null;
 };
 
-export type SignSlotClaim = SignSlotRef & {
-    lane: SigningLane;
+export type PolicyVerdict = {
+    status: "fresh" | "already-signed";
+    /**
+     * The pool entry the binding names, bound to the request's content: the seed to sign from.
+     */
+    nonce: ChannelNonceRecord;
+    /**
+     * The nonces the answer publishes, as stored: on a repeat, the first claim's.
+     */
+    responseNonces: ChannelNonceRecord[];
+    /**
+     * Lowercase hex.
+     */
+    contentHash: string;
 };
 
-export type PolicyVerdict = SignSlotRef & {
-    status: "fresh" | "already-signed" | "reused";
+export type PolicyChannelOpening = {
+    fundedShannons: string;
+    localCloseScript: Script;
 };
 
 /**
@@ -375,10 +409,6 @@ export type WatchtowerApproval = {
 };
 
 export type PolicyEngineOptions = {
-    /**
-     * `refuse` unless set.
-     */
-    nonceReuse?: NonceReuseMode;
     watchtower?: WatchtowerApproval;
 };
 
@@ -386,16 +416,19 @@ export type WatchtowerSpendRequest = {
     requestId: Uint8Array;
     purpose: WatchtowerKeyPurpose;
     /**
-     * As fiber's watchtower built it, the unlock's signature still 65 zero bytes.
+     * The template fiber's watchtower issued: its payout under the placeholder lock, the unlock's signature 65 zero bytes.
      */
     transaction: Transaction;
+    requiredExpirySince: bigint | null;
 };
 
 /**
- * A repeat carries its recorded signature, `null` if none was; `unclaimed` passed the rules on an unlock the record signed already.
+ * `transaction` is the template funded, the one to sign and submit; a repeat carries its recorded signature, `null` if none
+ * was; `unclaimed` passed the rules on an unlock the record signed already.
  */
-export type WatchtowerSpendVerdict =
-    { status: "fresh" } | { status: "already-signed"; signature: Uint8Array | null } | { status: "unclaimed" };
+export type WatchtowerSpendVerdict = { transaction: Transaction } & (
+    { status: "fresh" } | { status: "already-signed"; signature: Uint8Array | null } | { status: "unclaimed" }
+);
 
 /**
  * What the host pins from the node's `opening_context`: the terms no signing request vouches for, and three first-sight values.

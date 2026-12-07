@@ -1,32 +1,37 @@
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import type { CellDep, CellOutput, OutPoint, Script } from "../../../src/common";
+import type { CellDep, CellOutput, OutPoint, Script, Transaction } from "../../../src/common";
+import { ckbBlake2b, compareBytes, moleculeScriptOpt, moleculeTable, uint128Le, uint64Le } from "../../../src/common";
 import type { FiberChannelKeys } from "../../../src/derivation";
 import { deriveChannelKeys, pubkeyOf } from "../../../src/derivation";
 import {
+    buildCommitmentTx,
     buildRemainderLockArgs,
-    computeChannelAnnouncementDigest,
-    computeClosingTxDigest,
-    computeCommitmentTxDigest,
-    computeRevocationDigest,
     computeTxHash,
     computeTxMessage,
     moleculeCellOutput,
     readClosingTx,
 } from "../../../src/digest";
+import { buildRevocationContent } from "../../../src/digest/revocation";
+import { buildClosingTx } from "../../../src/digest/shutdown-tx";
+import { aggregateXOnlyPubkey, moleculeOutPoint, sortDistinctPubkeys } from "../../../src/digest/utils";
 import type {
+    ChannelNonceRecord,
     ChannelPinConflict,
     ChannelPins,
     ChannelPolicyRecord,
     DebitIntentRecord,
     HoldInvoicePolicyRecord,
     HoldInvoiceReleaseTiming,
-    NonceCounter,
+    IAsyncSignerStorage,
+    ISignerStorage,
     PolicyChannelTerms,
     PolicyEngineOptions,
     PolicySignRequest,
+    PolicyVerdict,
     PolicyView,
     SignOperation,
     SignSession,
+    SignedCommitmentRecord,
     WatchtowerApproval,
     WatchtowerSpendRecord,
     WatchtowerSpendRequest,
@@ -40,10 +45,10 @@ import {
     PolicyRefusalError,
     SignerStore,
 } from "../../../src/policy";
-import { buildSessionCommitment } from "../../../src/policy/utils";
+import { canonicalChannelContent, computeChannelContentHash } from "../../../src/policy/utils";
+import type { ChannelNoncePurpose, ChannelNonceSlot, ChannelSigningContent } from "../../../src/protocol";
 import { recordAgentDebitIntent } from "../../../e2e/agent/src/debit-intent";
 import { AsyncInMemorySignerStorage, InMemorySignerStorage } from "../../mocks/policy";
-import { fundedShannonsOf } from "../../utils/channel-opening";
 import {
     toChannelAnnouncementInput,
     toClosingTxInput,
@@ -53,7 +58,6 @@ import {
     toTransaction,
 } from "../../utils/digest-inputs";
 import { caseOf, loadInteropVectors } from "../../utils/interop-vectors";
-import { SHUTDOWN_NONCE_NUMBER, revocationCounter, revocationNonceNumber } from "../../utils/nonce-numbers";
 import { rejection } from "../../utils/rejection";
 
 const vectors = loadInteropVectors();
@@ -83,10 +87,10 @@ const OTHER_CHANNEL_INDEX = CHANNEL_INDEX + 1;
 const OPENING_SETTLEMENT = "62000000000";
 const THREE_TLC_SETTLEMENT = "59750000000";
 // The "ckb" cases' opening settlement plus their local reserve.
-const FUNDED = "71900000000";
+const FUNDED = "72000000000";
 const CLOSE_SCRIPT = toClosingTxInput(caseOf(digest.shutdown_cases, "ckb"), digest.remote).localCloseScript;
 // What the "ckb" close pays the device: its settlement and reserve, less its 540-shannon fee.
-const CLOSE_LOCAL_CAPACITY = "71899999460";
+const CLOSE_LOCAL_CAPACITY = "71999999460";
 
 // The "ckb" cases' terms, which no request vouches for, and their first-sight values: the host pins them from the node's
 // opening context.
@@ -124,8 +128,8 @@ const REGISTERED_PINS: ChannelPins = {
     fundedShannons: FUNDED,
     localCloseScript:
         "4900000010000000300000003100000074d3f63a22681bdb6ff6512866db95264338cfaee12f71e28b9f23c414990c9c0114000000da694932ba803b4c07f6e3a9b6b2ea3f9c6c66c7",
-    // Args under 57 bytes: 98 CKB occupied plus the 1 CKB close fee under legacy, one byte more under the full hash.
-    localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: "10000000000" },
+    // Args under the commitment lock's 58 bytes: a 100 CKB reserve.
+    localReservedCkbShannons: "10000000000",
     udtTypeScript: null,
 };
 
@@ -144,7 +148,7 @@ const TERMS_PINNED_PINS: ChannelPins = {
 const OPENED_PINS: ChannelPins = {
     ...REGISTERED_PINS,
     fundingOutPoint: "6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e:0",
-    fundingCapacityShannons: "96700000000",
+    fundingCapacityShannons: "96800000000",
     liquidCapacityShannons: "80500000000",
     remoteFundingPubkey: "026372d1f1bf5f44d3bf185fe8f69502f36c9a01760029db0a15f6c7dedb4f5638",
     remoteTlcBasePubkey: "032559e1b167552782cab5be4294260d51edfc36aef4ca7cc165b3b21b15e98e21",
@@ -152,7 +156,6 @@ const OPENED_PINS: ChannelPins = {
     commitmentFeeRate: "1000",
     remoteReservedCkbShannons: "6300000000",
     remoteCloseScript: REMOTE_CLOSE_SCRIPT_PIN,
-    lockLayout: "legacy",
 };
 
 const FUNDING_TX_HASH = "6f4ea49726c322dbedceb12a09d013a0256ea697dc362cc8865f8bbcdd17684e";
@@ -171,26 +174,167 @@ function session(message: Uint8Array, overrides: Partial<SignSession> = {}): Sig
     };
 }
 
+type Channel = { keys: FiberChannelKeys; channelId: string };
+
+const THIS_CHANNEL: Channel = { keys: KEYS, channelId: CHANNEL_ID };
+const OTHER_CHANNEL: Channel = { keys: OTHER_KEYS, channelId: OTHER_CHANNEL_ID };
+
+// Fiber's name for the channel until the open handshake fixes its id, under which its opening nonces are published.
+const TEMPORARY_ID = "temporary-id";
+
+const PURPOSE_OF: Record<SignOperation["kind"], ChannelNoncePurpose> = {
+    commitment_tx: "commitment",
+    closing_tx: "closing",
+    revocation: "revocation",
+    channel_announcement: "announcement",
+};
+
+// The engine reads a pool nonce's bytes, never its points: each slot and variant gets bytes of its own.
+function poolNonce(purpose: ChannelNoncePurpose, commitmentNumber: number, variant = 0): ChannelNonceRecord {
+    const tag = [Object.values(PURPOSE_OF).indexOf(purpose), variant, commitmentNumber]
+        .map((part) => part.toString(16).padStart(12, "0"))
+        .join("");
+    return { publicNonce: `02${tag.padEnd(130, "0")}`, seed: `5e${tag.padEnd(62, "0")}`, boundContent: null, publishedWith: null };
+}
+
+// What the opening publishes: two nonces per slot the specs sign at, closes and the announcement at 0.
+function openingPool(): ChannelNonceRecord[] {
+    const numbers = Array.from({ length: 24 }, (_, index) => index);
+    return [0, 1].flatMap((variant) => [
+        ...numbers.map((commitmentNumber) => poolNonce("commitment", commitmentNumber, variant)),
+        ...numbers.map((commitmentNumber) => poolNonce("revocation", commitmentNumber, variant)),
+        poolNonce("closing", 0, variant),
+        poolNonce("announcement", 0, variant),
+    ]);
+}
+
+// The nonce an answer publishes, one per request that carries next material: its bytes the content hash's.
+function responseNonceOf(contentHash: string): ChannelNonceRecord {
+    return { publicNonce: `03${contentHash}03${contentHash}`, seed: contentHash, boundContent: null, publishedWith: contentHash };
+}
+
+function contentHashOf(request: PolicySignRequest): string {
+    const { binding, slot, session: signing, content } = request;
+    const [first, second] = signing.orderedPublicKeys as [Uint8Array, Uint8Array];
+    return bytesToHex(
+        computeChannelContentHash({ binding, slot, keyAggregation: [first, second], aggNonce: signing.aggregatedNonce, content }),
+    );
+}
+
+// Draws the answer's nonces for the request as it now stands; a malformed one is refused before they are read.
+function finish(request: PolicySignRequest): PolicySignRequest {
+    let responseNonces: ChannelNonceRecord[] = [];
+    try {
+        if (request.slot.purpose === "commitment" || request.slot.purpose === "revocation") {
+            responseNonces = [responseNonceOf(contentHashOf(request))];
+        }
+    } catch {
+        responseNonces = [];
+    }
+    return { ...request, responseNonces };
+}
+
+function withOverrides(request: PolicySignRequest, overrides: Partial<PolicySignRequest>): PolicySignRequest {
+    return finish({ ...request, ...overrides });
+}
+
+// The same request under another pool nonce: fiber's retry after rotating it.
+function withNonce(request: PolicySignRequest, nonce: ChannelNonceRecord): PolicySignRequest {
+    return finish({ ...request, binding: { ...request.binding, publicNonce: hexToBytes(nonce.publicNonce) } });
+}
+
+function withSession(request: PolicySignRequest, overrides: Partial<SignSession>): PolicySignRequest {
+    return finish({ ...request, session: { ...request.session, ...overrides } });
+}
+
+// The verdict a request earns, its nonce bound to its content and its answer's nonces the ones it drew.
+function verdictOf(request: PolicySignRequest, status: PolicyVerdict["status"] = "fresh"): PolicyVerdict {
+    const contentHash = contentHashOf(request);
+    const nonce = openingPool().find(({ publicNonce }) => publicNonce === bytesToHex(request.binding.publicNonce));
+    if (nonce === undefined) throw new Error("the request names no opening nonce");
+    return { status, nonce: { ...nonce, boundContent: contentHash }, responseNonces: request.responseNonces, contentHash };
+}
+
+// The opening pool once each request bound its nonce, its answer's nonces published after it, in claim order.
+function poolAfter(...requests: PolicySignRequest[]): ChannelNonceRecord[] {
+    const verdicts = requests.map((request) => verdictOf(request));
+    const pool = openingPool().map((nonce) => verdicts.find((verdict) => verdict.nonce.publicNonce === nonce.publicNonce)?.nonce ?? nonce);
+    return [...pool, ...verdicts.flatMap((verdict) => verdict.responseNonces)];
+}
+
+// Fiber's unsigned announcement: the table its digest hashes, signatures zeroed.
+function unsignedAnnouncementOf(keys: FiberChannelKeys, input: Extract<SignOperation, { kind: "channel_announcement" }>["input"]) {
+    const fundingPubkeys = sortDistinctPubkeys("local", pubkeyOf(keys.fundingKey), "remote", input.remoteFundingPubkey);
+    const [first, second] = input.nodeIds;
+    const nodeIds = compareBytes(first, second) <= 0 ? [first, second] : [second, first];
+    return moleculeTable([
+        new Uint8Array(64),
+        new Uint8Array(64),
+        new Uint8Array(64),
+        uint64Le(0n),
+        input.chainHash,
+        moleculeOutPoint(input.fundingOutPoint),
+        ...nodeIds,
+        aggregateXOnlyPubkey(fundingPubkeys),
+        uint128Le(input.capacityShannons),
+        moleculeScriptOpt(input.udtTypeScript),
+    ]);
+}
+
+function contentOf(keys: FiberChannelKeys, operation: SignOperation): ChannelSigningContent {
+    switch (operation.kind) {
+        case "commitment_tx":
+            return { kind: "commitmentTx", transaction: buildCommitmentTx(keys, operation.input) };
+        case "closing_tx":
+            return { kind: "closingTx", transaction: buildClosingTx(keys, operation.input, null) };
+        case "revocation":
+            return { kind: "revocation", ...buildRevocationContent(keys, operation.input) };
+        case "channel_announcement":
+            return { kind: "announcement", unsignedAnnouncement: unsignedAnnouncementOf(keys, operation.input) };
+    }
+}
+
+// Fiber's slot of an operation: a commitment at its version, a revocation at its replacement's, the rest at 0.
+function slotOf(operation: SignOperation): ChannelNonceSlot {
+    switch (operation.kind) {
+        case "commitment_tx":
+            return { purpose: "commitment", commitmentNumber: operation.input.commitmentNumber };
+        case "revocation":
+            return { purpose: "revocation", commitmentNumber: operation.input.revokedCommitmentNumber + 1 };
+        default:
+            return { purpose: PURPOSE_OF[operation.kind], commitmentNumber: 0 };
+    }
+}
+
+// The request as fiber sends it for an operation, at its slot, under the slot's pool nonce of the variant given.
+function signedRequest(operation: SignOperation, channel: Channel = THIS_CHANNEL, variant = 0): PolicySignRequest {
+    const content = contentOf(channel.keys, operation);
+    const slot = slotOf(operation);
+    const fundingPubkey = pubkeyOf(channel.keys.fundingKey);
+    return finish({
+        channelId: channel.channelId,
+        binding: {
+            channelId: channel.channelId,
+            owner: fundingPubkey,
+            publicNonce: hexToBytes(poolNonce(slot.purpose, slot.commitmentNumber, variant).publicNonce),
+        },
+        slot,
+        session: session(ckbBlake2b(canonicalChannelContent(content)), { orderedPublicKeys: [fundingPubkey, REMOTE_FUNDING_PUBKEY] }),
+        content,
+        operation,
+        responseNonces: [],
+    });
+}
+
 function commitmentRequest(name: string, overrides: Partial<PolicySignRequest> = {}): PolicySignRequest {
     const kase = caseOf(digest.commitment_cases, name);
-    return {
-        channelId: CHANNEL_ID,
-        slot: { commitmentNumber: kase.commitment_number, counter: "local" },
-        session: session(hexToBytes(kase.digest)),
-        operation: { kind: "commitment_tx", input: toCommitmentTxInput(kase, digest.remote) },
-        ...overrides,
-    };
+    const operation: SignOperation = { kind: "commitment_tx", input: toCommitmentTxInput(kase, digest.remote) };
+    return withOverrides(signedRequest(operation), overrides);
 }
 
 function closingRequest(name: string, overrides: Partial<PolicySignRequest> = {}): PolicySignRequest {
     const kase = caseOf(digest.shutdown_cases, name);
-    return {
-        channelId: CHANNEL_ID,
-        slot: { commitmentNumber: SHUTDOWN_NONCE_NUMBER, counter: "local" },
-        session: session(hexToBytes(kase.digest)),
-        operation: { kind: "closing_tx", input: toClosingTxInput(kase, digest.remote) },
-        ...overrides,
-    };
+    return withOverrides(signedRequest({ kind: "closing_tx", input: toClosingTxInput(kase, digest.remote) }), overrides);
 }
 
 type CustomCommitment = {
@@ -200,12 +344,8 @@ type CustomCommitment = {
     tlcIds: number[];
 };
 
-type Channel = { keys: FiberChannelKeys; channelId: string };
-
-const OTHER_CHANNEL: Channel = { keys: OTHER_KEYS, channelId: OTHER_CHANNEL_ID };
-
 // The "ckb" channel with the three-TLC case's TLCs; the peer's settlement takes the rest. The digest is the SDK's.
-function customCommitmentRequest(custom: CustomCommitment, channel: Channel = { keys: KEYS, channelId: CHANNEL_ID }): PolicySignRequest {
+function customCommitmentRequest(custom: CustomCommitment, channel: Channel = THIS_CHANNEL, variant = 0): PolicySignRequest {
     const base = toCommitmentTxInput(caseOf(digest.commitment_cases, "ckb, no tlcs, for remote"), digest.remote);
     const tlcs = caseOf(digest.commitment_cases, "ckb, three tlcs, for remote")
         .tlcs.filter((tlc) => custom.tlcIds.includes(tlc.id))
@@ -220,7 +360,7 @@ function customCommitmentRequest(custom: CustomCommitment, channel: Channel = { 
             base.liquidCapacityShannons - settlementLocalShannons - tlcs.reduce((sum, tlc) => sum + tlc.amountShannons, 0n),
         tlcs,
     };
-    return signedRequest({ kind: "commitment_tx", input }, custom.commitmentNumber, channel);
+    return signedRequest({ kind: "commitment_tx", input }, channel, variant);
 }
 
 function ckbCommitment(): Extract<SignOperation, { kind: "commitment_tx" }>["input"] {
@@ -239,66 +379,33 @@ function ckbAnnouncement(): Extract<SignOperation, { kind: "channel_announcement
     return toChannelAnnouncementInput(caseOf(digest.announcement_cases, "ckb"), digest.remote);
 }
 
-// The counter fiber reads each operation's slot from.
-function counterOf(operation: SignOperation): NonceCounter | null {
-    if (operation.kind === "channel_announcement") return null;
-    if (operation.kind === "revocation") return operation.input.forRemote ? "local" : "remote";
-    return "local";
-}
-
-function signedRequest(
-    operation: SignOperation,
-    commitmentNumber: number,
-    channel: Channel = { keys: KEYS, channelId: CHANNEL_ID },
-): PolicySignRequest {
-    return {
-        channelId: channel.channelId,
-        slot: { commitmentNumber, counter: counterOf(operation) },
-        session: session(digestOf(channel.keys, operation), {
-            orderedPublicKeys: [pubkeyOf(channel.keys.fundingKey), REMOTE_FUNDING_PUBKEY],
-        }),
-        operation,
-    };
-}
-
-function digestOf(keys: FiberChannelKeys, operation: SignOperation): Uint8Array {
-    switch (operation.kind) {
-        case "commitment_tx":
-            return computeCommitmentTxDigest(keys, operation.input);
-        case "closing_tx":
-            return computeClosingTxDigest(keys, operation.input);
-        case "revocation":
-            return computeRevocationDigest(keys, operation.input);
-        case "channel_announcement":
-            return computeChannelAnnouncementDigest(keys, operation.input);
-    }
-}
-
 function threeTlcRequest(overrides: Partial<PolicySignRequest> = {}): PolicySignRequest {
-    return {
-        ...customCommitmentRequest({
+    return withOverrides(
+        customCommitmentRequest({
             forRemote: true,
             commitmentNumber: 11,
             settlementLocalShannons: THREE_TLC_SETTLEMENT,
             tlcIds: [OFFERED_TLC_ID, RECEIVED_TLC_ID, OTHER_OFFERED_TLC_ID],
         }),
-        ...overrides,
-    };
-}
-
-// The remote view's first commitment, so 11 follows it with no revocation.
-async function openChannel(engine: PolicyEngine, channel: Channel = { keys: KEYS, channelId: CHANNEL_ID }): Promise<void> {
-    await engine.checkAndClaim(
-        channel.keys,
-        customCommitmentRequest(
-            { forRemote: true, commitmentNumber: 10, settlementLocalShannons: OPENING_SETTLEMENT, tlcIds: [] },
-            channel,
-        ),
+        overrides,
     );
 }
 
-// The received TLC in both views: the peer's commitment at 11, the device's own at 12.
-async function holdReceived(engine: PolicyEngine, channel: Channel = { keys: KEYS, channelId: CHANNEL_ID }): Promise<void> {
+// The remote view's first commitment, so 11 follows it with no revocation.
+function openingRequest(channel: Channel = THIS_CHANNEL): PolicySignRequest {
+    return customCommitmentRequest(
+        { forRemote: true, commitmentNumber: 10, settlementLocalShannons: OPENING_SETTLEMENT, tlcIds: [] },
+        channel,
+    );
+}
+
+async function openChannel(engine: PolicyEngine, channel: Channel = THIS_CHANNEL): Promise<void> {
+    await engine.checkAndClaim(channel.keys, openingRequest(channel));
+}
+
+// The received TLC in both views, the peer's commitment at 11 and the device's own at 12, and the peer's opening revoked: every
+// commitment the peer can broadcast lists it.
+async function holdReceived(engine: PolicyEngine, channel: Channel = THIS_CHANNEL): Promise<void> {
     for (const [forRemote, commitmentNumber] of [
         [true, 11],
         [false, 12],
@@ -311,6 +418,7 @@ async function holdReceived(engine: PolicyEngine, channel: Channel = { keys: KEY
             ),
         );
     }
+    await peerRevokes(engine, 11, channel);
 }
 
 async function recordThreeTlcIntents(engine: PolicyEngine): Promise<void> {
@@ -318,32 +426,28 @@ async function recordThreeTlcIntents(engine: PolicyEngine): Promise<void> {
     await engine.recordDebitIntent(OTHER_OFFERED_HASH, OTHER_OFFERED_AMOUNT);
 }
 
+// Allocated at the replacement's version, one above the version it revokes.
 function revocationRequest(name: string, overrides: Partial<PolicySignRequest> = {}): PolicySignRequest {
     const kase = caseOf(digest.revocation_cases, name);
-    return {
-        channelId: CHANNEL_ID,
-        slot: { commitmentNumber: revocationNonceNumber(kase), counter: revocationCounter(kase) },
-        session: session(hexToBytes(kase.digest)),
-        operation: { kind: "revocation", input: toRevocationInput(kase, digest.remote) },
-        ...overrides,
-    };
+    const operation: SignOperation = { kind: "revocation", input: toRevocationInput(kase, digest.remote) };
+    return withOverrides(signedRequest(operation), overrides);
 }
 
 // The revocation of the peer's commitment one below the slot, sweeping to the device's script, the digest the SDK's.
-function receivedRevocation(slot: number, channel: Channel = { keys: KEYS, channelId: CHANNEL_ID }): PolicySignRequest {
+function receivedRevocation(slot: number, channel: Channel = THIS_CHANNEL, variant = 0): PolicySignRequest {
     const input = { ...ckbRevocation(), forRemote: true, payoutScript: CLOSE_SCRIPT, revokedCommitmentNumber: slot - 1 };
-    return signedRequest({ kind: "revocation", input }, slot, channel);
+    return signedRequest({ kind: "revocation", input }, channel, variant);
 }
 
 // The revocation of the device's own commitment one below the slot.
-function sentRevocation(slot: number): PolicySignRequest {
-    return signedRequest({ kind: "revocation", input: { ...ckbRevocation(), revokedCommitmentNumber: slot - 1 } }, slot);
+function sentRevocation(slot: number, variant = 0): PolicySignRequest {
+    return signedRequest({ kind: "revocation", input: { ...ckbRevocation(), revokedCommitmentNumber: slot - 1 } }, THIS_CHANNEL, variant);
 }
 
 const SIGNATURE = Uint8Array.from({ length: 64 }, (_, index) => index);
 const OTHER_SIGNATURE = Uint8Array.from({ length: 64 }, (_, index) => 255 - index);
 
-async function peerRevokes(engine: PolicyEngine, slot: number, channel: Channel = { keys: KEYS, channelId: CHANNEL_ID }): Promise<void> {
+async function peerRevokes(engine: PolicyEngine, slot: number, channel: Channel = THIS_CHANNEL): Promise<void> {
     await engine.checkAndClaim(channel.keys, receivedRevocation(slot, channel));
     await engine.recordRevocation(channel.channelId, { version: slot - 1, signature: SIGNATURE });
 }
@@ -353,21 +457,26 @@ const REPLACEMENT_TX_HASH = "5e".repeat(32);
 
 // The cells and settlement bodies of two vector commitments, molecule hex written by hand from fiber's txs and witnesses.
 const NO_TLC_REMOTE_OUTPUT =
-    "8600000010000000180000008600000038e5c483160000006e000000100000003000000031000000740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc" +
-    "90b1a748438afcdf81d801390000007ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a00000000000000000d192bbc331c35aebda34ea" +
-    "9953c40f79a54bab8900";
+    "8700000010000000180000008700000037c6ba89160000006f000000100000003000000031000000740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc" +
+    "90b1a748438afcdf81d8013a0000007ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a00000000000000000a3fb323d57dc2dd514d0f7" +
+    "640d3a778b930ceb260001";
 const NO_TLC_REMOTE_WITNESS =
-    "00e5b099614920970b0ec3c35f979f4d1a070336d600f831c60500000000000000000000006b5e8d9ad1828550472e07fe80b39585cc0837d600ef92bd10" +
+    "00e5b099614920970b0ec3c35f979f4d1a070336d600f831c60500000000000000000000006b5e8d9ad1828550472e07fe80b39585cc0837d600d088c310" +
     "0000000000000000000000";
 const THREE_TLC_LOCAL_OUTPUT =
-    "8600000010000000180000008600000038e5c483160000006e000000100000003000000031000000740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc" +
-    "90b1a748438afcdf81d801390000004483f0fbfe1784b42de8fd2c7900febe16cf8c7907000003000c00a0000000000000000ce291deb0de8d8f0ea152d9" +
-    "bc6a7d42a55b0dcc1100";
+    "8700000010000000180000008700000037c6ba89160000006f000000100000003000000031000000740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc" +
+    "90b1a748438afcdf81d8013a0000004483f0fbfe1784b42de8fd2c7900febe16cf8c7907000003000c00a0000000000000000ca14c4beffe9f24eec8a5b4" +
+    "824838786f07d871280001";
 
 async function holdLastCommitment(store: SignerStore, view: PolicyView, commitmentNumber: number): Promise<void> {
     await store.updateChannelRecord(CHANNEL_INDEX, (current) => {
         if (current === null) throw new Error("the channel holds no record");
-        const last = { commitmentNumber, txHash: REPLACEMENT_TX_HASH };
+        const last = {
+            commitmentNumber,
+            txHash: REPLACEMENT_TX_HASH,
+            source: { output: NO_TLC_REMOTE_OUTPUT, outputData: "" },
+            settlementWitness: NO_TLC_REMOTE_WITNESS,
+        };
         // The record guard holds a previous remote commitment to one below the last remote one, which this one replaces.
         const previous = view === "remote" ? { previousRemoteCommitment: undefined } : {};
         return { ...current, commitmentHashes: { ...current.commitmentHashes, [view]: last }, ...previous };
@@ -386,13 +495,16 @@ async function holdingReplacement(store: SignerStore, request: PolicySignRequest
 
 function announcementRequest(name: string, overrides: Partial<PolicySignRequest> = {}): PolicySignRequest {
     const kase = caseOf(digest.announcement_cases, name);
-    return {
-        channelId: CHANNEL_ID,
-        slot: { commitmentNumber: 0, counter: null },
-        session: session(hexToBytes(kase.digest)),
-        operation: { kind: "channel_announcement", input: toChannelAnnouncementInput(kase, digest.remote) },
-        ...overrides,
-    };
+    const operation: SignOperation = { kind: "channel_announcement", input: toChannelAnnouncementInput(kase, digest.remote) };
+    return withOverrides(signedRequest(operation), overrides);
+}
+
+// Publishes a nonce past the opening's, as an earlier answer would have.
+async function publishNonce(store: SignerStore, nonce: ChannelNonceRecord, channelIndex = CHANNEL_INDEX): Promise<void> {
+    await store.updateChannelRecord(channelIndex, (current) => {
+        if (current === null) throw new Error("the channel holds no record");
+        return { ...current, nonces: [...current.nonces, nonce] };
+    });
 }
 
 type Storage = InMemorySignerStorage | AsyncInMemorySignerStorage;
@@ -409,10 +521,16 @@ function newEngine(
     return { engine: new PolicyEngine(store, options), store, storage };
 }
 
+// Its opening nonces published under the temporary id, then registered under the id the handshake fixed.
+async function publishChannel(engine: PolicyEngine, channel: Channel, channelIndex: number, temporaryId: string): Promise<void> {
+    await engine.recordOpeningNonces(channelIndex, temporaryId, { fundedShannons: FUNDED, localCloseScript: CLOSE_SCRIPT }, openingPool());
+    await engine.registerChannel(channel.channelId, channelIndex, FUNDED, CLOSE_SCRIPT);
+}
+
 // As the host registers it: terms pinned from the open's context before anything is signed.
 async function registeredEngine(storage: Storage = new InMemorySignerStorage(), options?: PolicyEngineOptions) {
     const context = newEngine(storage, options);
-    await context.engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
+    await publishChannel(context.engine, THIS_CHANNEL, CHANNEL_INDEX, TEMPORARY_ID);
     await context.engine.pinChannelTerms(CHANNEL_ID, TERMS);
     return context;
 }
@@ -424,7 +542,7 @@ async function openedEngine(storage: Storage = new InMemorySignerStorage(), opti
 }
 
 async function addOtherChannel(engine: PolicyEngine): Promise<void> {
-    await engine.registerChannel(OTHER_CHANNEL_ID, OTHER_CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
+    await publishChannel(engine, OTHER_CHANNEL, OTHER_CHANNEL_INDEX, "other-temporary-id");
     await engine.pinChannelTerms(OTHER_CHANNEL_ID, TERMS);
     await openChannel(engine, OTHER_CHANNEL);
 }
@@ -460,11 +578,10 @@ describe("registerChannel", () => {
         const { engine, store } = newEngine();
         await engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
         await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toEqual<ChannelPolicyRecord>({
-            version: 1,
+            version: 2,
             channelId: CHANNEL_ID,
             lastSignedCommitmentNumbers: {},
-            signedSessions: {},
-            nonceReuse: {},
+            nonces: [],
             commitmentHashes: {},
             revocations: [],
             pins: REGISTERED_PINS,
@@ -487,7 +604,7 @@ describe("registerChannel", () => {
 
     // Both values are the facade's own, so a mismatch is a host bug.
     it.each([
-        ["another funded amount", "71900000001", CLOSE_SCRIPT],
+        ["another funded amount", "72000000001", CLOSE_SCRIPT],
         ["another close script", FUNDED, { ...CLOSE_SCRIPT, args: new Uint8Array(20) }],
     ])("rejects a re-registration with %s, under either name", async (_, funded, closeScript) => {
         const { engine, store, storage } = newEngine();
@@ -560,10 +677,15 @@ describe("registerChannel", () => {
         expect([...storage.map.keys()].filter((key) => key.startsWith("fiber-lsp-sdk:channel:"))).toHaveLength(1);
     });
 
-    // A record that has served holds a live channel's nonce space, and handing it to another name re-opens its slots.
-    it("rejects a new name on an index whose record has served a slot", async () => {
+    // A record that has signed holds a live channel's nonces, and handing it to another name re-opens them.
+    it("rejects a new name on an index whose record has signed", async () => {
         const { engine, store } = newEngine();
-        await engine.registerChannel("temporary-id", CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
+        await engine.recordOpeningNonces(
+            CHANNEL_INDEX,
+            TEMPORARY_ID,
+            { fundedShannons: FUNDED, localCloseScript: CLOSE_SCRIPT },
+            openingPool(),
+        );
         await engine.pinChannelTerms("temporary-id", TERMS);
         await engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote", { channelId: "temporary-id" }));
 
@@ -577,15 +699,19 @@ describe("registerChannel", () => {
         expect((await refusalOf(engine.requireChannelIndex(CHANNEL_ID))).code).toBe("unknown_channel");
     });
 
-    it("rejects a new name on an index whose record only moved a counter", async () => {
+    it.each<[string, Pick<ChannelPolicyRecord, "lastSignedCommitmentNumbers" | "nonces">]>([
+        ["only moved a lane", { lastSignedCommitmentNumbers: { "revocation:local": 0 }, nonces: [] }],
+        [
+            "only bound a nonce",
+            { lastSignedCommitmentNumbers: {}, nonces: [{ ...poolNonce("commitment", 0), boundContent: "c1".repeat(32) }] },
+        ],
+    ])("rejects a new name on an index whose record %s", async (_, served) => {
         const { engine, store } = newEngine();
         await engine.registerChannel("temporary-id", CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
         await store.setChannelRecord(CHANNEL_INDEX, {
-            version: 1,
+            version: 2,
             channelId: "temporary-id",
-            lastSignedCommitmentNumbers: { "COMMITMENT:local": 0 },
-            signedSessions: {},
-            nonceReuse: {},
+            ...served,
             commitmentHashes: {},
             revocations: [],
             pins: REGISTERED_PINS,
@@ -598,6 +724,19 @@ describe("registerChannel", () => {
             channelId: CHANNEL_ID,
             channelIndex: CHANNEL_INDEX,
         });
+    });
+
+    it("renames a record whose nonces the opening published but nothing bound, keeping them", async () => {
+        const { engine, store } = newEngine();
+        await engine.recordOpeningNonces(
+            CHANNEL_INDEX,
+            TEMPORARY_ID,
+            { fundedShannons: FUNDED, localCloseScript: CLOSE_SCRIPT },
+            openingPool(),
+        );
+        await engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
+        await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({ channelId: CHANNEL_ID, nonces: openingPool() });
+        await expect(engine.requireChannelIndex(TEMPORARY_ID)).resolves.toBe(CHANNEL_INDEX);
     });
 
     // A broken store is no registration the records contradict: the host must not read it as one.
@@ -644,8 +783,8 @@ describe("registerChannel", () => {
     it.each([
         [
             "one shannon below the reserve",
-            "9899999999",
-            new RangeError("fundedShannons 9899999999 is below the 9900000000 the device's reserve takes over that close script"),
+            "9999999999",
+            new RangeError("fundedShannons 9999999999 is below the 10000000000 the device's reserve takes over that close script"),
         ],
         [
             "u64's maximum",
@@ -659,15 +798,194 @@ describe("registerChannel", () => {
     });
 });
 
+describe("recordOpeningNonces", () => {
+    const OPENING = { fundedShannons: FUNDED, localCloseScript: CLOSE_SCRIPT };
+    const MINTED = [poolNonce("commitment", 0), poolNonce("revocation", 1), poolNonce("announcement", 0)];
+    const OTHER_MINTED = [poolNonce("commitment", 0, 1), poolNonce("revocation", 1, 1), poolNonce("announcement", 0, 1)];
+
+    it("creates the channel's record under the temporary id, holding the nonces, and hands them back as stored", async () => {
+        const { engine, store } = newEngine();
+        await expect(engine.recordOpeningNonces(CHANNEL_INDEX, TEMPORARY_ID, OPENING, MINTED)).resolves.toEqual(MINTED);
+        await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toEqual<ChannelPolicyRecord>({
+            version: 2,
+            channelId: TEMPORARY_ID,
+            lastSignedCommitmentNumbers: {},
+            nonces: MINTED,
+            commitmentHashes: {},
+            revocations: [],
+            pins: REGISTERED_PINS,
+            views: { remote: OPENING_VIEW, local: OPENING_VIEW },
+        });
+        await expect(engine.requireChannelIndex(TEMPORARY_ID)).resolves.toBe(CHANNEL_INDEX);
+    });
+
+    // A retry draws again: publishing the second draw would leave two nonces in the material fiber holds one of.
+    it("hands a retry the first call's nonces, never the ones drawn for it, writing nothing", async () => {
+        const { engine, store, storage } = newEngine();
+        await engine.recordOpeningNonces(CHANNEL_INDEX, TEMPORARY_ID, OPENING, MINTED);
+        storage.ops.length = 0;
+        await expect(engine.recordOpeningNonces(CHANNEL_INDEX, TEMPORARY_ID, OPENING, OTHER_MINTED)).resolves.toEqual(MINTED);
+        expect(storage.ops.filter((operation) => operation.startsWith("set"))).toEqual([]);
+        await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({ nonces: MINTED });
+    });
+
+    it("hands back the opening's nonces alone, bound or not, never those an answer published", async () => {
+        const { engine } = await registeredEngine();
+        const request = commitmentRequest("ckb, no tlcs, for remote");
+        await engine.checkAndClaim(KEYS, request);
+        const opening = poolAfter(request).filter(({ publishedWith }) => publishedWith === null);
+        expect(opening).toHaveLength(openingPool().length);
+        await expect(engine.recordOpeningNonces(CHANNEL_INDEX, TEMPORARY_ID, OPENING, MINTED)).resolves.toEqual(opening);
+    });
+
+    it("adds the nonces to a record the host registered before publishing any", async () => {
+        const { engine, store } = newEngine();
+        await engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
+        await expect(engine.recordOpeningNonces(CHANNEL_INDEX, TEMPORARY_ID, OPENING, MINTED)).resolves.toEqual(MINTED);
+        await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({ channelId: CHANNEL_ID, nonces: MINTED });
+        await expect(engine.requireChannelIndex(TEMPORARY_ID)).resolves.toBe(CHANNEL_INDEX);
+    });
+
+    it("refuses a temporary id that names another index, writing nothing", async () => {
+        const { engine, storage } = newEngine();
+        await engine.recordOpeningNonces(CHANNEL_INDEX, TEMPORARY_ID, OPENING, MINTED);
+        const stored = new Map(storage.map);
+        const error = await registrationErrorOf(engine.recordOpeningNonces(CHANNEL_INDEX + 1, TEMPORARY_ID, OPENING, OTHER_MINTED));
+        expect(error).toMatchObject({
+            message: `channel ${TEMPORARY_ID} is already registered under a different channel index`,
+            channelId: TEMPORARY_ID,
+            channelIndex: CHANNEL_INDEX + 1,
+        });
+        expect(storage.map).toEqual(stored);
+    });
+
+    it.each([
+        ["another funded amount", { fundedShannons: "72000000001", localCloseScript: CLOSE_SCRIPT }],
+        ["another close script", { fundedShannons: FUNDED, localCloseScript: { ...CLOSE_SCRIPT, args: new Uint8Array(20) } }],
+    ])("refuses an index registered with %s, writing nothing", async (_, opening) => {
+        const { engine, storage } = newEngine();
+        await engine.recordOpeningNonces(CHANNEL_INDEX, TEMPORARY_ID, OPENING, MINTED);
+        const stored = new Map(storage.map);
+        const error = await registrationErrorOf(engine.recordOpeningNonces(CHANNEL_INDEX, TEMPORARY_ID, opening, OTHER_MINTED));
+        expect(error).toMatchObject({
+            message: `channel index ${CHANNEL_INDEX} is already registered with another funded amount or close script`,
+            channelId: TEMPORARY_ID,
+            channelIndex: CHANNEL_INDEX,
+        });
+        expect(storage.map).toEqual(stored);
+    });
+
+    it("refuses opening nonces the pool already holds, writing nothing", async () => {
+        const { engine, store, storage } = newEngine();
+        await engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
+        // Two answers' nonces, each bound since: a pool with no opening nonce to hand back.
+        const nonces = [
+            { ...poolNonce("commitment", 4), boundContent: "c1".repeat(32), publishedWith: "c2".repeat(32) },
+            { ...poolNonce("commitment", 5), boundContent: "c2".repeat(32), publishedWith: "c1".repeat(32) },
+        ];
+        await store.updateChannelRecord(CHANNEL_INDEX, (current) => ({ ...(current as ChannelPolicyRecord), nonces }));
+        const stored = new Map(storage.map);
+        await expect(engine.recordOpeningNonces(CHANNEL_INDEX, TEMPORARY_ID, OPENING, [poolNonce("commitment", 5)])).rejects.toThrow(
+            new TypeError("the pool with the nonces drawn repeats a nonce or a seed"),
+        );
+        expect(storage.map).toEqual(stored);
+    });
+
+    const NONCE = poolNonce("commitment", 0);
+    it.each<[string, unknown, Error]>([
+        ["a list that is not an array", { ...NONCE }, new TypeError("minted must be an array")],
+        ["an empty list", [], new TypeError("minted must hold at least one nonce")],
+        ["a nonce that is not an object", ["02"], new TypeError("minted[0] must be an object")],
+        [
+            "a public nonce of 65 bytes",
+            [{ ...NONCE, publicNonce: NONCE.publicNonce.slice(2) }],
+            new TypeError("minted[0].publicNonce must be 66 bytes of lowercase hex"),
+        ],
+        [
+            "an uppercase public nonce",
+            [{ ...NONCE, publicNonce: `02${"AB".repeat(65)}` }],
+            new TypeError("minted[0].publicNonce must be 66 bytes of lowercase hex"),
+        ],
+        [
+            "a seed of 31 bytes",
+            [{ ...NONCE, seed: NONCE.seed.slice(2) }],
+            new TypeError("minted[0].seed must be 32 bytes of lowercase hex"),
+        ],
+        ["no seed", [{ ...NONCE, seed: undefined }], new TypeError("minted[0].seed must be 32 bytes of lowercase hex")],
+        [
+            "a nonce bound to a content",
+            [{ ...NONCE, boundContent: "c1".repeat(32) }],
+            new TypeError("minted[0].boundContent must be null: a fresh nonce signs nothing yet"),
+        ],
+        [
+            "a nonce with no binding stated",
+            [{ ...NONCE, boundContent: undefined }],
+            new TypeError("minted[0].boundContent must be null: a fresh nonce signs nothing yet"),
+        ],
+        [
+            "a nonce published with an answer",
+            [MINTED[0], { ...NONCE, publicNonce: MINTED[1]?.publicNonce, seed: "77".repeat(32), publishedWith: "c1".repeat(32) }],
+            new TypeError("minted[1].publishedWith must be null"),
+        ],
+        [
+            "two nonces under one public nonce",
+            [NONCE, { ...MINTED[1], publicNonce: NONCE.publicNonce }],
+            new TypeError("minted repeats a nonce or a seed"),
+        ],
+        ["two nonces from one seed", [NONCE, { ...MINTED[1], seed: NONCE.seed }], new TypeError("minted repeats a nonce or a seed")],
+    ])("refuses %s, writing nothing", async (_, minted, error) => {
+        const { engine, storage } = newEngine();
+        await expect(engine.recordOpeningNonces(CHANNEL_INDEX, TEMPORARY_ID, OPENING, minted as ChannelNonceRecord[])).rejects.toThrow(
+            error,
+        );
+        expect(storage.map.size).toBe(0);
+    });
+
+    it.each<[string, number, string, unknown, Error]>([
+        [
+            "a negative channel index",
+            -1,
+            TEMPORARY_ID,
+            OPENING,
+            new RangeError("channelIndex must be an integer between 0 and 9007199254740991, got -1"),
+        ],
+        ["an empty temporary id", CHANNEL_INDEX, "", OPENING, new TypeError("temporaryChannelId must be a non-empty string")],
+        ["an opening that is no object", CHANNEL_INDEX, TEMPORARY_ID, null, new TypeError("opening must be an object")],
+        [
+            "a funded amount below the reserve",
+            CHANNEL_INDEX,
+            TEMPORARY_ID,
+            { ...OPENING, fundedShannons: "9999999999" },
+            new RangeError("fundedShannons 9999999999 is below the 10000000000 the device's reserve takes over that close script"),
+        ],
+    ])("refuses %s, writing nothing", async (_, channelIndex, temporaryChannelId, opening, error) => {
+        const { engine, storage } = newEngine();
+        await expect(engine.recordOpeningNonces(channelIndex, temporaryChannelId, opening as never, MINTED)).rejects.toThrow(error);
+        expect(storage.map.size).toBe(0);
+    });
+
+    // Never stored, so no nonce may reach the material.
+    it("hands back no nonce when the storage fails to write the record", async () => {
+        const failing: IAsyncSignerStorage = {
+            get: () => Promise.resolve(null),
+            set: () => Promise.reject(new Error("storage unavailable")),
+        };
+        const engine = new PolicyEngine(new SignerStore(failing));
+        await expect(engine.recordOpeningNonces(CHANNEL_INDEX, TEMPORARY_ID, OPENING, MINTED)).rejects.toThrow(
+            new Error("storage unavailable"),
+        );
+    });
+});
+
 describe("pinFundingCell", () => {
     const FUNDING_OUT_POINT = { txHash: hexToBytes(FUNDING_TX_HASH), index: 0 };
 
     it("pins the funding cell the host signed, which the opening commitment then has to state", async () => {
         const { engine, store } = await registeredEngine();
-        await engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96700000000");
+        await engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96800000000");
         await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toEqual(
             expect.objectContaining({
-                pins: { ...TERMS_PINNED_PINS, fundingOutPoint: `${FUNDING_TX_HASH}:0`, fundingCapacityShannons: "96700000000" },
+                pins: { ...TERMS_PINNED_PINS, fundingOutPoint: `${FUNDING_TX_HASH}:0`, fundingCapacityShannons: "96800000000" },
             }),
         );
         await openChannel(engine);
@@ -678,19 +996,19 @@ describe("pinFundingCell", () => {
         [
             "another out point",
             { txHash: FUNDING_OUT_POINT.txHash, index: 1 },
-            "96700000000",
+            "96800000000",
             "fundingOutPoint",
             `${FUNDING_TX_HASH}:0`,
             `${FUNDING_TX_HASH}:1`,
         ],
-        ["another capacity", FUNDING_OUT_POINT, "96700000001", "fundingCapacityShannons", "96700000000", "96700000001"],
+        ["another capacity", FUNDING_OUT_POINT, "96800000001", "fundingCapacityShannons", "96800000000", "96800000001"],
     ])("refuses an opening commitment on %s than the host signed", async (_, outPoint, capacity, field, stated, pinned) => {
         const { engine, store } = await registeredEngine();
         await engine.pinFundingCell(CHANNEL_ID, outPoint, capacity);
         const refusal = await refusalOf(openChannel(engine));
         expect(refusal.code).toBe("policy_refusal");
         expect(refusal.message).toBe(`the request states ${field} ${stated}, but the channel pinned ${pinned}`);
-        await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({ signedSessions: {} });
+        await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({ nonces: openingPool(), commitmentHashes: {} });
     });
 
     it("pins a capacity of u64's maximum, the most a cell holds", async () => {
@@ -704,12 +1022,12 @@ describe("pinFundingCell", () => {
     it("writes nothing when the same cell is pinned again, under either name", async () => {
         const { engine, storage } = await registeredEngine();
         await engine.registerChannel("temporary-id", CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
-        await engine.pinFundingCell("temporary-id", FUNDING_OUT_POINT, "96700000000");
+        await engine.pinFundingCell("temporary-id", FUNDING_OUT_POINT, "96800000000");
         storage.ops.length = 0;
-        await engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96700000000");
+        await engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96800000000");
         await openChannel(engine);
         storage.ops.length = 0;
-        await engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96700000000");
+        await engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96800000000");
         expect(storage.ops.filter((operation) => operation.startsWith("set"))).toEqual([]);
     });
 
@@ -717,10 +1035,10 @@ describe("pinFundingCell", () => {
         [
             "another out point",
             { ...FUNDING_OUT_POINT, index: 1 },
-            "96700000000",
+            "96800000000",
             { field: "fundingOutPoint", pinned: `${FUNDING_TX_HASH}:0`, stated: `${FUNDING_TX_HASH}:1` },
         ],
-        ["another capacity", FUNDING_OUT_POINT, "1", { field: "fundingCapacityShannons", pinned: "96700000000", stated: "1" }],
+        ["another capacity", FUNDING_OUT_POINT, "1", { field: "fundingCapacityShannons", pinned: "96800000000", stated: "1" }],
     ])("throws a ChannelPinError on %s once the node pinned the cell, naming both values", async (_, outPoint, capacity, conflict) => {
         const { engine, storage } = await openedEngine();
         const stored = new Map(storage.map);
@@ -736,16 +1054,16 @@ describe("pinFundingCell", () => {
 
     it("throws a ChannelPinError on another cell than an earlier host pin", async () => {
         const { engine, storage } = await registeredEngine();
-        await engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96700000000");
+        await engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96800000000");
         const stored = new Map(storage.map);
-        await expect(engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96700000001")).rejects.toThrow(ChannelPinError);
+        await expect(engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96800000001")).rejects.toThrow(ChannelPinError);
         expect(storage.map).toEqual(stored);
     });
 
     it("throws when the channel's name resolves to an index holding no record", async () => {
         const { engine, store } = newEngine();
         await store.claimChannelAlias(CHANNEL_ID, CHANNEL_INDEX);
-        await expect(engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96700000000")).rejects.toThrow(
+        await expect(engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96800000000")).rejects.toThrow(
             new TypeError(`channel ${CHANNEL_ID} resolves to channel index ${CHANNEL_INDEX}, which holds no record`),
         );
     });
@@ -753,14 +1071,14 @@ describe("pinFundingCell", () => {
     // Hosts register before pinning, so this is a host bug.
     it("throws on a channel this device never registered", async () => {
         const { engine } = newEngine();
-        await expect(engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96700000000")).rejects.toThrow(
+        await expect(engine.pinFundingCell(CHANNEL_ID, FUNDING_OUT_POINT, "96800000000")).rejects.toThrow(
             new TypeError(`channel ${CHANNEL_ID} is not registered on this device`),
         );
     });
 
     it("rejects an empty channel id", async () => {
         const { engine } = newEngine();
-        await expect(engine.pinFundingCell("", FUNDING_OUT_POINT, "96700000000")).rejects.toThrow(
+        await expect(engine.pinFundingCell("", FUNDING_OUT_POINT, "96800000000")).rejects.toThrow(
             new TypeError("channelId must be a non-empty string"),
         );
     });
@@ -770,19 +1088,19 @@ describe("pinFundingCell", () => {
         [
             "a tx hash of 31 bytes",
             { txHash: new Uint8Array(31), index: 0 },
-            "96700000000",
+            "96800000000",
             new TypeError("fundingOutPoint.txHash must be 32 bytes, got 31"),
         ],
         [
             "a negative index",
             { txHash: FUNDING_OUT_POINT.txHash, index: -1 },
-            "96700000000",
+            "96800000000",
             new RangeError("fundingOutPoint.index must be an integer between 0 and 4294967295, got -1"),
         ],
         [
             "an index above u32",
             { txHash: FUNDING_OUT_POINT.txHash, index: 2 ** 32 },
-            "96700000000",
+            "96800000000",
             new RangeError("fundingOutPoint.index must be an integer between 0 and 4294967295, got 4294967296"),
         ],
         ["a capacity in hex", FUNDING_OUT_POINT, "0x1", new TypeError("capacityShannons must be an amount in decimal shannons")],
@@ -792,7 +1110,7 @@ describe("pinFundingCell", () => {
             "18446744073709551616",
             new RangeError("capacityShannons must be at most 18446744073709551615, the most a CKB cell's capacity holds"),
         ],
-        ["a null out point", null as unknown as OutPoint, "96700000000", new TypeError("fundingOutPoint must be an object")],
+        ["a null out point", null as unknown as OutPoint, "96800000000", new TypeError("fundingOutPoint must be an object")],
     ])("rejects %s, writing nothing", async (_, outPoint, capacity, error) => {
         const { engine, storage } = await registeredEngine();
         const stored = new Map(storage.map);
@@ -810,7 +1128,7 @@ describe("pinFundingCell", () => {
                 async get(key: string): Promise<string | null> {
                     // While the commitment reads the record it decides on.
                     if (armed && key === recordKey && pin === null) {
-                        pin = engine.pinFundingCell(CHANNEL_ID, { ...FUNDING_OUT_POINT, index: 1 }, "96700000000");
+                        pin = engine.pinFundingCell(CHANNEL_ID, { ...FUNDING_OUT_POINT, index: 1 }, "96800000000");
                         pin.catch(() => undefined);
                         await new Promise((resolve) => setTimeout(resolve, 0));
                     }
@@ -822,7 +1140,7 @@ describe("pinFundingCell", () => {
                 },
             }),
         );
-        await engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
+        await publishChannel(engine, THIS_CHANNEL, CHANNEL_INDEX, TEMPORARY_ID);
         await engine.pinChannelTerms(CHANNEL_ID, TERMS);
         armed = true;
 
@@ -839,7 +1157,7 @@ describe("pinFundingCell", () => {
 describe("pinChannelTerms", () => {
     async function bare(storage: Storage = new InMemorySignerStorage()) {
         const context = newEngine(storage);
-        await context.engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
+        await publishChannel(context.engine, THIS_CHANNEL, CHANNEL_INDEX, TEMPORARY_ID);
         return context;
     }
 
@@ -1232,7 +1550,7 @@ describe("pinChannelTerms", () => {
         async (_, override, field, stated, pinned) => {
             const { engine, storage } = await registeredEngine();
             const stored = new Map(storage.map);
-            const request = signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), ...override } }, 11);
+            const request = signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), ...override } });
             const refusal = await refusalOf(engine.checkAndClaim(KEYS, request));
             expect(refusal).toMatchObject({
                 code: "policy_refusal",
@@ -1393,21 +1711,42 @@ describe("recordRevocation", () => {
 
     // A caller bug: evidence of a revocation this device never signed would be no evidence.
     it.each([
-        ["the slot above was never served", 3],
-        ["only the slot of the version itself was served", 5],
+        ["its lane never reached the version's revocation", 5],
+        ["its lane stopped two below the version's revocation", 6],
     ])("throws when %s, writing nothing", async (_, version) => {
         const { engine, store, storage } = await registeredEngine();
         await engine.checkAndClaim(KEYS, await holdingReplacement(store, receivedRevocation(5)));
         const stored = new Map(storage.map);
         await expect(engine.recordRevocation(CHANNEL_ID, { version, signature: SIGNATURE })).rejects.toThrow(
-            new TypeError(`channel ${CHANNEL_ID} never signed the revocation of version ${version}, at slot REVOKE:${version + 1}`),
+            new TypeError(
+                `channel ${CHANNEL_ID} never signed the revocation of version ${version}, at Revocation@${version + 1} for the peer's commitment`,
+            ),
         );
         expect(storage.map).toEqual(stored);
+    });
+
+    it("throws when only the device's own revocation reached the version's, writing nothing", async () => {
+        const { engine, store, storage } = await registeredEngine();
+        await engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(5)));
+        const stored = new Map(storage.map);
+        await expect(engine.recordRevocation(CHANNEL_ID, { version: 4, signature: SIGNATURE })).rejects.toThrow(
+            new TypeError(`channel ${CHANNEL_ID} never signed the revocation of version 4, at Revocation@5 for the peer's commitment`),
+        );
+        expect(storage.map).toEqual(stored);
+    });
+
+    // The peer's lane rises one version at a time, each remote commitment waiting on it: a version below its last was signed.
+    it("records a version below the last its lane signed", async () => {
+        const { engine, store } = await registeredEngine();
+        await engine.checkAndClaim(KEYS, await holdingReplacement(store, receivedRevocation(5)));
+        await engine.recordRevocation(CHANNEL_ID, { version: 3, signature: SIGNATURE });
+        await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({ revocations: [{ version: 3 }] });
     });
 
     it("records the highest version whose revocation slot the chain holds", async () => {
         const { engine, store } = await registeredEngine();
         const top = 2 ** 48 - 1;
+        await publishNonce(store, poolNonce("revocation", top));
         await engine.checkAndClaim(KEYS, await holdingReplacement(store, receivedRevocation(top)));
         await engine.recordRevocation(CHANNEL_ID, { version: top - 1, signature: SIGNATURE });
         await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({ revocations: [{ version: top - 1 }] });
@@ -1485,7 +1824,7 @@ describe("requireChannelIndex", () => {
 describe("readChannelPins", () => {
     it("reads the pins of the registration, then the host's terms, then what the first message stated", async () => {
         const { engine } = newEngine();
-        await engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
+        await publishChannel(engine, THIS_CHANNEL, CHANNEL_INDEX, TEMPORARY_ID);
         await expect(engine.readChannelPins(CHANNEL_ID)).resolves.toEqual(REGISTERED_PINS);
         await engine.pinChannelTerms(CHANNEL_ID, TERMS);
         await expect(engine.readChannelPins(CHANNEL_ID)).resolves.toEqual(TERMS_PINNED_PINS);
@@ -1503,7 +1842,7 @@ describe("readChannelPins", () => {
     it("hands out a copy, which the caller's writes do not reach", async () => {
         const { engine } = await registeredEngine();
         const pins = await engine.readChannelPins(CHANNEL_ID);
-        pins.localReservedCkbShannons.legacy = "0";
+        pins.localReservedCkbShannons = "0";
         pins.commitmentFeeRate = "1";
         await expect(engine.readChannelPins(CHANNEL_ID)).resolves.toEqual(TERMS_PINNED_PINS);
     });
@@ -1689,6 +2028,21 @@ describe("debit intents", () => {
         await expect(store.getDebitIntent(RECEIVED_HASH.slice(0, 40))).resolves.toBeNull();
     });
 
+    // Each record reads the other inside the balance lane, so one hash never holds both.
+    it("lets the first of an intent and a hold invoice recorded concurrently under one hash through", async () => {
+        const { engine, store } = newEngine();
+        const outcomes = await Promise.allSettled([
+            engine.recordDebitIntent(RECEIVED_HASH, RECEIVED_AMOUNT),
+            engine.recordHoldInvoice(RECEIVED_HASH, RECEIVED_AMOUNT, "sha256", INVOICE_INDEX),
+        ]);
+        expect(outcomes[0]).toEqual({ status: "fulfilled", value: undefined });
+        expect(outcomes[1]).toMatchObject({
+            status: "rejected",
+            reason: { message: `${RECEIVED_HASH} is the hash of a payment this device has authorised` },
+        });
+        await expect(store.getHoldInvoiceRecord(RECEIVED_HASH.slice(0, 40))).resolves.toBeNull();
+    });
+
     it("refuses to close an intent that was never recorded", async () => {
         const { engine } = newEngine();
         await expect(engine.closeDebitIntent(OFFERED_HASH)).rejects.toThrow(
@@ -1711,13 +2065,13 @@ describe("debit intents", () => {
     });
 
     it.each([
-        ["a hash of 31 bytes", OFFERED_HASH.slice(2), OFFERED_AMOUNT],
-        ["an uppercase hash", OFFERED_HASH.toUpperCase(), OFFERED_AMOUNT],
-        ["a maximum in hex", OFFERED_HASH, "0x10"],
-        ["a negative maximum", OFFERED_HASH, "-1"],
-    ])("rejects %s", async (_, hash, max) => {
+        ["a hash of 31 bytes", OFFERED_HASH.slice(2), OFFERED_AMOUNT, "paymentHashHex must be 32 bytes of lowercase hex"],
+        ["an uppercase hash", OFFERED_HASH.toUpperCase(), OFFERED_AMOUNT, "paymentHashHex must be 32 bytes of lowercase hex"],
+        ["a maximum in hex", OFFERED_HASH, "0x10", "maxShannons must be an amount in decimal shannons"],
+        ["a negative maximum", OFFERED_HASH, "-1", "maxShannons must be an amount in decimal shannons"],
+    ])("rejects %s, writing nothing", async (_, hash, max, message) => {
         const { engine, storage } = newEngine();
-        await expect(engine.recordDebitIntent(hash, max)).rejects.toThrow(TypeError);
+        await expect(engine.recordDebitIntent(hash, max)).rejects.toThrow(new TypeError(message));
         expect(storage.map.size).toBe(0);
     });
 
@@ -1730,7 +2084,9 @@ describe("debit intents", () => {
 
     it("rejects closing under a hash of the wrong shape", async () => {
         const { engine } = newEngine();
-        await expect(engine.closeDebitIntent(OFFERED_HASH.slice(2))).rejects.toThrow(TypeError);
+        await expect(engine.closeDebitIntent(OFFERED_HASH.slice(2))).rejects.toThrow(
+            new TypeError("paymentHashHex must be 32 bytes of lowercase hex"),
+        );
     });
 
     describe("readDebitIntent", () => {
@@ -1969,10 +2325,38 @@ describe("hold invoices", () => {
             expect(error).toBeInstanceOf(HoldInvoiceError);
             expect(error).toMatchObject({
                 code: "not_held",
-                message: `the channels hold 0 shannons under ${RECEIVED_HASH}, each at its view holding less, short of the invoice's ${RECEIVED_AMOUNT}`,
+                message: `the channels hold 0 shannons under ${RECEIVED_HASH}, each at its commitment holding least, short of the invoice's ${RECEIVED_AMOUNT}`,
             });
             expect(storage.map).toEqual(stored);
             await expect(store.getHoldInvoiceRecord(RECEIVED_HASH.slice(0, 40))).resolves.toMatchObject({ released: false });
+        });
+
+        it("refuses an invoice the peer's commitment before the last does not hold until the peer revokes it", async () => {
+            const { engine, store, storage } = await openedEngine();
+            await engine.recordHoldInvoice(RECEIVED_HASH, RECEIVED_AMOUNT, "sha256", INVOICE_INDEX);
+            for (const [forRemote, commitmentNumber] of [
+                [true, 11],
+                [false, 12],
+            ] as const) {
+                await engine.checkAndClaim(
+                    KEYS,
+                    customCommitmentRequest({
+                        forRemote,
+                        commitmentNumber,
+                        settlementLocalShannons: OPENING_SETTLEMENT,
+                        tlcIds: [RECEIVED_TLC_ID],
+                    }),
+                );
+            }
+            const stored = new Map(storage.map);
+            await expect(engine.markHoldInvoiceReleased(RECEIVED_HASH, RELEASE_TIMING)).rejects.toMatchObject({
+                code: "not_held",
+                message: `the channels hold 0 shannons under ${RECEIVED_HASH}, each at its commitment holding least, short of the invoice's ${RECEIVED_AMOUNT}`,
+            });
+            expect(storage.map).toEqual(stored);
+            await peerRevokes(engine, 11);
+            await engine.markHoldInvoiceReleased(RECEIVED_HASH, RELEASE_TIMING);
+            await expect(store.getHoldInvoiceRecord(RECEIVED_HASH.slice(0, 40))).resolves.toMatchObject({ released: true });
         });
 
         it.each([true, false])("refuses an invoice one view holds alone (for remote: %s)", async (forRemote) => {
@@ -2008,7 +2392,7 @@ describe("hold invoices", () => {
             await holdReceived(engine);
             await expect(engine.markHoldInvoiceReleased(RECEIVED_HASH, RELEASE_TIMING)).rejects.toMatchObject({
                 code: "not_held",
-                message: `the channels hold ${RECEIVED_AMOUNT} shannons under ${RECEIVED_HASH}, each at its view holding less, short of the invoice's 2250000001`,
+                message: `the channels hold ${RECEIVED_AMOUNT} shannons under ${RECEIVED_HASH}, each at its commitment holding least, short of the invoice's 2250000001`,
             });
         });
 
@@ -2362,14 +2746,18 @@ describe("hold invoices", () => {
             await engine.recordHoldInvoice(RECEIVED_HASH, RECEIVED_AMOUNT, "sha256", INVOICE_INDEX);
             await holdReceived(engine);
             let crossing: Promise<unknown> | undefined;
-            await engine.markHoldInvoiceReleased(RECEIVED_HASH, {
-                ...RELEASE_TIMING,
-                now: () => {
-                    crossing = rejection(engine.markHoldInvoiceCancelled(RECEIVED_HASH));
-                    return RELEASE_TIMING.now();
-                },
-            });
+            // Settled into a value, so a refused release still leaves the cancel awaited below.
+            const released = await engine
+                .markHoldInvoiceReleased(RECEIVED_HASH, {
+                    ...RELEASE_TIMING,
+                    now: () => {
+                        crossing = rejection(engine.markHoldInvoiceCancelled(RECEIVED_HASH));
+                        return RELEASE_TIMING.now();
+                    },
+                })
+                .catch((error: unknown) => error);
             expect(await crossing).toMatchObject({ code: "released" });
+            expect(released).toBeUndefined();
             const record = await store.getHoldInvoiceRecord(RECEIVED_HASH.slice(0, 40));
             expect(record).toMatchObject({ released: true });
             expect(record).not.toHaveProperty("cancelled");
@@ -2385,8 +2773,10 @@ describe("hold invoices", () => {
                 crossing = rejection(engine.markHoldInvoiceReleased(RECEIVED_HASH, RELEASE_TIMING));
                 return read(key);
             });
-            await engine.markHoldInvoiceCancelled(RECEIVED_HASH);
+            // Settled into a value, so a refused cancel still leaves the release awaited below.
+            const cancelled = await engine.markHoldInvoiceCancelled(RECEIVED_HASH).catch((error: unknown) => error);
             expect(await crossing).toMatchObject({ code: "cancelled" });
+            expect(cancelled).toBeUndefined();
             await expect(store.getHoldInvoiceRecord(RECEIVED_HASH.slice(0, 40))).resolves.toMatchObject({
                 released: false,
                 cancelled: true,
@@ -2461,15 +2851,14 @@ describe("hold invoices", () => {
             await engine.recordHoldInvoice(RECEIVED_HASH, RECEIVED_AMOUNT, "sha256", INVOICE_INDEX);
             await holdReceived(engine, OTHER_CHANNEL);
             await holdReceived(engine);
-            await peerRevokes(engine, 11);
-            // The peer's commitment drops the failed TLC first, on slot 13: the device's own took 12.
+            // The peer's commitment drops the failed TLC first, under another pool nonce than the device's own 12.
             const dropped = customCommitmentRequest({
                 forRemote: true,
                 commitmentNumber: 12,
                 settlementLocalShannons: OPENING_SETTLEMENT,
                 tlcIds: [],
             });
-            await engine.checkAndClaim(KEYS, signedRequest(dropped.operation, 13));
+            await engine.checkAndClaim(KEYS, signedRequest(dropped.operation, THIS_CHANNEL, 1));
             await engine.checkAndClaim(
                 KEYS,
                 customCommitmentRequest({
@@ -2480,12 +2869,11 @@ describe("hold invoices", () => {
                 }),
             );
             await expect(engine.listsHoldInvoiceTlc(RECEIVED_HASH)).resolves.toBe(true);
-            await peerRevokes(engine, 11, OTHER_CHANNEL);
             const otherDropped = customCommitmentRequest(
                 { forRemote: true, commitmentNumber: 12, settlementLocalShannons: OPENING_SETTLEMENT, tlcIds: [] },
                 OTHER_CHANNEL,
             );
-            await engine.checkAndClaim(OTHER_KEYS, signedRequest(otherDropped.operation, 13, OTHER_CHANNEL));
+            await engine.checkAndClaim(OTHER_KEYS, signedRequest(otherDropped.operation, OTHER_CHANNEL, 1));
             await expect(engine.listsHoldInvoiceTlc(RECEIVED_HASH)).resolves.toBe(true);
             await engine.checkAndClaim(
                 OTHER_KEYS,
@@ -2506,14 +2894,13 @@ describe("hold invoices", () => {
             await expect(store.getHoldInvoiceRecord(RECEIVED_HASH.slice(0, 40))).resolves.toMatchObject({
                 channelIndexes: [CHANNEL_INDEX, OTHER_CHANNEL_INDEX],
             });
-            await peerRevokes(engine, 11);
             const dropped = customCommitmentRequest({
                 forRemote: true,
                 commitmentNumber: 12,
                 settlementLocalShannons: OPENING_SETTLEMENT,
                 tlcIds: [],
             });
-            await engine.checkAndClaim(KEYS, signedRequest(dropped.operation, 13));
+            await engine.checkAndClaim(KEYS, signedRequest(dropped.operation, THIS_CHANNEL, 1));
             await engine.checkAndClaim(
                 KEYS,
                 customCommitmentRequest({
@@ -2564,6 +2951,8 @@ describe("hold invoices", () => {
 describe("checkAndClaim", () => {
     async function registered(storage: Storage = new InMemorySignerStorage(), funded = FUNDED, terms = TERMS) {
         const context = newEngine(storage);
+        const opening = { fundedShannons: funded, localCloseScript: CLOSE_SCRIPT };
+        await context.engine.recordOpeningNonces(CHANNEL_INDEX, TEMPORARY_ID, opening, openingPool());
         await context.engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, funded, CLOSE_SCRIPT);
         await context.engine.pinChannelTerms(CHANNEL_ID, terms);
         return context;
@@ -2576,22 +2965,17 @@ describe("checkAndClaim", () => {
     }
 
     describe("the served path", () => {
-        it("claims the commitment slot, records the session, and keeps the hash of the tx signed in its view", async () => {
+        it("binds the nonce to the request's content, publishes the answer's nonces, and keeps the tx signed in its view", async () => {
             const { engine, store } = await registered();
             const kase = caseOf(digest.commitment_cases, "ckb, no tlcs, for remote");
             const request = commitmentRequest("ckb, no tlcs, for remote");
 
-            await expect(engine.checkAndClaim(KEYS, request)).resolves.toEqual({
-                status: "fresh",
-                context: "COMMITMENT",
-                commitmentNumber: 0,
-            });
+            await expect(engine.checkAndClaim(KEYS, request)).resolves.toEqual<PolicyVerdict>(verdictOf(request));
             await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toEqual<ChannelPolicyRecord>({
-                version: 1,
+                version: 2,
                 channelId: CHANNEL_ID,
-                lastSignedCommitmentNumbers: { "COMMITMENT:local": 0 },
-                signedSessions: { "COMMITMENT:0": buildSessionCommitment(request.session) },
-                nonceReuse: {},
+                lastSignedCommitmentNumbers: {},
+                nonces: poolAfter(request),
                 commitmentHashes: {
                     remote: {
                         commitmentNumber: 0,
@@ -2607,7 +2991,7 @@ describe("checkAndClaim", () => {
         });
 
         // The digest is fiber's `compute_tx_message` of the tx it rebuilt, which is the tx the node sent once they match.
-        it.each(["ckb, three tlcs, for local", "ckb, no tlcs, for remote, full payment hash"])(
+        it.each(["ckb, no tlcs, for remote", "ckb, three tlcs, for local"])(
             "keeps as the hash of the %s commitment the message of the tx fiber built",
             (name) => {
                 const kase = caseOf(digest.commitment_cases, name);
@@ -2622,12 +3006,12 @@ describe("checkAndClaim", () => {
             const { engine, store } = await registered(new InMemorySignerStorage(), FUNDED, { ...TERMS, ...delay });
             await engine.checkAndClaim(
                 KEYS,
-                signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), ...delay, commitmentNumber: 10 } }, 10),
+                signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), ...delay, commitmentNumber: 10 } }),
             );
             await recordThreeTlcIntents(engine);
-            const request = commitmentRequest("ckb, three tlcs, for local", { slot: { commitmentNumber: 11, counter: "local" } });
+            const request = commitmentRequest("ckb, three tlcs, for local");
 
-            await expect(engine.checkAndClaim(KEYS, request)).resolves.toMatchObject({ status: "fresh", commitmentNumber: 11 });
+            await expect(engine.checkAndClaim(KEYS, request)).resolves.toMatchObject({ status: "fresh" });
             expect((await store.getChannelRecord(CHANNEL_INDEX))?.commitmentHashes.local).toEqual({
                 commitmentNumber: 12,
                 txHash: kase.digest,
@@ -2636,49 +3020,43 @@ describe("checkAndClaim", () => {
             });
         });
 
-        it("claims the commitment slot for a cooperative close, and keeps no commitment hash", async () => {
+        it("binds a close's nonce at 0, moving no lane and keeping no commitment hash", async () => {
             const { engine, store } = await registered();
-            await expect(engine.checkAndClaim(KEYS, closingRequest("ckb"))).resolves.toEqual({
-                status: "fresh",
-                context: "COMMITMENT",
-                commitmentNumber: SHUTDOWN_NONCE_NUMBER,
-            });
+            const request = closingRequest("ckb");
+            await expect(engine.checkAndClaim(KEYS, request)).resolves.toEqual<PolicyVerdict>(verdictOf(request));
+            // A close carries no next material: its answer publishes no nonce.
             await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
-                lastSignedCommitmentNumbers: { "COMMITMENT:local": SHUTDOWN_NONCE_NUMBER },
+                lastSignedCommitmentNumbers: {},
+                nonces: poolAfter(request),
                 commitmentHashes: {},
             });
+            expect(request.responseNonces).toEqual([]);
         });
 
-        it("claims the revocation slot at the nonce number while the message commits to the previous one", async () => {
+        it("binds a revocation's nonce at the replacement's version, on the lane of the revoked commitment's owner", async () => {
             const { engine, store } = await registered();
             const request = await holdingReplacement(store, revocationRequest("ckb, send side"));
 
-            await expect(engine.checkAndClaim(KEYS, request)).resolves.toEqual({
-                status: "fresh",
-                context: "REVOKE",
-                commitmentNumber: 5,
-            });
+            await expect(engine.checkAndClaim(KEYS, request)).resolves.toEqual<PolicyVerdict>(verdictOf(request));
             // The replacement stays the view's last: a revocation signs no commitment.
             await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
-                lastSignedCommitmentNumbers: { "REVOKE:remote": 5 },
+                lastSignedCommitmentNumbers: { "revocation:local": 5 },
+                nonces: poolAfter(request),
                 commitmentHashes: { local: { commitmentNumber: 5, txHash: REPLACEMENT_TX_HASH } },
             });
         });
 
-        it("claims the fixed announcement slot", async () => {
+        it("binds the announcement's nonce at 0, on its lane", async () => {
             const { engine, store } = await registered();
-
-            await expect(engine.checkAndClaim(KEYS, announcementRequest("ckb"))).resolves.toEqual({
-                status: "fresh",
-                context: "ANNOUNCEMENT",
-                commitmentNumber: 0,
-            });
+            const request = announcementRequest("ckb");
+            await expect(engine.checkAndClaim(KEYS, request)).resolves.toEqual<PolicyVerdict>(verdictOf(request));
             await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
-                lastSignedCommitmentNumbers: { ANNOUNCEMENT: 0 },
+                lastSignedCommitmentNumbers: { announcement: 0 },
+                nonces: poolAfter(request),
             });
         });
 
-        it("keeps counters per lane", async () => {
+        it("keeps one lane per revoked commitment's owner, and none for a commitment", async () => {
             const { engine, store } = await opened();
             await recordThreeTlcIntents(engine);
             await engine.checkAndClaim(KEYS, threeTlcRequest());
@@ -2686,13 +3064,13 @@ describe("checkAndClaim", () => {
             await engine.checkAndClaim(KEYS, await holdingReplacement(store, receivedRevocation(3)));
 
             await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
-                lastSignedCommitmentNumbers: { "COMMITMENT:local": 11, "REVOKE:remote": 5, "REVOKE:local": 3 },
+                lastSignedCommitmentNumbers: { "revocation:local": 5, "revocation:remote": 3 },
             });
         });
     });
 
     describe("the already-signed path", () => {
-        it("answers a byte-identical repeat without moving the record", async () => {
+        it("answers a byte-identical repeat with the answer the first claim stored, writing nothing", async () => {
             const { engine, store, storage } = await opened();
             await recordThreeTlcIntents(engine);
             const request = threeTlcRequest();
@@ -2700,17 +3078,28 @@ describe("checkAndClaim", () => {
             const afterFirst = await store.getChannelRecord(CHANNEL_INDEX);
             storage.ops.length = 0;
 
-            await expect(engine.checkAndClaim(KEYS, threeTlcRequest())).resolves.toEqual({
-                status: "already-signed",
-                context: "COMMITMENT",
-                commitmentNumber: 11,
-            });
+            await expect(engine.checkAndClaim(KEYS, threeTlcRequest())).resolves.toEqual<PolicyVerdict>(
+                verdictOf(request, "already-signed"),
+            );
             await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toEqual(afterFirst);
             expect(storage.ops.filter((operation) => operation.startsWith("set"))).toEqual([]);
         });
 
-        // It leaves at the sign-once check, so the lane and the view's version it would trip never run.
-        it("answers a repeat that its lane and its view's version would otherwise refuse", async () => {
+        // The answer's nonces are drawn before the engine knows the request is a repeat: the second draw is never published.
+        it("hands a repeat the nonces the first claim published, not the ones drawn for it", async () => {
+            const { engine } = await registered();
+            const request = commitmentRequest("ckb, no tlcs, for remote");
+            await engine.checkAndClaim(KEYS, request);
+            const hash = contentHashOf(request);
+            const redrawn = { ...request, responseNonces: [{ ...poolNonce("commitment", 23, 1), publishedWith: hash }] };
+
+            const verdict = await engine.checkAndClaim(KEYS, redrawn);
+            expect(verdict.status).toBe("already-signed");
+            expect(verdict.responseNonces).toEqual(request.responseNonces);
+        });
+
+        // It leaves at the nonce's binding, so the views' versions it would trip never run.
+        it("answers a repeat that its view's version would otherwise refuse", async () => {
             const { engine } = await opened();
             await engine.checkAndClaim(
                 KEYS,
@@ -2725,110 +3114,98 @@ describe("checkAndClaim", () => {
             await expect(engine.checkAndClaim(KEYS, opening)).resolves.toMatchObject({ status: "already-signed" });
         });
 
-        it("answers a repeat of a revocation, whatever the other lane signed since", async () => {
+        it("answers a repeat of a revocation, whatever its lane signed since", async () => {
             const { engine, store } = await registered();
             await engine.checkAndClaim(KEYS, await holdingReplacement(store, revocationRequest("ckb, send side")));
-            await engine.checkAndClaim(KEYS, await holdingReplacement(store, receivedRevocation(9)));
-            await expect(
-                engine.checkAndClaim(KEYS, await holdingReplacement(store, revocationRequest("ckb, send side"))),
-            ).resolves.toMatchObject({
+            await engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(9)));
+            const repeat = await holdingReplacement(store, revocationRequest("ckb, send side"));
+            await expect(engine.checkAndClaim(KEYS, repeat)).resolves.toEqual<PolicyVerdict>(verdictOf(repeat, "already-signed"));
+        });
+
+        it("answers a byte-identical repeat arriving under the channel's other name", async () => {
+            const { engine } = await registered();
+            await engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote", { channelId: TEMPORARY_ID }));
+            await expect(engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote"))).resolves.toMatchObject({
                 status: "already-signed",
-                commitmentNumber: 5,
             });
         });
     });
 
     describe("check 0: the shape of the request", () => {
+        const request = () => commitmentRequest("ckb, no tlcs, for remote");
+        const binding = () => request().binding;
+
         it.each([
             ["an empty channelId", commitmentRequest("ckb, no tlcs, for remote", { channelId: "" })],
+            ["no binding", commitmentRequest("ckb, no tlcs, for remote", { binding: undefined as never })],
             [
-                "a commitment number above the chain",
-                commitmentRequest("ckb, no tlcs, for remote", { slot: { commitmentNumber: 2 ** 48, counter: "local" } }),
+                "a binding naming the channel without its 0x",
+                commitmentRequest("ckb, no tlcs, for remote", { binding: { ...binding(), channelId: CHANNEL_ID.slice(2) } }),
             ],
             [
-                "a fractional commitment number",
-                commitmentRequest("ckb, no tlcs, for remote", { slot: { commitmentNumber: 0.5, counter: "local" } }),
+                "a binding owner off the curve",
+                commitmentRequest("ckb, no tlcs, for remote", { binding: { ...binding(), owner: hexToBytes("03".repeat(33)) } }),
+            ],
+            [
+                "a binding nonce of 65 bytes",
+                commitmentRequest("ckb, no tlcs, for remote", { binding: { ...binding(), publicNonce: binding().publicNonce.slice(1) } }),
             ],
             ["no slot", commitmentRequest("ckb, no tlcs, for remote", { slot: undefined as never })],
             [
-                "a commitment read from the remote counter",
-                commitmentRequest("ckb, no tlcs, for remote", { slot: { commitmentNumber: 0, counter: "remote" } }),
-            ],
-            ["a close read from no counter", closingRequest("ckb", { slot: { commitmentNumber: SHUTDOWN_NONCE_NUMBER, counter: null } })],
-            [
-                "a sent revocation read from the local counter",
-                revocationRequest("ckb, send side", { slot: { commitmentNumber: 5, counter: "local" } }),
+                "a commitment number above the chain",
+                commitmentRequest("ckb, no tlcs, for remote", { slot: { purpose: "commitment", commitmentNumber: 2 ** 48 } }),
             ],
             [
-                "a received revocation read from the remote counter",
-                revocationRequest("udt, receive side", { slot: { commitmentNumber: 10, counter: "remote" } }),
+                "a fractional commitment number",
+                commitmentRequest("ckb, no tlcs, for remote", { slot: { purpose: "commitment", commitmentNumber: 0.5 } }),
             ],
             [
-                "an announcement read from the local counter",
-                announcementRequest("ckb", { slot: { commitmentNumber: 0, counter: "local" } }),
+                "a commitment at a number other than its version",
+                commitmentRequest("ckb, no tlcs, for remote", { slot: { purpose: "commitment", commitmentNumber: 1 } }),
             ],
-            ["an announcement at another slot than 0", announcementRequest("ckb", { slot: { commitmentNumber: 7, counter: null } })],
             [
-                "one public key",
-                commitmentRequest("ckb, no tlcs, for remote", {
-                    session: session(hexToBytes(caseOf(digest.commitment_cases, "ckb, no tlcs, for remote").digest), {
-                        orderedPublicKeys: [LOCAL_FUNDING_PUBKEY],
-                    }),
-                }),
+                "a commitment at the revocation purpose",
+                commitmentRequest("ckb, no tlcs, for remote", { slot: { purpose: "revocation", commitmentNumber: 0 } }),
             ],
+            ["a close at the commitment purpose", closingRequest("ckb", { slot: { purpose: "commitment", commitmentNumber: 0 } })],
+            ["a close at a number other than 0", closingRequest("ckb", { slot: { purpose: "closing", commitmentNumber: 20 } })],
+            [
+                "a revocation at the revoked version",
+                revocationRequest("ckb, send side", { slot: { purpose: "revocation", commitmentNumber: 4 } }),
+            ],
+            [
+                "a revocation at the closing purpose",
+                revocationRequest("ckb, send side", { slot: { purpose: "closing", commitmentNumber: 0 } }),
+            ],
+            [
+                "an announcement at the commitment purpose",
+                announcementRequest("ckb", { slot: { purpose: "commitment", commitmentNumber: 0 } }),
+            ],
+            [
+                "an announcement at another slot than 0",
+                announcementRequest("ckb", { slot: { purpose: "announcement", commitmentNumber: 7 } }),
+            ],
+            ["one public key", withSession(request(), { orderedPublicKeys: [LOCAL_FUNDING_PUBKEY] })],
             [
                 "three public keys",
-                commitmentRequest("ckb, no tlcs, for remote", {
-                    session: session(hexToBytes(caseOf(digest.commitment_cases, "ckb, no tlcs, for remote").digest), {
-                        orderedPublicKeys: [LOCAL_FUNDING_PUBKEY, REMOTE_FUNDING_PUBKEY, OTHER_FUNDING_PUBKEY],
-                    }),
-                }),
+                withSession(request(), { orderedPublicKeys: [LOCAL_FUNDING_PUBKEY, REMOTE_FUNDING_PUBKEY, OTHER_FUNDING_PUBKEY] }),
             ],
-            [
-                "two identical public keys",
-                commitmentRequest("ckb, no tlcs, for remote", {
-                    session: session(hexToBytes(caseOf(digest.commitment_cases, "ckb, no tlcs, for remote").digest), {
-                        orderedPublicKeys: [LOCAL_FUNDING_PUBKEY, LOCAL_FUNDING_PUBKEY],
-                    }),
-                }),
-            ],
+            ["two identical public keys", withSession(request(), { orderedPublicKeys: [LOCAL_FUNDING_PUBKEY, LOCAL_FUNDING_PUBKEY] })],
             [
                 "a key list without the channel funding key",
-                commitmentRequest("ckb, no tlcs, for remote", {
-                    session: session(hexToBytes(caseOf(digest.commitment_cases, "ckb, no tlcs, for remote").digest), {
-                        orderedPublicKeys: [OTHER_FUNDING_PUBKEY, REMOTE_FUNDING_PUBKEY],
-                    }),
-                }),
+                withSession(request(), { orderedPublicKeys: [OTHER_FUNDING_PUBKEY, REMOTE_FUNDING_PUBKEY] }),
             ],
-            [
-                "a 65-byte aggregated nonce",
-                commitmentRequest("ckb, no tlcs, for remote", {
-                    session: session(hexToBytes(caseOf(digest.commitment_cases, "ckb, no tlcs, for remote").digest), {
-                        aggregatedNonce: AGGREGATED_NONCE.slice(1),
-                    }),
-                }),
-            ],
+            ["a 65-byte aggregated nonce", withSession(request(), { aggregatedNonce: AGGREGATED_NONCE.slice(1) })],
             [
                 "a public key off the curve",
-                commitmentRequest("ckb, no tlcs, for remote", {
-                    session: session(hexToBytes(caseOf(digest.commitment_cases, "ckb, no tlcs, for remote").digest), {
-                        orderedPublicKeys: [LOCAL_FUNDING_PUBKEY, hexToBytes("03".repeat(33))],
-                    }),
-                }),
+                withSession(request(), { orderedPublicKeys: [LOCAL_FUNDING_PUBKEY, hexToBytes("03".repeat(33))] }),
             ],
+            ["an aggregated nonce off the curve", withSession(request(), { aggregatedNonce: hexToBytes("03".repeat(66)) })],
+            ["a 31-byte message", withSession(request(), { message: request().session.message.slice(1) })],
+            ["no content", commitmentRequest("ckb, no tlcs, for remote", { content: undefined as never })],
             [
-                "an aggregated nonce off the curve",
-                commitmentRequest("ckb, no tlcs, for remote", {
-                    session: session(hexToBytes(caseOf(digest.commitment_cases, "ckb, no tlcs, for remote").digest), {
-                        aggregatedNonce: hexToBytes("03".repeat(66)),
-                    }),
-                }),
-            ],
-            [
-                "a 31-byte message",
-                commitmentRequest("ckb, no tlcs, for remote", {
-                    session: session(hexToBytes(caseOf(digest.commitment_cases, "ckb, no tlcs, for remote").digest).slice(1)),
-                }),
+                "a content of an unknown kind",
+                commitmentRequest("ckb, no tlcs, for remote", { content: { kind: "fundingTx" } as unknown as ChannelSigningContent }),
             ],
             [
                 "an unknown operation kind",
@@ -2836,15 +3213,61 @@ describe("checkAndClaim", () => {
                     operation: { kind: "settlement", input: {} } as unknown as PolicySignRequest["operation"],
                 }),
             ],
-        ])("refuses a request with %s as malformed", async (_, request) => {
+        ])("refuses a request with %s as malformed", async (_, malformed) => {
             const { engine } = await registered();
-            expect((await refusalOf(engine.checkAndClaim(KEYS, request))).code).toBe("malformed");
+            expect((await refusalOf(engine.checkAndClaim(KEYS, malformed))).code).toBe("malformed");
         });
 
         it("refuses a malformed request for an unregistered channel as malformed", async () => {
             const { engine } = newEngine();
-            const request = commitmentRequest("ckb, no tlcs, for remote", { slot: { commitmentNumber: 0, counter: "remote" } });
-            expect((await refusalOf(engine.checkAndClaim(KEYS, request))).code).toBe("malformed");
+            const malformed = commitmentRequest("ckb, no tlcs, for remote", { slot: { purpose: "closing", commitmentNumber: 0 } });
+            expect((await refusalOf(engine.checkAndClaim(KEYS, malformed))).code).toBe("malformed");
+        });
+
+        // The device draws them: a bad draw is a bug to surface, not a request to refuse.
+        it.each<[string, (request: PolicySignRequest) => unknown, string]>([
+            ["a list that is not an array", () => ({}), "responseNonces must be an array"],
+            [
+                "a nonce bound to a content",
+                (request) => [{ ...request.responseNonces[0], boundContent: "c1".repeat(32) }],
+                "responseNonces[0].boundContent must be null",
+            ],
+            [
+                "a nonce published with no request",
+                (request) => [{ ...request.responseNonces[0], publishedWith: null }],
+                "responseNonces[0].publishedWith must be",
+            ],
+            [
+                "a nonce published with another request",
+                (request) => [{ ...request.responseNonces[0], publishedWith: "c1".repeat(32) }],
+                "responseNonces[0].publishedWith must be",
+            ],
+            [
+                "a nonce of 65 bytes",
+                (request) => [{ ...request.responseNonces[0], publicNonce: "02".repeat(65) }],
+                "responseNonces[0].publicNonce",
+            ],
+            [
+                "two nonces under one seed",
+                (request) => [request.responseNonces[0], { ...request.responseNonces[0], publicNonce: `02${"77".repeat(65)}` }],
+                "responseNonces repeats a nonce or a seed",
+            ],
+            [
+                "a nonce the pool already holds",
+                (request) => [{ ...poolNonce("commitment", 3), publishedWith: request.responseNonces[0]?.publishedWith }],
+                "the pool with the nonces drawn repeats a nonce or a seed",
+            ],
+        ])("throws on answer nonces with %s, writing nothing", async (_, draw, message) => {
+            const { engine, storage } = await registered();
+            const request = commitmentRequest("ckb, no tlcs, for remote");
+            const stored = new Map(storage.map);
+            const error: unknown = await engine
+                .checkAndClaim(KEYS, { ...request, responseNonces: draw(request) as ChannelNonceRecord[] })
+                .catch((caught: unknown) => caught);
+            expect(error).toBeInstanceOf(TypeError);
+            expect(error).not.toBeInstanceOf(PolicyRefusalError);
+            expect((error as Error).message).toContain(message);
+            expect(storage.map).toEqual(stored);
         });
     });
 
@@ -2857,12 +3280,9 @@ describe("checkAndClaim", () => {
         });
 
         it("serves a request under either name of a renamed channel", async () => {
-            const { engine } = newEngine();
-            await engine.registerChannel("temporary-id", CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
-            await engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
-            await engine.pinChannelTerms(CHANNEL_ID, TERMS);
+            const { engine } = await registered();
             await expect(
-                engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote", { channelId: "temporary-id" })),
+                engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote", { channelId: TEMPORARY_ID })),
             ).resolves.toMatchObject({ status: "fresh" });
         });
 
@@ -2880,14 +3300,22 @@ describe("checkAndClaim", () => {
     });
 
     describe("check 2: no blind signing", () => {
-        it("refuses a message that is not the digest of the attached state", async () => {
+        it("refuses a message that is not the blake2b of the plaintext", async () => {
             const { engine } = await registered();
-            const tampered = tamper(hexToBytes(caseOf(digest.commitment_cases, "ckb, no tlcs, for remote").digest));
-            const refusal = await refusalOf(
-                engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote", { session: session(tampered) })),
-            );
+            const request = commitmentRequest("ckb, no tlcs, for remote");
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, withSession(request, { message: tamper(request.session.message) })));
             expect(refusal.code).toBe("malformed");
-            expect(refusal.message).toContain("does not match");
+            expect(refusal.message).toBe("TypeError: the message is not the blake2b of the plaintext the request carries");
+        });
+
+        // The plaintext is the one the message signs, so it must also be the one the attached state rebuilds.
+        it("refuses a plaintext and message of another commitment than the attached state", async () => {
+            const { engine } = await registered();
+            const other = commitmentRequest("ckb, three tlcs, for remote");
+            const request = commitmentRequest("ckb, no tlcs, for remote", { content: other.content, session: other.session });
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, request));
+            expect(refusal.code).toBe("malformed");
+            expect(refusal.message).toBe("the message does not match the attached channel state");
         });
 
         it("refuses state the balances contradict, instead of throwing", async () => {
@@ -2915,9 +3343,8 @@ describe("checkAndClaim", () => {
 
         it("refuses a request rebuilt with another channel's keys", async () => {
             const { engine } = await registered();
-            const kase = caseOf(digest.commitment_cases, "ckb, no tlcs, for remote");
-            const request = commitmentRequest("ckb, no tlcs, for remote", {
-                session: session(hexToBytes(kase.digest), { orderedPublicKeys: [OTHER_FUNDING_PUBKEY, REMOTE_FUNDING_PUBKEY] }),
+            const request = withSession(commitmentRequest("ckb, no tlcs, for remote"), {
+                orderedPublicKeys: [OTHER_FUNDING_PUBKEY, REMOTE_FUNDING_PUBKEY],
             });
             const refusal = await refusalOf(engine.checkAndClaim(OTHER_KEYS, request));
             expect(refusal.code).toBe("malformed");
@@ -2944,122 +3371,173 @@ describe("checkAndClaim", () => {
         });
     });
 
-    describe("check 3: sign-once", () => {
-        it("refuses a different message on a served slot", async () => {
-            const { engine } = await opened();
-            await recordThreeTlcIntents(engine);
-            await engine.checkAndClaim(KEYS, threeTlcRequest());
-            const other = commitmentRequest("udt, two tlcs, for remote");
-            expect((await refusalOf(engine.checkAndClaim(KEYS, other))).code).toBe("policy_refusal");
+    describe("check 3: one content per nonce", () => {
+        it("refuses a nonce the device never published, writing nothing", async () => {
+            const { engine, storage } = await registered();
+            const stored = new Map(storage.map);
+            const unpublished = withNonce(commitmentRequest("ckb, no tlcs, for remote"), poolNonce("commitment", 0, 2));
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, unpublished));
+            expect(refusal.code).toBe("policy_refusal");
+            expect(refusal.message).toBe(
+                `the nonce ${poolNonce("commitment", 0, 2).publicNonce} is not one this device published for the channel`,
+            );
+            expect(storage.map).toEqual(stored);
         });
 
-        // The aggregated nonce enters the challenge: three of these recover the funding key.
-        it("refuses the same message under a different aggregated nonce", async () => {
+        it("refuses a nonce another channel published", async () => {
             const { engine } = await registered();
-            const kase = caseOf(digest.commitment_cases, "ckb, no tlcs, for remote");
-            await engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote"));
-            const replayed = commitmentRequest("ckb, no tlcs, for remote", {
-                session: session(hexToBytes(kase.digest), { aggregatedNonce: OTHER_AGGREGATED_NONCE }),
-            });
-            expect((await refusalOf(engine.checkAndClaim(KEYS, replayed))).code).toBe("policy_refusal");
+            await addOtherChannel(engine);
+            const foreign = withNonce(
+                commitmentRequest("ckb, no tlcs, for remote"),
+                responseNonceOf(
+                    contentHashOf(
+                        customCommitmentRequest(
+                            { forRemote: true, commitmentNumber: 10, settlementLocalShannons: OPENING_SETTLEMENT, tlcIds: [] },
+                            OTHER_CHANNEL,
+                        ),
+                    ),
+                ),
+            );
+            expect((await refusalOf(engine.checkAndClaim(KEYS, foreign))).code).toBe("policy_refusal");
         });
 
-        it("refuses the same message and nonce under a reordered key list", async () => {
+        // One nonce, one content: three under it solve for the funding key.
+        it.each<[string, (request: PolicySignRequest) => PolicySignRequest]>([
+            [
+                "another plaintext",
+                () => commitmentRequest("udt, two tlcs, for remote", { binding: commitmentRequest("ckb, no tlcs, for remote").binding }),
+            ],
+            // The aggregated nonce enters the challenge.
+            ["another aggregated nonce", (request) => withSession(request, { aggregatedNonce: OTHER_AGGREGATED_NONCE })],
+            [
+                "a reordered key list",
+                (request) => withSession(request, { orderedPublicKeys: [REMOTE_FUNDING_PUBKEY, LOCAL_FUNDING_PUBKEY] }),
+            ],
+            ["another binding owner", (request) => finish({ ...request, binding: { ...request.binding, owner: REMOTE_FUNDING_PUBKEY } })],
+        ])("refuses the bound nonce under %s, writing nothing", async (_, change) => {
+            const { engine, storage } = await registered();
+            const request = commitmentRequest("ckb, no tlcs, for remote");
+            await engine.checkAndClaim(KEYS, request);
+            const stored = new Map(storage.map);
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, change(request)));
+            expect(refusal.code).toBe("policy_refusal");
+            expect(refusal.message).toBe(`the nonce ${bytesToHex(request.binding.publicNonce)} already signs another content`);
+            expect(storage.map).toEqual(stored);
+        });
+
+        it("refuses a close under a nonce a commitment bound", async () => {
             const { engine } = await registered();
-            const kase = caseOf(digest.commitment_cases, "ckb, no tlcs, for remote");
-            await engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote"));
-            const reordered = commitmentRequest("ckb, no tlcs, for remote", {
-                session: session(hexToBytes(kase.digest), { orderedPublicKeys: [REMOTE_FUNDING_PUBKEY, LOCAL_FUNDING_PUBKEY] }),
-            });
-            expect((await refusalOf(engine.checkAndClaim(KEYS, reordered))).code).toBe("policy_refusal");
-        });
-
-        it("refuses a cooperative close on a slot a commitment already served", async () => {
-            const { engine } = await opened();
-            await recordThreeTlcIntents(engine);
-            await engine.checkAndClaim(KEYS, threeTlcRequest());
-            const close = closingRequest("ckb", { slot: { commitmentNumber: 11, counter: "local" } });
+            const commitment = commitmentRequest("ckb, no tlcs, for remote");
+            await engine.checkAndClaim(KEYS, commitment);
+            const close = closingRequest("ckb", { binding: commitment.binding });
             expect((await refusalOf(engine.checkAndClaim(KEYS, close))).code).toBe("policy_refusal");
         });
 
-        it("refuses a commitment on a slot a cooperative close already served", async () => {
+        it("refuses a rebinding arriving under the channel's other name", async () => {
             const { engine } = await registered();
-            await engine.checkAndClaim(KEYS, closingRequest("ckb", { slot: { commitmentNumber: 11, counter: "local" } }));
-            const commitment = threeTlcRequest();
-            expect((await refusalOf(engine.checkAndClaim(KEYS, commitment))).code).toBe("policy_refusal");
-        });
-
-        // The reason the record is keyed by the channel index: two names must never mean two slot registries.
-        it("refuses a slot the channel's other name already served", async () => {
-            const { engine } = newEngine();
-            await engine.registerChannel("temporary-id", CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
-            await engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
-            await engine.pinChannelTerms(CHANNEL_ID, TERMS);
-            const kase = caseOf(digest.commitment_cases, "ckb, no tlcs, for remote");
-            await engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote", { channelId: "temporary-id" }));
-
-            const renamed = commitmentRequest("ckb, no tlcs, for remote", {
-                session: session(hexToBytes(kase.digest), { aggregatedNonce: OTHER_AGGREGATED_NONCE }),
-            });
+            const request = commitmentRequest("ckb, no tlcs, for remote", { channelId: TEMPORARY_ID });
+            await engine.checkAndClaim(KEYS, request);
+            const renamed = withSession(commitmentRequest("ckb, no tlcs, for remote"), { aggregatedNonce: OTHER_AGGREGATED_NONCE });
             expect((await refusalOf(engine.checkAndClaim(KEYS, renamed))).code).toBe("policy_refusal");
         });
 
-        it("answers a byte-identical repeat arriving under the channel's other name", async () => {
-            const { engine } = newEngine();
-            await engine.registerChannel("temporary-id", CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
-            await engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
-            await engine.pinChannelTerms(CHANNEL_ID, TERMS);
-            await engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote", { channelId: "temporary-id" }));
-
-            await expect(engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote"))).resolves.toMatchObject({
-                status: "already-signed",
+        it("signs once under a nonce an answer published", async () => {
+            const { engine, store } = await registered();
+            const first = commitmentRequest("ckb, no tlcs, for remote");
+            await engine.checkAndClaim(KEYS, first);
+            const [published] = first.responseNonces as [ChannelNonceRecord];
+            const close = withNonce(closingRequest("ckb"), published);
+            await expect(engine.checkAndClaim(KEYS, close)).resolves.toMatchObject({
+                status: "fresh",
+                nonce: { ...published, boundContent: contentHashOf(close) },
             });
+            expect(
+                (await store.getChannelRecord(CHANNEL_INDEX))?.nonces.find((nonce) => nonce.publicNonce === published.publicNonce),
+            ).toEqual({
+                ...published,
+                boundContent: contentHashOf(close),
+            });
+            const other = withSession(close, { aggregatedNonce: OTHER_AGGREGATED_NONCE });
+            expect((await refusalOf(engine.checkAndClaim(KEYS, other))).code).toBe("policy_refusal");
         });
 
-        it("latches the announcement slot after the first session", async () => {
+        it("latches the announcement after the first one signed", async () => {
             const { engine } = await registered();
             await engine.checkAndClaim(KEYS, announcementRequest("ckb"));
-            expect((await refusalOf(engine.checkAndClaim(KEYS, announcementRequest("udt")))).code).toBe("policy_refusal");
+            const other = withNonce(announcementRequest("udt"), poolNonce("announcement", 0, 1));
+            expect((await refusalOf(engine.checkAndClaim(KEYS, other))).code).toBe("stale_state");
+        });
+
+        it("returns no verdict when the storage fails to store the binding, and binds nothing", async () => {
+            const storage = new InMemorySignerStorage();
+            let failing = false;
+            const flaky: ISignerStorage = {
+                get: (key) => storage.get(key),
+                set: (key, value) => {
+                    if (failing) throw new Error("storage unavailable");
+                    storage.set(key, value);
+                },
+            };
+            const engine = new PolicyEngine(new SignerStore(flaky));
+            await publishChannel(engine, THIS_CHANNEL, CHANNEL_INDEX, TEMPORARY_ID);
+            await engine.pinChannelTerms(CHANNEL_ID, TERMS);
+            const request = commitmentRequest("ckb, no tlcs, for remote");
+
+            failing = true;
+            await expect(engine.checkAndClaim(KEYS, request)).rejects.toThrow(new Error("storage unavailable"));
+            failing = false;
+            await expect(engine.checkAndClaim(KEYS, request)).resolves.toEqual<PolicyVerdict>(verdictOf(request));
         });
     });
 
     describe("check 4: the lanes and the views' versions", () => {
-        it("refuses a commitment number below the last signed in its lane", async () => {
-            const { engine, storage } = await opened();
-            await recordThreeTlcIntents(engine);
-            await engine.checkAndClaim(KEYS, threeTlcRequest());
-            const stored = new Map(storage.map);
-            const older = customCommitmentRequest({
-                forRemote: true,
-                commitmentNumber: 9,
-                settlementLocalShannons: OPENING_SETTLEMENT,
-                tlcIds: [],
-            });
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, older));
+        function remote(commitmentNumber: number, settlement = OPENING_SETTLEMENT, variant = 0): PolicySignRequest {
+            return customCommitmentRequest(
+                { forRemote: true, commitmentNumber, settlementLocalShannons: settlement, tlcIds: [] },
+                THIS_CHANNEL,
+                variant,
+            );
+        }
+
+        function local(commitmentNumber: number, settlement = OPENING_SETTLEMENT, variant = 0): PolicySignRequest {
+            return customCommitmentRequest(
+                { forRemote: false, commitmentNumber, settlementLocalShannons: settlement, tlcIds: [] },
+                THIS_CHANNEL,
+                variant,
+            );
+        }
+
+        it("refuses a revocation at the last number its lane signed, though no nonce was bound at that number", async () => {
+            const { engine, store } = await registered();
+            const record = (await store.getChannelRecord(CHANNEL_INDEX)) as ChannelPolicyRecord;
+            await store.setChannelRecord(CHANNEL_INDEX, { ...record, lastSignedCommitmentNumbers: { "revocation:local": 5 } });
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(5))));
             expect(refusal.code).toBe("stale_state");
-            expect(refusal.message).toBe("commitment number 9 is not above the last COMMITMENT:local signed, 11");
+            expect(refusal.message).toBe("commitment number 5 is not above the last revocation:local signed, 5");
+        });
+
+        // Fiber retries a revocation after rotating the peer's nonce: signing it twice gives the peer two revocations to choose.
+        it("refuses a revocation's retry under another nonce, writing nothing", async () => {
+            const { engine, store, storage } = await registered();
+            await engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(5)));
+            const stored = new Map(storage.map);
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, sentRevocation(5, 1)));
+            expect(refusal.code).toBe("stale_state");
+            expect(refusal.message).toBe("commitment number 5 is not above the last revocation:local signed, 5");
             expect(storage.map).toEqual(stored);
         });
 
-        it("refuses a commitment number equal to the last signed when its slot is missing from the registry", async () => {
-            const { engine, store } = await registered();
-            const record = (await store.getChannelRecord(CHANNEL_INDEX)) as ChannelPolicyRecord;
-            await store.setChannelRecord(CHANNEL_INDEX, { ...record, lastSignedCommitmentNumbers: { "COMMITMENT:local": 0 } });
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote")));
-            expect(refusal.code).toBe("stale_state");
-            expect(refusal.message).toBe("commitment number 0 is not above the last COMMITMENT:local signed, 0");
-        });
-
-        it("orders a close on the commitment lane", async () => {
-            const { engine } = await opened();
-            await engine.checkAndClaim(
-                KEYS,
-                customCommitmentRequest({ forRemote: true, commitmentNumber: 11, settlementLocalShannons: OPENING_SETTLEMENT, tlcIds: [] }),
-            );
-            const refusal = await refusalOf(
-                engine.checkAndClaim(KEYS, closingRequest("ckb", { slot: { commitmentNumber: 9, counter: "local" } })),
-            );
-            expect(refusal.message).toBe("commitment number 9 is not above the last COMMITMENT:local signed, 11");
+        it("signs a close on no lane, whatever the views and the lanes signed", async () => {
+            const { engine, store } = await opened();
+            await engine.checkAndClaim(KEYS, remote(11));
+            await engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(9)));
+            const before = (await store.getChannelRecord(CHANNEL_INDEX)) as ChannelPolicyRecord;
+            const close = closingRequest("ckb");
+            await expect(engine.checkAndClaim(KEYS, close)).resolves.toEqual<PolicyVerdict>(verdictOf(close));
+            await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
+                lastSignedCommitmentNumbers: before.lastSignedCommitmentNumbers,
+                commitmentHashes: before.commitmentHashes,
+            });
         });
 
         // The two lanes advance on different events: a SendRevokeAndAck and a CompleteReceivedRevokeAndAck.
@@ -3068,10 +3546,10 @@ describe("checkAndClaim", () => {
             await engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(5)));
             await engine.checkAndClaim(KEYS, await holdingReplacement(store, receivedRevocation(8)));
             expect((await refusalOf(engine.checkAndClaim(KEYS, sentRevocation(4)))).message).toBe(
-                "commitment number 4 is not above the last REVOKE:remote signed, 5",
+                "commitment number 4 is not above the last revocation:local signed, 5",
             );
             expect((await refusalOf(engine.checkAndClaim(KEYS, receivedRevocation(7)))).message).toBe(
-                "commitment number 7 is not above the last REVOKE:local signed, 8",
+                "commitment number 7 is not above the last revocation:remote signed, 8",
             );
         });
 
@@ -3080,39 +3558,46 @@ describe("checkAndClaim", () => {
             await engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(9)));
             await expect(engine.checkAndClaim(KEYS, await holdingReplacement(store, receivedRevocation(3)))).resolves.toMatchObject({
                 status: "fresh",
-                commitmentNumber: 3,
             });
             await expect(engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(10)))).resolves.toMatchObject({
                 status: "fresh",
             });
             await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
-                lastSignedCommitmentNumbers: { "REVOKE:remote": 10, "REVOKE:local": 3 },
+                lastSignedCommitmentNumbers: { "revocation:local": 10, "revocation:remote": 3 },
             });
         });
 
-        // One nonce per slot whatever the lane: the second side of one revocation round is a second session.
-        it("refuses the other lane's revocation on a slot one lane served", async () => {
+        // Fiber's receiving round signs both at one number, each under a nonce of its own.
+        it("signs the other lane's revocation at a number one lane signed, under its own nonce", async () => {
             const { engine, store } = await registered();
             await engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(5)));
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, receivedRevocation(5)));
-            expect(refusal.code).toBe("policy_refusal");
-            expect(refusal.message).toBe("slot REVOKE:5 has already served a different signing session");
+            await expect(
+                engine.checkAndClaim(KEYS, await holdingReplacement(store, receivedRevocation(5, THIS_CHANNEL, 1))),
+            ).resolves.toMatchObject({ status: "fresh" });
+            await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
+                lastSignedCommitmentNumbers: { "revocation:local": 5, "revocation:remote": 5 },
+            });
         });
 
-        // Fiber's device SDK refuses the same way (`fiber-lsp-sdk/src/commitment.rs:671-689`): a commitment is revoked only
+        it("refuses the other lane's revocation under the nonce one lane bound", async () => {
+            const { engine, store } = await registered();
+            const sent = sentRevocation(5);
+            await engine.checkAndClaim(KEYS, await holdingReplacement(store, sent));
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, await holdingReplacement(store, receivedRevocation(5))));
+            expect(refusal.code).toBe("policy_refusal");
+            expect(refusal.message).toBe(`the nonce ${bytesToHex(sent.binding.publicNonce)} already signs another content`);
+        });
+
+        // Fiber's device SDK refuses the same way (`fiber-lsp-sdk/src/commitment.rs:760-778`): a commitment is revoked only
         // once the one replacing it is signed, and before anything is signed after it.
         describe.each<[string, (slot: number) => PolicySignRequest, PolicyView, PolicyView]>([
-            ["a sent revocation", sentRevocation, "local", "remote"],
-            ["a received revocation", receivedRevocation, "remote", "local"],
+            ["a sent revocation", (slot) => sentRevocation(slot), "local", "remote"],
+            ["a received revocation", (slot) => receivedRevocation(slot), "remote", "local"],
         ])("the replacement of %s", (_, revocation, view, otherView) => {
             it("signs it once the view's last commitment is the replacement, at the slot's number", async () => {
                 const { engine, store } = await registered();
                 await holdLastCommitment(store, view, 5);
-                await expect(engine.checkAndClaim(KEYS, revocation(5))).resolves.toEqual({
-                    status: "fresh",
-                    context: "REVOKE",
-                    commitmentNumber: 5,
-                });
+                await expect(engine.checkAndClaim(KEYS, revocation(5))).resolves.toEqual<PolicyVerdict>(verdictOf(revocation(5)));
             });
 
             it.each<[string, number | null, string]>([
@@ -3140,7 +3625,7 @@ describe("checkAndClaim", () => {
                 );
             });
 
-            // The repeat leaves at sign-once, ahead of the view it would trip.
+            // The repeat leaves at its nonce, ahead of the view it would trip.
             it("answers its repeat once the view has moved past the replacement", async () => {
                 const { engine, store } = await registered();
                 await holdLastCommitment(store, view, 5);
@@ -3150,93 +3635,159 @@ describe("checkAndClaim", () => {
             });
         });
 
-        it("keeps the announcement on a lane of its own", async () => {
+        it("keeps the announcement on a lane of its own, and the commitments on none", async () => {
             const { engine, store } = await opened();
             await engine.checkAndClaim(KEYS, announcementRequest("ckb"));
             await engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(1)));
-            await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
-                lastSignedCommitmentNumbers: { "COMMITMENT:local": 10, ANNOUNCEMENT: 0, "REVOKE:remote": 1 },
+            expect((await store.getChannelRecord(CHANNEL_INDEX))?.lastSignedCommitmentNumbers).toEqual({
+                announcement: 0,
+                "revocation:local": 1,
             });
         });
 
         it.each([
             ["equal to", 11],
             ["below", 10],
-        ])("refuses a commitment whose version is %s the last its view signed, writing nothing", async (_, version) => {
+        ])("refuses another commitment whose version is %s the last its view signed, writing nothing", async (_, version) => {
             const { engine, storage } = await opened();
-            await engine.checkAndClaim(
-                KEYS,
-                customCommitmentRequest({ forRemote: true, commitmentNumber: 11, settlementLocalShannons: OPENING_SETTLEMENT, tlcIds: [] }),
-            );
+            await engine.checkAndClaim(KEYS, remote(11));
             const stored = new Map(storage.map);
-            const { input } = customCommitmentRequest({
-                forRemote: true,
-                commitmentNumber: version,
-                settlementLocalShannons: OPENING_SETTLEMENT,
-                tlcIds: [],
-            }).operation as Extract<SignOperation, { kind: "commitment_tx" }>;
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input }, 12)));
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, remote(version, "61000000000", 1)));
             expect(refusal.code).toBe("stale_state");
             expect(refusal.message).toBe(`the remote commitment's version ${version} is not one above the last one signed in its view, 11`);
             expect(storage.map).toEqual(stored);
         });
 
-        // The device's own commitment carries the peer's number, which neither the lane nor the other view orders.
-        it("holds each view to its own versions, apart from the slot and the other view", async () => {
+        // Fiber asks the last commitment again once it rotated the peer's nonce: the same tx adds nothing to sign over.
+        it.each([
+            ["remote", remote],
+            ["local", local],
+        ])(
+            "binds the %s view's last commitment under another nonce, moving nothing but the nonces and its count",
+            async (view, commitment) => {
+                const { engine, store } = await opened();
+                await engine.checkAndClaim(KEYS, commitment(11));
+                const before = (await store.getChannelRecord(CHANNEL_INDEX)) as ChannelPolicyRecord;
+                const again = commitment(11, OPENING_SETTLEMENT, 1);
+                await expect(engine.checkAndClaim(KEYS, again)).resolves.toEqual<PolicyVerdict>(verdictOf(again));
+                const bound = verdictOf(again).nonce;
+                const last = before.commitmentHashes[view as PolicyView] as SignedCommitmentRecord;
+                await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toEqual({
+                    ...before,
+                    nonces: [
+                        ...before.nonces.map((nonce) => (nonce.publicNonce === bound.publicNonce ? bound : nonce)),
+                        ...again.responseNonces,
+                    ],
+                    commitmentHashes: { ...before.commitmentHashes, [view]: { ...last, rotations: 1 } },
+                });
+            },
+        );
+
+        // A rotation binds a nonce and stores another, so each (view, version) takes 8: past them the record would grow for ever.
+        describe.each<[PolicyView, (commitmentNumber: number) => PolicySignRequest]>([
+            ["remote", (commitmentNumber) => remote(commitmentNumber)],
+            ["local", (commitmentNumber) => local(commitmentNumber)],
+        ])("the rotations of the %s view's last commitment", (view, commitment) => {
+            // Pool nonces no other request of these specs binds: the revocation slots, at either variant.
+            function rotation(commitmentNumber: number, index: number, variant = 1): PolicySignRequest {
+                return withNonce(commitment(commitmentNumber), poolNonce("revocation", 12 + index, variant));
+            }
+
+            async function rotate(engine: PolicyEngine, commitmentNumber: number, count: number, variant = 1): Promise<void> {
+                for (let index = 0; index < count; index++) {
+                    await expect(engine.checkAndClaim(KEYS, rotation(commitmentNumber, index, variant))).resolves.toMatchObject({
+                        status: "fresh",
+                    });
+                }
+            }
+
+            async function rotationsOf(store: SignerStore): Promise<number | undefined> {
+                return (await store.getChannelRecord(CHANNEL_INDEX))?.commitmentHashes[view]?.rotations;
+            }
+
+            it("signs the 8th rotation and refuses the 9th, writing nothing", async () => {
+                const { engine, store, storage } = await opened();
+                await engine.checkAndClaim(KEYS, commitment(11));
+                await expect(rotationsOf(store)).resolves.toBeUndefined();
+                await rotate(engine, 11, 8);
+                await expect(rotationsOf(store)).resolves.toBe(8);
+                const stored = new Map(storage.map);
+                const refusal = await refusalOf(engine.checkAndClaim(KEYS, rotation(11, 8)));
+                expect(refusal.code).toBe("policy_refusal");
+                expect(refusal.message).toBe(
+                    `the ${view} commitment at version 11 has been signed again under 8 other nonces, the most one version takes`,
+                );
+                expect(storage.map).toEqual(stored);
+            });
+
+            it("starts the count again at the view's next version", async () => {
+                const { engine, store } = await opened();
+                await engine.checkAndClaim(KEYS, commitment(11));
+                await rotate(engine, 11, 8);
+                // The peer's next commitment follows the revocation of the one before the last.
+                if (view === "remote") await peerRevokes(engine, 11);
+                await expect(engine.checkAndClaim(KEYS, commitment(12))).resolves.toMatchObject({ status: "fresh" });
+                await expect(rotationsOf(store)).resolves.toBeUndefined();
+                await rotate(engine, 12, 8, 0);
+                await expect(rotationsOf(store)).resolves.toBe(8);
+            });
+
+            it("counts apart from the other view's", async () => {
+                const otherView: PolicyView = view === "remote" ? "local" : "remote";
+                const other = view === "remote" ? local : remote;
+                const { engine, store } = await opened();
+                await engine.checkAndClaim(KEYS, commitment(11));
+                await engine.checkAndClaim(KEYS, withNonce(other(11), poolNonce("commitment", 11, 1)));
+                await rotate(engine, 11, 8);
+                const otherRotation = withNonce(other(11), poolNonce("revocation", 12, 0));
+                await expect(engine.checkAndClaim(KEYS, otherRotation)).resolves.toMatchObject({ status: "fresh" });
+                const record = (await store.getChannelRecord(CHANNEL_INDEX)) as ChannelPolicyRecord;
+                expect(record.commitmentHashes[view]?.rotations).toBe(8);
+                expect(record.commitmentHashes[otherView]?.rotations).toBe(1);
+            });
+
+            it("does not count the repeat of a rotation or of the first signature", async () => {
+                const { engine, store, storage } = await opened();
+                await engine.checkAndClaim(KEYS, commitment(11));
+                await rotate(engine, 11, 7);
+                const stored = new Map(storage.map);
+                await expect(engine.checkAndClaim(KEYS, rotation(11, 0))).resolves.toMatchObject({ status: "already-signed" });
+                await expect(engine.checkAndClaim(KEYS, commitment(11))).resolves.toMatchObject({ status: "already-signed" });
+                expect(storage.map).toEqual(stored);
+                await expect(engine.checkAndClaim(KEYS, rotation(11, 7))).resolves.toMatchObject({ status: "fresh" });
+                await expect(rotationsOf(store)).resolves.toBe(8);
+                await expect(engine.checkAndClaim(KEYS, rotation(11, 7))).resolves.toMatchObject({ status: "already-signed" });
+            });
+        });
+
+        it("refuses the view's last version under another nonce once its tx differs", async () => {
+            const { engine } = await opened();
+            await engine.checkAndClaim(KEYS, local(11));
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, local(11, "61000000000", 1)));
+            expect(refusal.code).toBe("stale_state");
+            expect(refusal.message).toBe("the local commitment's version 11 is not above the last one signed in its view, 11");
+        });
+
+        // The device's own commitment carries the peer's number, which the other view does not order.
+        it("holds each view to its own versions, apart from the other view", async () => {
             const { engine, store } = await opened();
-            await engine.checkAndClaim(
-                KEYS,
-                customCommitmentRequest({ forRemote: true, commitmentNumber: 11, settlementLocalShannons: OPENING_SETTLEMENT, tlcIds: [] }),
+            await engine.checkAndClaim(KEYS, remote(11));
+            await expect(engine.checkAndClaim(KEYS, local(2))).resolves.toMatchObject({ status: "fresh" });
+            expect((await refusalOf(engine.checkAndClaim(KEYS, local(1)))).message).toBe(
+                "the local commitment's version 1 is not above the last one signed in its view, 2",
             );
-            const local = (version: number, slot: number): PolicySignRequest => {
-                const { input } = customCommitmentRequest({
-                    forRemote: false,
-                    commitmentNumber: version,
-                    settlementLocalShannons: OPENING_SETTLEMENT,
-                    tlcIds: [],
-                }).operation as Extract<SignOperation, { kind: "commitment_tx" }>;
-                return signedRequest({ kind: "commitment_tx", input }, slot);
-            };
-            await expect(engine.checkAndClaim(KEYS, local(2, 12))).resolves.toMatchObject({ status: "fresh", commitmentNumber: 12 });
-            expect((await refusalOf(engine.checkAndClaim(KEYS, local(2, 13)))).message).toBe(
-                "the local commitment's version 2 is not above the last one signed in its view, 2",
-            );
-            await expect(engine.checkAndClaim(KEYS, local(3, 13))).resolves.toMatchObject({ status: "fresh" });
-            const record = await store.getChannelRecord(CHANNEL_INDEX);
-            expect(record?.commitmentHashes).toMatchObject({
-                remote: {
-                    commitmentNumber: 11,
-                    txHash: bytesToHex(
-                        customCommitmentRequest({
-                            forRemote: true,
-                            commitmentNumber: 11,
-                            settlementLocalShannons: OPENING_SETTLEMENT,
-                            tlcIds: [],
-                        }).session.message,
-                    ),
-                },
-                local: { commitmentNumber: 3, txHash: bytesToHex(local(3, 13).session.message) },
+            await expect(engine.checkAndClaim(KEYS, local(3))).resolves.toMatchObject({ status: "fresh" });
+            expect((await store.getChannelRecord(CHANNEL_INDEX))?.commitmentHashes).toMatchObject({
+                remote: { commitmentNumber: 11, txHash: bytesToHex(remote(11).session.message) },
+                local: { commitmentNumber: 3, txHash: bytesToHex(local(3).session.message) },
             });
         });
 
         // The peer holds at most two unrevoked commitments: with a third, the oldest's revocation is stale.
         describe("the remote view", () => {
-            function remote(commitmentNumber: number): PolicySignRequest {
-                return customCommitmentRequest({
-                    forRemote: true,
-                    commitmentNumber,
-                    settlementLocalShannons: OPENING_SETTLEMENT,
-                    tlcIds: [],
-                });
-            }
-
             it("signs the view's first commitment at any version", async () => {
                 const { engine, store } = await registered();
-                await expect(engine.checkAndClaim(KEYS, remote(7))).resolves.toEqual({
-                    status: "fresh",
-                    context: "COMMITMENT",
-                    commitmentNumber: 7,
-                });
+                await expect(engine.checkAndClaim(KEYS, remote(7))).resolves.toEqual<PolicyVerdict>(verdictOf(remote(7)));
                 expect((await store.getChannelRecord(CHANNEL_INDEX))?.commitmentHashes).toMatchObject({
                     remote: { commitmentNumber: 7, txHash: bytesToHex(remote(7).session.message) },
                 });
@@ -3244,8 +3795,8 @@ describe("checkAndClaim", () => {
 
             it("signs the one after the view's first with no revocation signed", async () => {
                 const { engine, store } = await opened();
-                await expect(engine.checkAndClaim(KEYS, remote(11))).resolves.toMatchObject({ status: "fresh", commitmentNumber: 11 });
-                expect((await store.getChannelRecord(CHANNEL_INDEX))?.lastSignedCommitmentNumbers).toEqual({ "COMMITMENT:local": 11 });
+                await expect(engine.checkAndClaim(KEYS, remote(11))).resolves.toMatchObject({ status: "fresh" });
+                expect((await store.getChannelRecord(CHANNEL_INDEX))?.lastSignedCommitmentNumbers).toEqual({});
             });
 
             it("refuses a version two above the view's last as stale, writing nothing", async () => {
@@ -3264,7 +3815,7 @@ describe("checkAndClaim", () => {
                 const refusal = await refusalOf(engine.checkAndClaim(KEYS, remote(12)));
                 expect(refusal.code).toBe("stale_state");
                 expect(refusal.message).toBe(
-                    "the remote commitment's version 12 must follow the revocation of version 10, at slot REVOKE:11, and nothing has been signed on REVOKE:local",
+                    "the remote commitment's version 12 must follow the revocation of version 10, at Revocation@11, and nothing has been signed on revocation:remote",
                 );
                 expect(storage.map).toEqual(stored);
             });
@@ -3278,7 +3829,7 @@ describe("checkAndClaim", () => {
                 const refusal = await refusalOf(engine.checkAndClaim(KEYS, remote(12)));
                 expect(refusal.code).toBe("stale_state");
                 expect(refusal.message).toBe(
-                    "the remote commitment's version 12 must follow the revocation of version 10, at slot REVOKE:11, and its complete signature has not been recorded",
+                    "the remote commitment's version 12 must follow the revocation of version 10, at Revocation@11, and its complete signature has not been recorded",
                 );
                 expect(storage.map).toEqual(stored);
             });
@@ -3293,7 +3844,7 @@ describe("checkAndClaim", () => {
                 const refusal = await refusalOf(engine.checkAndClaim(KEYS, remote(13)));
                 expect(refusal.code).toBe("stale_state");
                 expect(refusal.message).toBe(
-                    "the remote commitment's version 13 must follow the revocation of version 11, at slot REVOKE:12, and its complete signature has not been recorded",
+                    "the remote commitment's version 13 must follow the revocation of version 11, at Revocation@12, and its complete signature has not been recorded",
                 );
                 expect(storage.map).toEqual(stored);
             });
@@ -3303,14 +3854,14 @@ describe("checkAndClaim", () => {
                 await engine.checkAndClaim(KEYS, remote(11));
                 await engine.checkAndClaim(KEYS, receivedRevocation(11));
                 await engine.recordRevocation(CHANNEL_ID, { version: 10, signature: SIGNATURE });
-                await expect(engine.checkAndClaim(KEYS, remote(12))).resolves.toMatchObject({ status: "fresh", commitmentNumber: 12 });
+                await expect(engine.checkAndClaim(KEYS, remote(12))).resolves.toMatchObject({ status: "fresh" });
                 expect((await store.getChannelRecord(CHANNEL_INDEX))?.commitmentHashes.remote).toMatchObject({
                     commitmentNumber: 12,
                     txHash: bytesToHex(remote(12).session.message),
                 });
             });
 
-            it("keeps the cell and the settlement body of the last one as the previous one, signing the next", async () => {
+            it("keeps the cell, the settlement body and the TLCs of the last one as the previous one, signing the next", async () => {
                 const { engine, store } = await opened();
                 const opening = (await store.getChannelRecord(CHANNEL_INDEX))?.commitmentHashes.remote;
                 expect((await store.getChannelRecord(CHANNEL_INDEX))?.previousRemoteCommitment).toBeUndefined();
@@ -3319,7 +3870,39 @@ describe("checkAndClaim", () => {
                     commitmentNumber: 10,
                     source: opening?.source,
                     settlementWitness: opening?.settlementWitness,
+                    tlcs: [],
                 });
+            });
+
+            // A preimage is released only into every commitment the peer has not revoked, the previous one included.
+            it("keeps with the previous one the TLCs its view listed, not those of the one signed", async () => {
+                const { engine, store } = await opened();
+                await holdReceived(engine);
+                const listed = (await store.getChannelRecord(CHANNEL_INDEX))?.views.remote.tlcs;
+                expect(listed).toHaveLength(1);
+                await engine.checkAndClaim(KEYS, remote(12, OPENING_SETTLEMENT, 1));
+                const record = await store.getChannelRecord(CHANNEL_INDEX);
+                expect(record?.previousRemoteCommitment?.tlcs).toEqual(listed);
+                expect(record?.views.remote.tlcs).toEqual([]);
+            });
+
+            it("keeps with the previous one the TLCs of the remote view, not those of the local one", async () => {
+                const { engine, store } = await opened();
+                await engine.checkAndClaim(
+                    KEYS,
+                    customCommitmentRequest({
+                        forRemote: true,
+                        commitmentNumber: 11,
+                        settlementLocalShannons: OPENING_SETTLEMENT,
+                        tlcIds: [RECEIVED_TLC_ID],
+                    }),
+                );
+                await peerRevokes(engine, 11);
+                const views = (await store.getChannelRecord(CHANNEL_INDEX))?.views;
+                expect(views?.remote.tlcs).toHaveLength(1);
+                expect(views?.local.tlcs).toEqual([]);
+                await engine.checkAndClaim(KEYS, remote(12));
+                expect((await store.getChannelRecord(CHANNEL_INDEX))?.previousRemoteCommitment?.tlcs).toEqual(views?.remote.tlcs);
             });
 
             it("moves the previous one on with each remote commitment, and keeps it over a local one and a revocation", async () => {
@@ -3328,33 +3911,17 @@ describe("checkAndClaim", () => {
                 await peerRevokes(engine, 11);
                 const eleventh = (await store.getChannelRecord(CHANNEL_INDEX))?.commitmentHashes.remote;
                 await engine.checkAndClaim(KEYS, remote(12));
-                const previous = { commitmentNumber: 11, source: eleventh?.source, settlementWitness: eleventh?.settlementWitness };
+                const previous = {
+                    commitmentNumber: 11,
+                    source: eleventh?.source,
+                    settlementWitness: eleventh?.settlementWitness,
+                    tlcs: [],
+                };
                 expect((await store.getChannelRecord(CHANNEL_INDEX))?.previousRemoteCommitment).toEqual(previous);
-                await engine.checkAndClaim(
-                    KEYS,
-                    customCommitmentRequest({
-                        forRemote: false,
-                        commitmentNumber: 13,
-                        settlementLocalShannons: OPENING_SETTLEMENT,
-                        tlcIds: [],
-                    }),
-                );
+                await engine.checkAndClaim(KEYS, local(13));
                 expect((await store.getChannelRecord(CHANNEL_INDEX))?.previousRemoteCommitment).toEqual(previous);
                 await peerRevokes(engine, 12);
                 expect((await store.getChannelRecord(CHANNEL_INDEX))?.previousRemoteCommitment).toEqual(previous);
-            });
-
-            it("keeps no previous one after a last one signed before the record kept cells", async () => {
-                const { engine, store } = await opened();
-                await engine.checkAndClaim(KEYS, remote(11));
-                await store.updateChannelRecord(CHANNEL_INDEX, (current) => {
-                    if (current === null) throw new Error("the channel holds no record");
-                    const cellless = { commitmentNumber: 11, txHash: REPLACEMENT_TX_HASH };
-                    return { ...current, commitmentHashes: { ...current.commitmentHashes, remote: cellless } };
-                });
-                await peerRevokes(engine, 11);
-                await engine.checkAndClaim(KEYS, remote(12));
-                expect((await store.getChannelRecord(CHANNEL_INDEX))?.previousRemoteCommitment).toBeUndefined();
             });
 
             it("refuses the next one as stale while the last revocation signed is the one before, writing nothing", async () => {
@@ -3366,54 +3933,44 @@ describe("checkAndClaim", () => {
                 const refusal = await refusalOf(engine.checkAndClaim(KEYS, remote(13)));
                 expect(refusal.code).toBe("stale_state");
                 expect(refusal.message).toBe(
-                    "the remote commitment's version 13 must follow the revocation of version 11, at slot REVOKE:12, and the last REVOKE:local signed is 11",
+                    "the remote commitment's version 13 must follow the revocation of version 11, at Revocation@12, and the last revocation:remote signed is 11",
                 );
                 expect(storage.map).toEqual(stored);
             });
 
-            // The device's own revocation gives up none of the peer's commitments, whatever signature the slot records.
-            it("refuses it as stale when only the device's own revocation took that slot, writing nothing", async () => {
+            // The device's own revocation gives up none of the peer's commitments.
+            it("refuses it as stale when only the device's own revocation was signed at that number, writing nothing", async () => {
                 const { engine, store, storage } = await opened();
                 await engine.checkAndClaim(KEYS, remote(11));
                 await engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(11)));
-                await engine.recordRevocation(CHANNEL_ID, { version: 10, signature: SIGNATURE });
                 const stored = new Map(storage.map);
                 const refusal = await refusalOf(engine.checkAndClaim(KEYS, remote(12)));
                 expect(refusal.code).toBe("stale_state");
                 expect(refusal.message).toBe(
-                    "the remote commitment's version 12 must follow the revocation of version 10, at slot REVOKE:11, and nothing has been signed on REVOKE:local",
+                    "the remote commitment's version 12 must follow the revocation of version 10, at Revocation@11, and nothing has been signed on revocation:remote",
                 );
                 expect(storage.map).toEqual(stored);
             });
 
-            // Fiber's receiving round: the device's revocation first, the peer's as the slot's second session.
-            it("signs it once the peer's revocation took that slot as a second session", async () => {
-                const { engine, store } = await openedEngine(new InMemorySignerStorage(), { nonceReuse: "allow" });
+            // Fiber's receiving round: the device's revocation first, then the peer's at the same number.
+            it("signs it once the peer's revocation follows the device's own at that number", async () => {
+                const { engine, store } = await opened();
                 await engine.checkAndClaim(KEYS, remote(11));
                 await engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(11)));
-                await expect(engine.checkAndClaim(KEYS, receivedRevocation(11))).resolves.toMatchObject({ status: "reused" });
+                await engine.checkAndClaim(KEYS, receivedRevocation(11, THIS_CHANNEL, 1));
                 await engine.recordRevocation(CHANNEL_ID, { version: 10, signature: SIGNATURE });
-                await expect(engine.checkAndClaim(KEYS, remote(12))).resolves.toMatchObject({ status: "fresh", commitmentNumber: 12 });
+                await expect(engine.checkAndClaim(KEYS, remote(12))).resolves.toMatchObject({ status: "fresh" });
             });
 
-            it("holds a second session on the view to the revocation as a first one, writing nothing", async () => {
-                const { engine, storage } = await openedEngine(new InMemorySignerStorage(), { nonceReuse: "allow" });
+            it("refuses the next one as stale over a local commitment at its version, writing nothing", async () => {
+                const { engine, storage } = await opened();
                 await engine.checkAndClaim(KEYS, remote(11));
-                // The device's own commitment takes the slot first, as in fiber's rounds.
-                await engine.checkAndClaim(
-                    KEYS,
-                    customCommitmentRequest({
-                        forRemote: false,
-                        commitmentNumber: 12,
-                        settlementLocalShannons: OPENING_SETTLEMENT,
-                        tlcIds: [],
-                    }),
-                );
+                await engine.checkAndClaim(KEYS, local(12, OPENING_SETTLEMENT, 1));
                 const stored = new Map(storage.map);
                 const refusal = await refusalOf(engine.checkAndClaim(KEYS, remote(12)));
                 expect(refusal.code).toBe("stale_state");
                 expect(refusal.message).toBe(
-                    "the remote commitment's version 12 must follow the revocation of version 10, at slot REVOKE:11, and nothing has been signed on REVOKE:local",
+                    "the remote commitment's version 12 must follow the revocation of version 10, at Revocation@11, and nothing has been signed on revocation:remote",
                 );
                 expect(storage.map).toEqual(stored);
             });
@@ -3424,77 +3981,17 @@ describe("checkAndClaim", () => {
                 await peerRevokes(engine, 11);
                 await engine.checkAndClaim(KEYS, remote(12));
                 storage.ops.length = 0;
-                await expect(engine.checkAndClaim(KEYS, remote(11))).resolves.toEqual({
-                    status: "already-signed",
-                    context: "COMMITMENT",
-                    commitmentNumber: 11,
-                });
+                await expect(engine.checkAndClaim(KEYS, remote(11))).resolves.toEqual<PolicyVerdict>(
+                    verdictOf(remote(11), "already-signed"),
+                );
                 expect(storage.ops.filter((operation) => operation.startsWith("set"))).toEqual([]);
-            });
-
-            it("answers the repeat of a second session the view has moved past as reused, writing nothing", async () => {
-                const { engine, storage } = await registeredEngine(new InMemorySignerStorage(), { nonceReuse: "allow" });
-                // Fiber's open: the device's own commitment, then the peer's on its slot.
-                await engine.checkAndClaim(
-                    KEYS,
-                    customCommitmentRequest({
-                        forRemote: false,
-                        commitmentNumber: 10,
-                        settlementLocalShannons: OPENING_SETTLEMENT,
-                        tlcIds: [],
-                    }),
-                );
-                await engine.checkAndClaim(KEYS, remote(10));
-                await engine.checkAndClaim(KEYS, remote(11));
-                storage.ops.length = 0;
-                await expect(engine.checkAndClaim(KEYS, remote(10))).resolves.toEqual({
-                    status: "reused",
-                    context: "COMMITMENT",
-                    commitmentNumber: 10,
-                });
-                expect(storage.ops.filter((operation) => operation.startsWith("set"))).toEqual([]);
-            });
-
-            // Fiber serves no slot below the view's first; one that is costs a revocation more, never one less.
-            it("asks the one after the view's first for a revocation when a slot below the first was served", async () => {
-                const { engine, storage } = await registered();
-                await engine.checkAndClaim(
-                    KEYS,
-                    customCommitmentRequest({
-                        forRemote: false,
-                        commitmentNumber: 0,
-                        settlementLocalShannons: OPENING_SETTLEMENT,
-                        tlcIds: [],
-                    }),
-                );
-                await engine.checkAndClaim(KEYS, remote(1));
-                const stored = new Map(storage.map);
-                const refusal = await refusalOf(engine.checkAndClaim(KEYS, remote(2)));
-                expect(refusal.code).toBe("stale_state");
-                expect(refusal.message).toBe(
-                    "the remote commitment's version 2 must follow the revocation of version 0, at slot REVOKE:1, and nothing has been signed on REVOKE:local",
-                );
-                expect(storage.map).toEqual(stored);
             });
 
             it("leaves the device's own view free to skip versions", async () => {
                 const { engine, store } = await opened();
-                await engine.checkAndClaim(
-                    KEYS,
-                    customCommitmentRequest({
-                        forRemote: false,
-                        commitmentNumber: 11,
-                        settlementLocalShannons: OPENING_SETTLEMENT,
-                        tlcIds: [],
-                    }),
-                );
-                const skipping = customCommitmentRequest({
-                    forRemote: false,
-                    commitmentNumber: 14,
-                    settlementLocalShannons: OPENING_SETTLEMENT,
-                    tlcIds: [],
-                });
-                await expect(engine.checkAndClaim(KEYS, skipping)).resolves.toMatchObject({ status: "fresh", commitmentNumber: 14 });
+                await engine.checkAndClaim(KEYS, local(11));
+                const skipping = local(14);
+                await expect(engine.checkAndClaim(KEYS, skipping)).resolves.toMatchObject({ status: "fresh" });
                 expect((await store.getChannelRecord(CHANNEL_INDEX))?.commitmentHashes.local).toMatchObject({
                     commitmentNumber: 14,
                     txHash: bytesToHex(skipping.session.message),
@@ -3503,259 +4000,15 @@ describe("checkAndClaim", () => {
         });
     });
 
-    // Fiber's lifecycle signs more than one message per slot until it fixes its nonces; two sessions leave the key unsolvable.
-    describe("nonce reuse under allow", () => {
-        const ALLOW: PolicyEngineOptions = { nonceReuse: "allow" };
-
-        // The opening on the peer's commitment, then fiber's second message on its slot: the device's own opening.
-        function ownOpening(): PolicySignRequest {
-            return customCommitmentRequest({
-                forRemote: false,
-                commitmentNumber: 0,
-                settlementLocalShannons: OPENING_SETTLEMENT,
-                tlcIds: [],
-            });
-        }
-
-        function thirdSession(): PolicySignRequest {
-            const kase = caseOf(digest.commitment_cases, "ckb, no tlcs, for remote");
-            return commitmentRequest("ckb, no tlcs, for remote", {
-                session: session(hexToBytes(kase.digest), { aggregatedNonce: OTHER_AGGREGATED_NONCE }),
-            });
-        }
-
-        it("serves a second session on a served slot, logs it, and reports it as reused", async () => {
-            const { engine, store } = await registeredEngine(new InMemorySignerStorage(), ALLOW);
-            const first = commitmentRequest("ckb, no tlcs, for remote");
-            await engine.checkAndClaim(KEYS, first);
-            const second = ownOpening();
-
-            await expect(engine.checkAndClaim(KEYS, second)).resolves.toEqual({
-                status: "reused",
-                context: "COMMITMENT",
-                commitmentNumber: 0,
-            });
-            await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toEqual<ChannelPolicyRecord>({
-                version: 1,
-                channelId: CHANNEL_ID,
-                lastSignedCommitmentNumbers: { "COMMITMENT:local": 0 },
-                signedSessions: { "COMMITMENT:0": buildSessionCommitment(first.session) },
-                nonceReuse: {
-                    "COMMITMENT:0": {
-                        sessionCommitment: buildSessionCommitment(second.session),
-                        message: bytesToHex(second.session.message),
-                    },
-                },
-                commitmentHashes: {
-                    remote: expect.objectContaining({ commitmentNumber: 0, txHash: bytesToHex(first.session.message) }),
-                    local: expect.objectContaining({ commitmentNumber: 0, txHash: bytesToHex(second.session.message) }),
-                },
-                revocations: [],
-                pins: OPENED_PINS,
-                views: { remote: OPENING_VIEW, local: OPENING_VIEW },
-            });
-        });
-
-        it("refuses the same second session under the default mode, writing nothing", async () => {
-            const { engine, storage } = await registeredEngine();
-            await engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote"));
-            const stored = new Map(storage.map);
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, ownOpening()));
-            expect(refusal.code).toBe("policy_refusal");
-            expect(refusal.message).toBe("slot COMMITMENT:0 has already served a different signing session");
-            expect(storage.map).toEqual(stored);
-        });
-
-        // Three partial signatures under one deterministic nonce are three equations that solve for the funding key.
-        it("refuses a third session on the slot, whatever it signs, writing nothing", async () => {
-            const { engine, storage } = await registeredEngine(new InMemorySignerStorage(), ALLOW);
-            await engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote"));
-            await engine.checkAndClaim(KEYS, ownOpening());
-            const stored = new Map(storage.map);
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, thirdSession()));
-            expect(refusal.code).toBe("policy_refusal");
-            expect(refusal.message).toBe("slot COMMITMENT:0 has already served two signing sessions, the most one nonce can");
-            expect(storage.map).toEqual(stored);
-        });
-
-        it("answers a byte-identical repeat of the first session as already signed, and of the second as reused, writing nothing", async () => {
-            const { engine, storage } = await registeredEngine(new InMemorySignerStorage(), ALLOW);
-            await engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote"));
-            await engine.checkAndClaim(KEYS, ownOpening());
-            storage.ops.length = 0;
-            await expect(engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote"))).resolves.toMatchObject({
-                status: "already-signed",
-            });
-            await expect(engine.checkAndClaim(KEYS, ownOpening())).resolves.toEqual({
-                status: "reused",
-                context: "COMMITMENT",
-                commitmentNumber: 0,
-            });
-            expect(storage.ops.filter((operation) => operation.startsWith("set"))).toEqual([]);
-        });
-
-        // A host that turns the mode off keeps what was served: the repeat reveals nothing new, a third session would.
-        it("keeps answering a logged session's repeat as reused once the mode is off, and refuses a third", async () => {
-            const storage = new InMemorySignerStorage();
-            const allowed = await registeredEngine(storage, ALLOW);
-            await allowed.engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote"));
-            await allowed.engine.checkAndClaim(KEYS, ownOpening());
-            const { engine } = newEngine(storage);
-            await expect(engine.checkAndClaim(KEYS, ownOpening())).resolves.toMatchObject({ status: "reused" });
-            expect((await refusalOf(engine.checkAndClaim(KEYS, thirdSession()))).message).toBe(
-                "slot COMMITMENT:0 has already served two signing sessions, the most one nonce can",
-            );
-        });
-
-        // The lockstep round: both sides of one revocation use the nonce at one number, each on its own lane.
-        it("serves the other lane's revocation on the slot one lane served, moving its own lane to the slot", async () => {
-            const { engine, store } = await registeredEngine(new InMemorySignerStorage(), ALLOW);
-            await engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(5)));
-            await expect(engine.checkAndClaim(KEYS, await holdingReplacement(store, receivedRevocation(5)))).resolves.toMatchObject({
-                status: "reused",
-                context: "REVOKE",
-            });
-            expect((await store.getChannelRecord(CHANNEL_INDEX))?.lastSignedCommitmentNumbers).toEqual({
-                "REVOKE:remote": 5,
-                "REVOKE:local": 5,
-            });
-            // The second session moved the local lane to 5, so 4 is a rollback.
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, await holdingReplacement(store, receivedRevocation(4))));
-            expect(refusal.code).toBe("stale_state");
-            expect(refusal.message).toBe("commitment number 4 is not above the last REVOKE:local signed, 5");
-        });
-
-        it("holds a second session on a revocation slot to its own replacement, logging nothing", async () => {
-            const { engine, store, storage } = await registeredEngine(new InMemorySignerStorage(), ALLOW);
-            await engine.checkAndClaim(KEYS, await holdingReplacement(store, sentRevocation(5)));
-            const stored = new Map(storage.map);
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, receivedRevocation(5)));
-            expect(refusal.code).toBe("stale_state");
-            expect(refusal.message).toBe(
-                "the revocation at slot 5 must follow its replacement, the remote commitment at version 5, and no remote commitment has been signed",
-            );
-            expect(storage.map).toEqual(stored);
-        });
-
-        it("serves a second session at its lane's last number", async () => {
-            const { engine } = await openedEngine(new InMemorySignerStorage(), ALLOW);
-            await engine.checkAndClaim(
-                KEYS,
-                customCommitmentRequest({ forRemote: true, commitmentNumber: 11, settlementLocalShannons: OPENING_SETTLEMENT, tlcIds: [] }),
-            );
-            const own = customCommitmentRequest({
-                forRemote: false,
-                commitmentNumber: 11,
-                settlementLocalShannons: OPENING_SETTLEMENT,
-                tlcIds: [],
-            });
-            await expect(engine.checkAndClaim(KEYS, own)).resolves.toMatchObject({ status: "reused", commitmentNumber: 11 });
-        });
-
-        // Reuse answers fiber's current lifecycle, never a rollback to a slot the lane has left.
-        it("refuses a second session below its lane's last number as stale, writing nothing", async () => {
-            const { engine, storage } = await openedEngine(new InMemorySignerStorage(), ALLOW);
-            await engine.checkAndClaim(
-                KEYS,
-                customCommitmentRequest({ forRemote: true, commitmentNumber: 11, settlementLocalShannons: OPENING_SETTLEMENT, tlcIds: [] }),
-            );
-            const stored = new Map(storage.map);
-            // The opening's slot, which the lane has left.
-            const own = customCommitmentRequest({
-                forRemote: false,
-                commitmentNumber: 10,
-                settlementLocalShannons: OPENING_SETTLEMENT,
-                tlcIds: [],
-            });
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, own));
-            expect(refusal.code).toBe("stale_state");
-            expect(refusal.message).toBe("commitment number 10 is below the last COMMITMENT:local signed, 11");
-            expect(storage.map).toEqual(stored);
-        });
-
-        it.each([
-            // The same message under another aggregated nonce: a second session over the view's last version.
-            [
-                "its view's version",
-                thirdSession,
-                "stale_state",
-                "the remote commitment's version 0 is not one above the last one signed in its view, 0",
-            ],
-            [
-                "the pins",
-                () =>
-                    signedRequest(
-                        {
-                            kind: "commitment_tx",
-                            input: { ...ckbCommitment(), forRemote: false, commitmentNumber: 0, commitmentFeeRate: 1001n },
-                        },
-                        0,
-                    ),
-                "policy_refusal",
-                "the request states commitmentFeeRate 1001, but the channel pinned 1000",
-            ],
-            [
-                "the balance rule",
-                () =>
-                    customCommitmentRequest({ forRemote: false, commitmentNumber: 0, settlementLocalShannons: "61999999999", tlcIds: [] }),
-                "policy_refusal",
-                "the local commitment lowers the holdings by 1 shannons, which no offered TLC took",
-            ],
-            [
-                "the close rule",
-                () => signedRequest({ kind: "closing_tx", input: { ...ckbClose(), localCapacityShannons: 71_799_999_999n } }, 0),
-                "policy_refusal",
-                `the close pays the device 71799999999 shannons, below the ${FUNDED} of the remote commitment by more than the 100000000 its fee may take`,
-            ],
-        ])("holds a second session to %s, as a first one, writing nothing", async (_, request, code, message) => {
-            const { engine, storage } = await registeredEngine(new InMemorySignerStorage(), ALLOW);
-            await engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote"));
-            const stored = new Map(storage.map);
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, request()));
-            expect(refusal.code).toBe(code);
-            expect(refusal.message).toBe(message);
-            expect(storage.map).toEqual(stored);
-        });
-
-        it("files the channel on the intents a reused commitment shows, as a fresh one does", async () => {
-            const { engine, store } = await openedEngine(new InMemorySignerStorage(), ALLOW);
-            await engine.recordDebitIntent(OFFERED_HASH, OFFERED_AMOUNT);
-            await engine.checkAndClaim(
-                KEYS,
-                customCommitmentRequest({ forRemote: true, commitmentNumber: 11, settlementLocalShannons: OPENING_SETTLEMENT, tlcIds: [] }),
-            );
-            const own = customCommitmentRequest({
-                forRemote: false,
-                commitmentNumber: 11,
-                settlementLocalShannons: "60500000000",
-                tlcIds: [OFFERED_TLC_ID],
-            });
-            await expect(engine.checkAndClaim(KEYS, own)).resolves.toMatchObject({ status: "reused" });
-            await expect(store.getDebitIntent(OFFERED_HASH.slice(0, 40))).resolves.toMatchObject({ channelIndexes: [CHANNEL_INDEX] });
-            expect((await store.getChannelRecord(CHANNEL_INDEX))?.views.local.tlcs).toHaveLength(1);
-        });
-
-        it.each([
-            ["an unknown mode", { nonceReuse: "warn" as never }, new TypeError("options.nonceReuse must be one of refuse, allow")],
-            ["a null mode", { nonceReuse: null as never }, new TypeError("options.nonceReuse must be one of refuse, allow")],
-            ["options that are no object", null as never, new TypeError("options must be an object")],
-        ])("rejects %s", (_, options, error) => {
-            expect(() => new PolicyEngine(new SignerStore(new InMemorySignerStorage()), options)).toThrow(error);
-        });
-    });
-
     describe("check 5: the channel's pins and bounds", () => {
         it.each<[string, () => PolicySignRequest, string, string, string]>([
             [
                 "a commitment on another funding output",
                 () =>
-                    signedRequest(
-                        {
-                            kind: "commitment_tx",
-                            input: { ...ckbCommitment(), fundingOutPoint: { txHash: hexToBytes(FUNDING_TX_HASH), index: 1 } },
-                        },
-                        11,
-                    ),
+                    signedRequest({
+                        kind: "commitment_tx",
+                        input: { ...ckbCommitment(), fundingOutPoint: { txHash: hexToBytes(FUNDING_TX_HASH), index: 1 } },
+                    }),
                 "fundingOutPoint",
                 `${FUNDING_TX_HASH}:1`,
                 `${FUNDING_TX_HASH}:0`,
@@ -3763,76 +4016,67 @@ describe("checkAndClaim", () => {
             [
                 "a commitment on another funding tx",
                 () =>
-                    signedRequest(
-                        {
-                            kind: "commitment_tx",
-                            input: { ...ckbCommitment(), fundingOutPoint: { txHash: hexToBytes("11".repeat(32)), index: 0 } },
-                        },
-                        11,
-                    ),
+                    signedRequest({
+                        kind: "commitment_tx",
+                        input: { ...ckbCommitment(), fundingOutPoint: { txHash: hexToBytes("11".repeat(32)), index: 0 } },
+                    }),
                 "fundingOutPoint",
                 `${"11".repeat(32)}:0`,
                 `${FUNDING_TX_HASH}:0`,
             ],
             [
                 "a commitment over more liquid capacity",
-                () => signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), liquidCapacityShannons: 80_500_000_001n } }, 11),
+                () => signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), liquidCapacityShannons: 80_500_000_001n } }),
                 "liquidCapacityShannons",
                 "80500000001",
                 "80500000000",
             ],
             [
                 "a commitment over a larger reserve",
-                () => signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), localReservedCkbShannons: 9_900_000_001n } }, 11),
+                () => signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), localReservedCkbShannons: 10_000_000_001n } }),
                 "fundingCapacityShannons",
-                "96700000001",
-                "96700000000",
+                "96800000001",
+                "96800000000",
             ],
             [
                 "a commitment moving reserve from one side to the other",
                 () =>
-                    signedRequest(
-                        {
-                            kind: "commitment_tx",
-                            input: {
-                                ...ckbCommitment(),
-                                localReservedCkbShannons: 9_900_000_001n,
-                                remoteReservedCkbShannons: 6_299_999_999n,
-                            },
+                    signedRequest({
+                        kind: "commitment_tx",
+                        input: {
+                            ...ckbCommitment(),
+                            localReservedCkbShannons: 10_000_000_001n,
+                            remoteReservedCkbShannons: 6_299_999_999n,
                         },
-                        11,
-                    ),
+                    }),
                 "localReservedCkbShannons",
-                "9900000001",
-                "9900000000",
+                "10000000001",
+                "10000000000",
             ],
             [
                 "a commitment under another peer funding key",
-                () =>
-                    signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), remoteFundingPubkey: OTHER_FUNDING_PUBKEY } }, 11),
+                () => signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), remoteFundingPubkey: OTHER_FUNDING_PUBKEY } }),
                 "remoteFundingPubkey",
                 bytesToHex(OTHER_FUNDING_PUBKEY),
                 digest.remote.funding_pubkey,
             ],
             [
                 "a commitment under another peer TLC base key",
-                () =>
-                    signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), remoteTlcBasePubkey: OTHER_FUNDING_PUBKEY } }, 11),
+                () => signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), remoteTlcBasePubkey: OTHER_FUNDING_PUBKEY } }),
                 "remoteTlcBasePubkey",
                 bytesToHex(OTHER_FUNDING_PUBKEY),
                 digest.remote.tlc_base_pubkey,
             ],
             [
                 "a commitment with another delay",
-                () =>
-                    signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), commitmentDelayEpoch: 13_194_189_864_967n } }, 11),
+                () => signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), commitmentDelayEpoch: 13_194_189_864_967n } }),
                 "commitmentDelayEpoch",
                 "13194189864967",
                 "1099511627777",
             ],
             [
                 "a commitment at another fee rate",
-                () => signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), commitmentFeeRate: 1001n } }, 11),
+                () => signedRequest({ kind: "commitment_tx", input: { ...ckbCommitment(), commitmentFeeRate: 1001n } }),
                 "commitmentFeeRate",
                 "1001",
                 "1000",
@@ -3840,19 +4084,14 @@ describe("checkAndClaim", () => {
             [
                 "a commitment of a UDT channel",
                 () =>
-                    signedRequest(
-                        {
-                            kind: "commitment_tx",
-                            input: {
-                                ...ckbCommitment(),
-                                udtTypeScript: toCommitmentTxInput(
-                                    caseOf(digest.commitment_cases, "udt, two tlcs, for remote"),
-                                    digest.remote,
-                                ).udtTypeScript,
-                            },
+                    signedRequest({
+                        kind: "commitment_tx",
+                        input: {
+                            ...ckbCommitment(),
+                            udtTypeScript: toCommitmentTxInput(caseOf(digest.commitment_cases, "udt, two tlcs, for remote"), digest.remote)
+                                .udtTypeScript,
                         },
-                        11,
-                    ),
+                    }),
                 "udtTypeScript",
                 UDT_SCRIPT_PIN,
                 "null",
@@ -3860,20 +4099,17 @@ describe("checkAndClaim", () => {
             [
                 "a close on another funding output",
                 () =>
-                    signedRequest(
-                        {
-                            kind: "closing_tx",
-                            input: { ...ckbClose(), fundingOutPoint: { txHash: hexToBytes(FUNDING_TX_HASH), index: 1 } },
-                        },
-                        11,
-                    ),
+                    signedRequest({
+                        kind: "closing_tx",
+                        input: { ...ckbClose(), fundingOutPoint: { txHash: hexToBytes(FUNDING_TX_HASH), index: 1 } },
+                    }),
                 "fundingOutPoint",
                 `${FUNDING_TX_HASH}:1`,
                 `${FUNDING_TX_HASH}:0`,
             ],
             [
                 "a close under another peer funding key",
-                () => signedRequest({ kind: "closing_tx", input: { ...ckbClose(), remoteFundingPubkey: OTHER_FUNDING_PUBKEY } }, 11),
+                () => signedRequest({ kind: "closing_tx", input: { ...ckbClose(), remoteFundingPubkey: OTHER_FUNDING_PUBKEY } }),
                 "remoteFundingPubkey",
                 bytesToHex(OTHER_FUNDING_PUBKEY),
                 digest.remote.funding_pubkey,
@@ -3881,13 +4117,10 @@ describe("checkAndClaim", () => {
             [
                 "a close paying the device to another script",
                 () =>
-                    signedRequest(
-                        {
-                            kind: "closing_tx",
-                            input: { ...ckbClose(), localCloseScript: { ...CLOSE_SCRIPT, args: new Uint8Array(20) } },
-                        },
-                        11,
-                    ),
+                    signedRequest({
+                        kind: "closing_tx",
+                        input: { ...ckbClose(), localCloseScript: { ...CLOSE_SCRIPT, args: new Uint8Array(20) } },
+                    }),
                 "localCloseScript",
                 "4900000010000000300000003100000074d3f63a22681bdb6ff6512866db95264338cfaee12f71e28b9f23c414990c9c0114000000" +
                     "00".repeat(20),
@@ -3897,13 +4130,10 @@ describe("checkAndClaim", () => {
             [
                 "a close paying the peer to another script",
                 () =>
-                    signedRequest(
-                        {
-                            kind: "closing_tx",
-                            input: { ...ckbClose(), remoteCloseScript: { ...ckbClose().remoteCloseScript, args: new Uint8Array(32) } },
-                        },
-                        11,
-                    ),
+                    signedRequest({
+                        kind: "closing_tx",
+                        input: { ...ckbClose(), remoteCloseScript: { ...ckbClose().remoteCloseScript, args: new Uint8Array(32) } },
+                    }),
                 "remoteCloseScript",
                 "55000000100000003000000031000000014f879c667f549df6067c1797534f2b2de2312feff188d100669d4b8ad6f045" +
                     "0220000000" +
@@ -3912,7 +4142,7 @@ describe("checkAndClaim", () => {
             ],
             [
                 "a close paying the peer to the device's own script",
-                () => signedRequest({ kind: "closing_tx", input: { ...ckbClose(), remoteCloseScript: CLOSE_SCRIPT } }, 11),
+                () => signedRequest({ kind: "closing_tx", input: { ...ckbClose(), remoteCloseScript: CLOSE_SCRIPT } }),
                 "remoteCloseScript",
                 REGISTERED_PINS.localCloseScript,
                 REMOTE_CLOSE_SCRIPT_PIN,
@@ -3921,17 +4151,14 @@ describe("checkAndClaim", () => {
             [
                 "a close on another funding output, paying the peer to another script",
                 () =>
-                    signedRequest(
-                        {
-                            kind: "closing_tx",
-                            input: {
-                                ...ckbClose(),
-                                fundingOutPoint: { txHash: hexToBytes(FUNDING_TX_HASH), index: 1 },
-                                remoteCloseScript: CLOSE_SCRIPT,
-                            },
+                    signedRequest({
+                        kind: "closing_tx",
+                        input: {
+                            ...ckbClose(),
+                            fundingOutPoint: { txHash: hexToBytes(FUNDING_TX_HASH), index: 1 },
+                            remoteCloseScript: CLOSE_SCRIPT,
                         },
-                        11,
-                    ),
+                    }),
                 "fundingOutPoint",
                 `${FUNDING_TX_HASH}:1`,
                 `${FUNDING_TX_HASH}:0`,
@@ -3943,7 +4170,7 @@ describe("checkAndClaim", () => {
                     const tx = toTransaction(caseOf(digest.shutdown_cases, "ckb").transaction);
                     const swapped = { ...tx, outputs: [...tx.outputs].reverse(), outputsData: [...tx.outputsData].reverse() };
                     const input = readClosingTx(KEYS, REMOTE_FUNDING_PUBKEY, swapped);
-                    const request = signedRequest({ kind: "closing_tx", input }, 11);
+                    const request = signedRequest({ kind: "closing_tx", input });
                     expect(request.session.message).toEqual(computeTxMessage(swapped));
                     return request;
                 },
@@ -3954,45 +4181,42 @@ describe("checkAndClaim", () => {
             [
                 "a revocation of a UDT channel",
                 () =>
-                    signedRequest(
-                        {
-                            kind: "revocation",
-                            input: {
-                                ...ckbRevocation(),
-                                udtTypeScript: toRevocationInput(caseOf(digest.revocation_cases, "udt, receive side"), digest.remote)
-                                    .udtTypeScript,
-                            },
+                    signedRequest({
+                        kind: "revocation",
+                        input: {
+                            ...ckbRevocation(),
+                            udtTypeScript: toRevocationInput(caseOf(digest.revocation_cases, "udt, receive side"), digest.remote)
+                                .udtTypeScript,
                         },
-                        5,
-                    ),
+                    }),
                 "udtTypeScript",
                 UDT_SCRIPT_PIN,
                 "null",
             ],
             [
                 "a received revocation sweeping to another script than the device's",
-                () => signedRequest({ kind: "revocation", input: { ...ckbRevocation(), forRemote: true } }, 5),
+                () => signedRequest({ kind: "revocation", input: { ...ckbRevocation(), forRemote: true } }),
                 "localCloseScript",
                 REMOTE_CLOSE_SCRIPT_PIN,
                 REGISTERED_PINS.localCloseScript,
             ],
             [
                 "a revocation over more liquid capacity",
-                () => signedRequest({ kind: "revocation", input: { ...ckbRevocation(), liquidCapacityShannons: 80_500_000_001n } }, 5),
+                () => signedRequest({ kind: "revocation", input: { ...ckbRevocation(), liquidCapacityShannons: 80_500_000_001n } }),
                 "liquidCapacityShannons",
                 "80500000001",
                 "80500000000",
             ],
             [
                 "a revocation with another delay",
-                () => signedRequest({ kind: "revocation", input: { ...ckbRevocation(), commitmentDelayEpoch: 13_194_189_864_967n } }, 5),
+                () => signedRequest({ kind: "revocation", input: { ...ckbRevocation(), commitmentDelayEpoch: 13_194_189_864_967n } }),
                 "commitmentDelayEpoch",
                 "13194189864967",
                 "1099511627777",
             ],
             [
                 "a revocation at another fee rate",
-                () => signedRequest({ kind: "revocation", input: { ...ckbRevocation(), commitmentFeeRate: 1001n } }, 5),
+                () => signedRequest({ kind: "revocation", input: { ...ckbRevocation(), commitmentFeeRate: 1001n } }),
                 "commitmentFeeRate",
                 "1001",
                 "1000",
@@ -4000,21 +4224,17 @@ describe("checkAndClaim", () => {
             [
                 "an announcement of another funding output",
                 () =>
-                    signedRequest(
-                        {
-                            kind: "channel_announcement",
-                            input: { ...ckbAnnouncement(), fundingOutPoint: { txHash: hexToBytes(FUNDING_TX_HASH), index: 1 } },
-                        },
-                        0,
-                    ),
+                    signedRequest({
+                        kind: "channel_announcement",
+                        input: { ...ckbAnnouncement(), fundingOutPoint: { txHash: hexToBytes(FUNDING_TX_HASH), index: 1 } },
+                    }),
                 "fundingOutPoint",
                 `${FUNDING_TX_HASH}:1`,
                 `${FUNDING_TX_HASH}:0`,
             ],
             [
                 "an announcement of another capacity",
-                () =>
-                    signedRequest({ kind: "channel_announcement", input: { ...ckbAnnouncement(), capacityShannons: 80_500_000_001n } }, 0),
+                () => signedRequest({ kind: "channel_announcement", input: { ...ckbAnnouncement(), capacityShannons: 80_500_000_001n } }),
                 "liquidCapacityShannons",
                 "80500000001",
                 "80500000000",
@@ -4022,10 +4242,10 @@ describe("checkAndClaim", () => {
             [
                 "an announcement under another peer funding key",
                 () =>
-                    signedRequest(
-                        { kind: "channel_announcement", input: { ...ckbAnnouncement(), remoteFundingPubkey: OTHER_FUNDING_PUBKEY } },
-                        0,
-                    ),
+                    signedRequest({
+                        kind: "channel_announcement",
+                        input: { ...ckbAnnouncement(), remoteFundingPubkey: OTHER_FUNDING_PUBKEY },
+                    }),
                 "remoteFundingPubkey",
                 bytesToHex(OTHER_FUNDING_PUBKEY),
                 digest.remote.funding_pubkey,
@@ -4047,19 +4267,19 @@ describe("checkAndClaim", () => {
                 ...ckbCommitment(),
                 commitmentNumber: 0,
                 settlementLocalShannons: 0n,
-                localReservedCkbShannons: 71_900_000_000n,
+                localReservedCkbShannons: 72_000_000_000n,
             };
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input }, 0)));
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input })));
             expect(refusal.code).toBe("policy_refusal");
-            expect(refusal.message).toBe("the request states localReservedCkbShannons 71900000000, but the channel pinned 9900000000");
+            expect(refusal.message).toBe("the request states localReservedCkbShannons 72000000000, but the channel pinned 10000000000");
             expect(storage.map).toEqual(stored);
         });
 
         it.each([
-            ["a revocation it sends, whose payout is the peer's", () => signedRequest({ kind: "revocation", input: ckbRevocation() }, 5)],
+            ["a revocation it sends, whose payout is the peer's", () => signedRequest({ kind: "revocation", input: ckbRevocation() })],
             ["a revocation it receives, sweeping to its own script", () => receivedRevocation(5)],
-            ["a close to its own script and the peer's pinned one", () => signedRequest({ kind: "closing_tx", input: ckbClose() }, 11)],
-            ["an announcement", () => signedRequest({ kind: "channel_announcement", input: ckbAnnouncement() }, 0)],
+            ["a close to its own script and the peer's pinned one", () => signedRequest({ kind: "closing_tx", input: ckbClose() })],
+            ["an announcement", () => signedRequest({ kind: "channel_announcement", input: ckbAnnouncement() })],
         ])("signs %s that states every pinned value as pinned", async (_, request) => {
             const { engine, store } = await opened();
             await expect(engine.checkAndClaim(KEYS, await holdingReplacement(store, request()))).resolves.toMatchObject({
@@ -4084,7 +4304,6 @@ describe("checkAndClaim", () => {
                     fundingCapacityShannons: OPENED_PINS.fundingCapacityShannons,
                     remoteFundingPubkey: OPENED_PINS.remoteFundingPubkey,
                     commitmentDelayEpoch: OPENED_PINS.commitmentDelayEpoch,
-                    lockLayout: "legacy",
                 },
             ],
             [
@@ -4116,9 +4335,9 @@ describe("checkAndClaim", () => {
         });
 
         it("signs a commitment fee of exactly half the reserve's margin", async () => {
-            const { engine } = await registered(new InMemorySignerStorage(), FUNDED, { ...TERMS, commitmentFeeRate: 109_649_124n });
-            const input = { ...ckbCommitment(), commitmentNumber: 0, commitmentFeeRate: 109_649_124n };
-            await expect(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input }, 0))).resolves.toMatchObject({
+            const { engine } = await registered(new InMemorySignerStorage(), FUNDED, { ...TERMS, commitmentFeeRate: 109_409_192n });
+            const input = { ...ckbCommitment(), commitmentNumber: 0, commitmentFeeRate: 109_409_192n };
+            await expect(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input }))).resolves.toMatchObject({
                 status: "fresh",
             });
         });
@@ -4126,11 +4345,11 @@ describe("checkAndClaim", () => {
         it("refuses a commitment fee one shannon past it, even at the rate the host pinned, writing nothing", async () => {
             const { engine, storage } = await registered(new InMemorySignerStorage(), FUNDED, {
                 ...TERMS,
-                commitmentFeeRate: 109_649_125n,
+                commitmentFeeRate: 109_409_193n,
             });
             const stored = new Map(storage.map);
-            const input = { ...ckbCommitment(), commitmentNumber: 0, commitmentFeeRate: 109_649_125n };
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input }, 0)));
+            const input = { ...ckbCommitment(), commitmentNumber: 0, commitmentFeeRate: 109_409_193n };
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input })));
             expect(refusal.code).toBe("policy_refusal");
             expect(refusal.message).toBe("the commitment fee is 50000001 shannons, above the 50000000 the reserve keeps for it");
             expect(storage.map).toEqual(stored);
@@ -4141,52 +4360,49 @@ describe("checkAndClaim", () => {
             [
                 "a commitment",
                 () =>
-                    signedRequest(
-                        { kind: "commitment_tx", input: { ...ckbCommitment(), commitmentFeeRate: 109_649_124n, cellDepsCount: 3 } },
-                        11,
-                    ),
+                    signedRequest({
+                        kind: "commitment_tx",
+                        input: { ...ckbCommitment(), commitmentFeeRate: 109_409_192n, cellDepsCount: 3 },
+                    }),
             ],
             [
                 "a revocation",
                 () =>
-                    signedRequest(
-                        { kind: "revocation", input: { ...ckbRevocation(), commitmentFeeRate: 109_649_124n, cellDepsCount: 3 } },
-                        5,
-                    ),
+                    signedRequest({ kind: "revocation", input: { ...ckbRevocation(), commitmentFeeRate: 109_409_192n, cellDepsCount: 3 } }),
             ],
         ])("refuses %s whose cell deps alone push the pinned rate's fee past the bound", async (_, request) => {
-            const { engine, store } = await registered(new InMemorySignerStorage(), FUNDED, { ...TERMS, commitmentFeeRate: 109_649_124n });
-            const opening = { ...ckbCommitment(), commitmentNumber: 10, commitmentFeeRate: 109_649_124n };
-            await engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input: opening }, 10));
+            const { engine, store } = await registered(new InMemorySignerStorage(), FUNDED, { ...TERMS, commitmentFeeRate: 109_409_192n });
+            const opening = { ...ckbCommitment(), commitmentNumber: 10, commitmentFeeRate: 109_409_192n };
+            await engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input: opening }));
             const refusal = await refusalOf(engine.checkAndClaim(KEYS, await holdingReplacement(store, request())));
-            expect(refusal.message).toBe("the commitment fee is 54057018 shannons, above the 50000000 the reserve keeps for it");
+            expect(refusal.message).toBe("the commitment fee is 54048140 shannons, above the 50000000 the reserve keeps for it");
         });
 
         // The tx states no fee rate: the 1 CKB the reserve keeps for the close fee is read off what the close pays the device.
         it("signs a close paying the device its exposure less the 1 CKB its fee may take", async () => {
             const { engine } = await opened();
-            const request = signedRequest({ kind: "closing_tx", input: { ...ckbClose(), localCapacityShannons: 71_800_000_000n } }, 11);
+            const request = signedRequest({ kind: "closing_tx", input: { ...ckbClose(), localCapacityShannons: 71_900_000_000n } });
             await expect(engine.checkAndClaim(KEYS, request)).resolves.toMatchObject({ status: "fresh" });
         });
 
         it("refuses a close paying the device one shannon less, whatever the peer is paid, writing nothing", async () => {
             const { engine, storage } = await opened();
             const stored = new Map(storage.map);
-            const request = signedRequest(
-                { kind: "closing_tx", input: { ...ckbClose(), localCapacityShannons: 71_799_999_999n, remoteCapacityShannons: 0n } },
-                11,
-            );
+            const request = signedRequest({
+                kind: "closing_tx",
+                input: { ...ckbClose(), localCapacityShannons: 71_899_999_999n, remoteCapacityShannons: 0n },
+            });
             const refusal = await refusalOf(engine.checkAndClaim(KEYS, request));
             expect(refusal.code).toBe("policy_refusal");
             expect(refusal.message).toBe(
-                `the close pays the device 71799999999 shannons, below the ${FUNDED} of the remote commitment by more than the 100000000 its fee may take`,
+                `the close pays the device 71899999999 shannons, below the ${FUNDED} of the remote commitment by more than the 100000000 its fee may take`,
             );
             expect(storage.map).toEqual(stored);
         });
 
         it("leaves the peer's output to the peer", async () => {
             const { engine } = await opened();
-            const request = signedRequest({ kind: "closing_tx", input: { ...ckbClose(), remoteCapacityShannons: 0n } }, 11);
+            const request = signedRequest({ kind: "closing_tx", input: { ...ckbClose(), remoteCapacityShannons: 0n } });
             await expect(engine.checkAndClaim(KEYS, request)).resolves.toMatchObject({ status: "fresh" });
         });
 
@@ -4200,7 +4416,7 @@ describe("checkAndClaim", () => {
                 tlcIds: [OFFERED_TLC_ID],
             }).operation as Extract<SignOperation, { kind: "commitment_tx" }>;
             const inflated = { ...input, settlementRemoteShannons: input.settlementRemoteShannons + 1n };
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input: inflated }, 11)));
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input: inflated })));
             expect(refusal.message).toBe(
                 "the commitment's settlement pays 80500000001 shannons with its TLCs, above the channel's liquid capacity of 80500000000",
             );
@@ -4210,7 +4426,7 @@ describe("checkAndClaim", () => {
         it("signs a commitment that pays out less than the liquid capacity", async () => {
             const { engine } = await opened();
             const input = { ...ckbCommitment(), settlementRemoteShannons: 18_499_999_999n };
-            await expect(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input }, 11))).resolves.toMatchObject({
+            await expect(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input }))).resolves.toMatchObject({
                 status: "fresh",
             });
         });
@@ -4224,7 +4440,7 @@ describe("checkAndClaim", () => {
                 settlementLocalShannons: 0n,
                 settlementRemoteShannons: 0n,
             };
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input }, 11)));
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input })));
             expect(refusal.message).toBe("the request states liquidCapacityShannons 0, but the channel pinned 80500000000");
         });
     });
@@ -4255,10 +4471,10 @@ describe("checkAndClaim", () => {
         );
 
         it.each([
-            ["one shannon more", true, "62000000001", "71900000001"],
-            ["one shannon less", true, "61999999999", "71899999999"],
-            ["one shannon more", false, "62000000001", "71900000001"],
-            ["one shannon less", false, "61999999999", "71899999999"],
+            ["one shannon more", true, "62000000001", "72000000001"],
+            ["one shannon less", true, "61999999999", "71999999999"],
+            ["one shannon more", false, "62000000001", "72000000001"],
+            ["one shannon less", false, "61999999999", "71999999999"],
         ])("refuses a first commitment paying the device %s than it funded (for remote: %s)", async (_, forRemote, settlement, paid) => {
             const { engine, storage } = await registered();
             const stored = new Map(storage.map);
@@ -4273,10 +4489,10 @@ describe("checkAndClaim", () => {
         });
 
         it("refuses the opening the node states when the device funded another amount", async () => {
-            const { engine } = await registered(new InMemorySignerStorage(), "71900000001");
+            const { engine } = await registered(new InMemorySignerStorage(), "72000000001");
             const refusal = await refusalOf(engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote")));
             expect(refusal.message).toBe(
-                "the channel's first commitment pays the device 71900000000 shannons, not the 71900000001 it funded",
+                "the channel's first commitment pays the device 72000000000 shannons, not the 72000000001 it funded",
             );
         });
 
@@ -4295,13 +4511,13 @@ describe("checkAndClaim", () => {
             expect(refusal.message).toBe("the remote commitment lowers the holdings by 1 shannons, which no offered TLC took");
         });
 
-        // Only the commitment slot opens a channel.
+        // Only a commitment opens a channel: the others sign none, and a revocation follows one.
         it.each([
             ["an announcement", () => announcementRequest("ckb")],
-            ["a revocation", () => revocationRequest("ckb, send side")],
+            ["a close", () => closingRequest("ckb")],
         ])("judges the first commitment after %s as the opening", async (_, first) => {
-            const { engine, store } = await registered();
-            await engine.checkAndClaim(KEYS, await holdingReplacement(store, first()));
+            const { engine } = await registered();
+            await engine.checkAndClaim(KEYS, first());
             const refusal = await refusalOf(
                 engine.checkAndClaim(
                     KEYS,
@@ -4309,26 +4525,8 @@ describe("checkAndClaim", () => {
                 ),
             );
             expect(refusal.message).toBe(
-                `the channel's first commitment pays the device 71900000001 shannons, not the ${FUNDED} it funded`,
+                `the channel's first commitment pays the device 72000000001 shannons, not the ${FUNDED} it funded`,
             );
-        });
-
-        // A close claims the commitment slot too, leaving the views at the opening state.
-        it("judges a commitment after a close by its view alone", async () => {
-            const { engine } = await registered();
-            await engine.recordDebitIntent(OFFERED_HASH, OFFERED_AMOUNT);
-            await engine.checkAndClaim(KEYS, closingRequest("ckb", { slot: { commitmentNumber: 10, counter: "local" } }));
-            await expect(
-                engine.checkAndClaim(
-                    KEYS,
-                    customCommitmentRequest({
-                        forRemote: true,
-                        commitmentNumber: 11,
-                        settlementLocalShannons: "60500000000",
-                        tlcIds: [OFFERED_TLC_ID],
-                    }),
-                ),
-            ).resolves.toMatchObject({ status: "fresh" });
         });
 
         it("signs a commitment against its view's previous message, and files the channel on its intents", async () => {
@@ -4339,13 +4537,13 @@ describe("checkAndClaim", () => {
             const record = await store.getChannelRecord(CHANNEL_INDEX);
             expect(record?.views).toEqual({
                 remote: {
-                    exposureShannons: "69650000000",
+                    exposureShannons: "69750000000",
                     tlcs: [
                         {
                             direction: "offered",
                             hashAlgorithm: "ckb-hash",
                             boundPaymentHash: OFFERED_HASH.slice(0, 40),
-                            fullPaymentHash: null,
+                            fullPaymentHash: OFFERED_HASH,
                             amountShannons: OFFERED_AMOUNT,
                             expirySeconds: "1723257890",
                         },
@@ -4353,7 +4551,7 @@ describe("checkAndClaim", () => {
                             direction: "offered",
                             hashAlgorithm: "sha256",
                             boundPaymentHash: OTHER_OFFERED_HASH.slice(0, 40),
-                            fullPaymentHash: null,
+                            fullPaymentHash: OTHER_OFFERED_HASH,
                             amountShannons: OTHER_OFFERED_AMOUNT,
                             expirySeconds: "1699999999",
                         },
@@ -4361,7 +4559,7 @@ describe("checkAndClaim", () => {
                             direction: "received",
                             hashAlgorithm: "sha256",
                             boundPaymentHash: RECEIVED_HASH.slice(0, 40),
-                            fullPaymentHash: null,
+                            fullPaymentHash: RECEIVED_HASH,
                             amountShannons: RECEIVED_AMOUNT,
                             expirySeconds: "1750000000",
                         },
@@ -4384,7 +4582,7 @@ describe("checkAndClaim", () => {
                 `the remote commitment offers a TLC under ${OTHER_OFFERED_HASH.slice(0, 40)}, which no debit intent covers`,
             );
             await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
-                signedSessions: {},
+                nonces: poolAfter(openingRequest()),
                 views: { remote: OPENING_VIEW },
             });
             await expect(store.getDebitIntent(OFFERED_HASH.slice(0, 40))).resolves.toMatchObject({ channelIndexes: [] });
@@ -4413,14 +4611,14 @@ describe("checkAndClaim", () => {
                 }),
             );
             await peerRevokes(engine, 11);
-            // Version 12 on slot 13: the device's own commitment took 12.
+            // Under another pool nonce than the device's own commitment at 12.
             const { operation } = customCommitmentRequest({
                 forRemote: true,
                 commitmentNumber: 12,
                 settlementLocalShannons: THREE_TLC_SETTLEMENT,
                 tlcIds: [OFFERED_TLC_ID, OTHER_OFFERED_TLC_ID, RECEIVED_TLC_ID],
             });
-            await engine.checkAndClaim(KEYS, signedRequest(operation, 13));
+            await engine.checkAndClaim(KEYS, signedRequest(operation, THIS_CHANNEL, 1));
             await engine.checkAndClaim(
                 KEYS,
                 customCommitmentRequest({
@@ -4512,6 +4710,38 @@ describe("checkAndClaim", () => {
             });
         });
 
+        // The intent lists the channel once it drew, and its own view is never counted again as another channel's.
+        it("counts a channel's own draw once when it draws again under an intent that lists it", async () => {
+            const { engine } = await opened();
+            await engine.recordDebitIntent(OFFERED_HASH, "3000000000");
+            await engine.checkAndClaim(
+                KEYS,
+                customCommitmentRequest({
+                    forRemote: true,
+                    commitmentNumber: 11,
+                    settlementLocalShannons: "60500000000",
+                    tlcIds: [OFFERED_TLC_ID],
+                }),
+            );
+            await peerRevokes(engine, 11);
+            await engine.checkAndClaim(
+                KEYS,
+                customCommitmentRequest({ forRemote: true, commitmentNumber: 12, settlementLocalShannons: "60500000000", tlcIds: [] }),
+            );
+            await peerRevokes(engine, 12);
+            await expect(
+                engine.checkAndClaim(
+                    KEYS,
+                    customCommitmentRequest({
+                        forRemote: true,
+                        commitmentNumber: 13,
+                        settlementLocalShannons: "59000000000",
+                        tlcIds: [OFFERED_TLC_ID],
+                    }),
+                ),
+            ).resolves.toMatchObject({ status: "fresh" });
+        });
+
         // The node may broadcast either commitment of each channel.
         it("refuses a second channel's view drawing a budget another channel's other view already draws", async () => {
             const { engine } = await opened();
@@ -4555,7 +4785,7 @@ describe("checkAndClaim", () => {
                     },
                 }),
             );
-            await engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
+            await publishChannel(engine, THIS_CHANNEL, CHANNEL_INDEX, TEMPORARY_ID);
             await engine.pinChannelTerms(CHANNEL_ID, TERMS);
             await openChannel(engine);
             await holdingReplacement(new SignerStore(inner), revocationRequest("ckb, send side"));
@@ -4565,9 +4795,9 @@ describe("checkAndClaim", () => {
 
             await expect(engine.checkAndClaim(KEYS, customCommitmentRequest(part))).resolves.toMatchObject({ status: "fresh" });
             expect(revocation).not.toBeNull();
-            await expect(revocation).resolves.toMatchObject({ status: "fresh", context: "REVOKE" });
+            await expect(revocation).resolves.toMatchObject({ status: "fresh" });
             await expect(new SignerStore(inner).getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
-                lastSignedCommitmentNumbers: { "COMMITMENT:local": 11, "REVOKE:remote": 5 },
+                lastSignedCommitmentNumbers: { "revocation:local": 5 },
             });
         });
 
@@ -4598,7 +4828,7 @@ describe("checkAndClaim", () => {
                 },
             };
             const engine = new PolicyEngine(new SignerStore(storage));
-            await engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
+            await publishChannel(engine, THIS_CHANNEL, CHANNEL_INDEX, TEMPORARY_ID);
             await engine.pinChannelTerms(CHANNEL_ID, TERMS);
             await openChannel(engine);
             await engine.recordDebitIntent(OFFERED_HASH, OFFERED_AMOUNT);
@@ -4620,7 +4850,7 @@ describe("checkAndClaim", () => {
                     set: (key: string, value: string) => inner.set(key, value),
                 }),
             );
-            await engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
+            await publishChannel(engine, THIS_CHANNEL, CHANNEL_INDEX, TEMPORARY_ID);
             await engine.pinChannelTerms(CHANNEL_ID, TERMS);
             const request = await holdingReplacement(new SignerStore(inner), revocationRequest("ckb, send side"));
             armed = true;
@@ -4646,13 +4876,12 @@ describe("checkAndClaim", () => {
         });
 
         describe("a released preimage", () => {
-            // The received TLC alone in both views, the opening revoked: the next remote commitment, version 12, takes slot 13.
+            // The received TLC alone in both views, the opening revoked: the next remote commitment is version 12.
             async function holding() {
                 const context = await opened();
                 await recordThreeTlcIntents(context.engine);
                 await context.engine.recordHoldInvoice(RECEIVED_HASH, RECEIVED_AMOUNT, "sha256", INVOICE_INDEX);
                 await holdReceived(context.engine);
-                await peerRevokes(context.engine, 11);
                 await context.engine.markHoldInvoiceReleased(RECEIVED_HASH, RELEASE_TIMING);
                 return context;
             }
@@ -4814,7 +5043,7 @@ describe("checkAndClaim", () => {
                     settlementLocalShannons: "60500000000",
                     tlcIds: [OFFERED_TLC_ID, RECEIVED_TLC_ID],
                 });
-                const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest(operation, 13)));
+                const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest(operation, THIS_CHANNEL, 1)));
                 expect(refusal.message).toBe(
                     "the remote commitment would show an offered TLC beside a held TLC whose preimage was released",
                 );
@@ -4831,7 +5060,7 @@ describe("checkAndClaim", () => {
                         set: (key: string, value: string) => inner.set(key, value),
                     }),
                 );
-                await engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
+                await publishChannel(engine, THIS_CHANNEL, CHANNEL_INDEX, TEMPORARY_ID);
                 await engine.pinChannelTerms(CHANNEL_ID, TERMS);
                 await openChannel(engine);
                 await engine.recordHoldInvoice(RECEIVED_HASH, RECEIVED_AMOUNT, "sha256", INVOICE_INDEX);
@@ -4870,7 +5099,7 @@ describe("checkAndClaim", () => {
                     settlementLocalShannons: OPENING_SETTLEMENT,
                     tlcIds: [],
                 });
-                const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest(operation, 13)));
+                const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest(operation, THIS_CHANNEL, 1)));
                 expect(refusal.message).toBe(
                     `the remote commitment lowers the holdings by ${RECEIVED_AMOUNT} shannons, which no offered TLC took`,
                 );
@@ -4892,26 +5121,66 @@ describe("checkAndClaim", () => {
                 await engine.checkAndClaim(KEYS, customCommitmentRequest(holding(false, 12)));
                 await engine.checkAndClaim(OTHER_KEYS, customCommitmentRequest(holding(true, 11), other));
                 await engine.checkAndClaim(OTHER_KEYS, customCommitmentRequest(holding(false, 12), other));
-                await engine.markHoldInvoiceReleased(RECEIVED_HASH, RELEASE_TIMING);
                 await peerRevokes(engine, 11);
                 await peerRevokes(engine, 11, other);
-                // The first channel's remote commitment pays the invoice; its local one does not yet. Slot 13: the device's own took 12.
+                await engine.markHoldInvoiceReleased(RECEIVED_HASH, RELEASE_TIMING);
+                // The first channel's remote commitment pays the invoice; its local one does not yet.
                 const paid = customCommitmentRequest({
                     forRemote: true,
                     commitmentNumber: 12,
                     settlementLocalShannons: "64250000000",
                     tlcIds: [],
                 });
-                await engine.checkAndClaim(KEYS, signedRequest(paid.operation, 13));
+                await engine.checkAndClaim(KEYS, signedRequest(paid.operation, THIS_CHANNEL, 1));
 
                 const dropped = customCommitmentRequest(
                     { forRemote: true, commitmentNumber: 12, settlementLocalShannons: OPENING_SETTLEMENT, tlcIds: [] },
                     other,
                 );
-                const refusal = await refusalOf(engine.checkAndClaim(OTHER_KEYS, signedRequest(dropped.operation, 13, other)));
+                const refusal = await refusalOf(engine.checkAndClaim(OTHER_KEYS, signedRequest(dropped.operation, other, 1)));
                 expect(refusal.message).toBe(
                     `the remote commitment lowers the holdings by ${RECEIVED_AMOUNT} shannons, which no offered TLC took`,
                 );
+            });
+
+            it("signs a channel dropping the invoice's TLC once every commitment another channel holds has paid it", async () => {
+                const { engine } = await opened();
+                await addOtherChannel(engine);
+                await engine.recordHoldInvoice(RECEIVED_HASH, RECEIVED_AMOUNT, "sha256", INVOICE_INDEX);
+                const other = { keys: OTHER_KEYS, channelId: OTHER_CHANNEL_ID };
+                const holding = (forRemote: boolean, commitmentNumber: number) => ({
+                    forRemote,
+                    commitmentNumber,
+                    settlementLocalShannons: OPENING_SETTLEMENT,
+                    tlcIds: [RECEIVED_TLC_ID],
+                });
+                await engine.checkAndClaim(KEYS, customCommitmentRequest(holding(true, 11)));
+                await engine.checkAndClaim(KEYS, customCommitmentRequest(holding(false, 12)));
+                await engine.checkAndClaim(OTHER_KEYS, customCommitmentRequest(holding(true, 11), other));
+                await engine.checkAndClaim(OTHER_KEYS, customCommitmentRequest(holding(false, 12), other));
+                await peerRevokes(engine, 11);
+                await peerRevokes(engine, 11, other);
+                await engine.markHoldInvoiceReleased(RECEIVED_HASH, RELEASE_TIMING);
+                // Both of the first channel's commitments pay the invoice.
+                const paid = customCommitmentRequest({
+                    forRemote: true,
+                    commitmentNumber: 12,
+                    settlementLocalShannons: "64250000000",
+                    tlcIds: [],
+                });
+                await engine.checkAndClaim(KEYS, signedRequest(paid.operation, THIS_CHANNEL, 1));
+                await engine.checkAndClaim(
+                    KEYS,
+                    customCommitmentRequest({ forRemote: false, commitmentNumber: 14, settlementLocalShannons: "64250000000", tlcIds: [] }),
+                );
+
+                const dropped = customCommitmentRequest(
+                    { forRemote: true, commitmentNumber: 12, settlementLocalShannons: OPENING_SETTLEMENT, tlcIds: [] },
+                    other,
+                );
+                await expect(engine.checkAndClaim(OTHER_KEYS, signedRequest(dropped.operation, other, 1))).resolves.toMatchObject({
+                    status: "fresh",
+                });
             });
 
             it("signs one that pays for it, and records the credit", async () => {
@@ -4922,7 +5191,7 @@ describe("checkAndClaim", () => {
                     settlementLocalShannons: "64250000000",
                     tlcIds: [],
                 });
-                await engine.checkAndClaim(KEYS, signedRequest(operation, 13));
+                await engine.checkAndClaim(KEYS, signedRequest(operation, THIS_CHANNEL, 1));
                 const record = await store.getChannelRecord(CHANNEL_INDEX);
                 expect(record?.views.remote.creditedShannons).toEqual({ [RECEIVED_HASH.slice(0, 40)]: RECEIVED_AMOUNT });
             });
@@ -4937,18 +5206,17 @@ describe("checkAndClaim", () => {
             const views = { ...(record as ChannelPolicyRecord).views, futureView: "x" } as unknown as ChannelPolicyRecord["views"];
             await store.setChannelRecord(CHANNEL_INDEX, { ...(record as ChannelPolicyRecord), views });
 
-            await peerRevokes(engine, 11);
             await engine.markHoldInvoiceReleased(RECEIVED_HASH, RELEASE_TIMING);
             await engine.closeDebitIntent(OFFERED_HASH);
             await engine.recordDebitIntent(OFFERED_HASH, OFFERED_AMOUNT);
-            // Slot 13: the device's own commitment took 12.
+            // Under another pool nonce than the device's own commitment at 12.
             const { operation } = customCommitmentRequest({
                 forRemote: true,
                 commitmentNumber: 12,
                 settlementLocalShannons: "64250000000",
                 tlcIds: [],
             });
-            await expect(engine.checkAndClaim(KEYS, signedRequest(operation, 13))).resolves.toMatchObject({ status: "fresh" });
+            await expect(engine.checkAndClaim(KEYS, signedRequest(operation, THIS_CHANNEL, 1))).resolves.toMatchObject({ status: "fresh" });
         });
 
         it("refuses a cooperative close that pays the device less than a view showed, past its fee", async () => {
@@ -4966,11 +5234,9 @@ describe("checkAndClaim", () => {
                 KEYS,
                 customCommitmentRequest({ forRemote: false, commitmentNumber: 11, settlementLocalShannons: "64250000000", tlcIds: [] }),
             );
-            const refusal = await refusalOf(
-                engine.checkAndClaim(KEYS, closingRequest("ckb", { slot: { commitmentNumber: 12, counter: "local" } })),
-            );
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, closingRequest("ckb")));
             expect(refusal.message).toBe(
-                `the close pays the device ${CLOSE_LOCAL_CAPACITY} shannons, below the 74150000000 of the local commitment by more than the 100000000 its fee may take`,
+                `the close pays the device ${CLOSE_LOCAL_CAPACITY} shannons, below the 74250000000 of the local commitment by more than the 100000000 its fee may take`,
             );
         });
 
@@ -4978,9 +5244,7 @@ describe("checkAndClaim", () => {
             const { engine } = await opened();
             await recordThreeTlcIntents(engine);
             await engine.checkAndClaim(KEYS, threeTlcRequest());
-            const refusal = await refusalOf(
-                engine.checkAndClaim(KEYS, closingRequest("ckb", { slot: { commitmentNumber: 12, counter: "local" } })),
-            );
+            const refusal = await refusalOf(engine.checkAndClaim(KEYS, closingRequest("ckb")));
             expect(refusal.message).toBe("a cooperative close while the remote commitment still lists TLCs");
         });
 
@@ -5004,273 +5268,22 @@ describe("checkAndClaim", () => {
         });
     });
 
-    describe("the lock layout", () => {
-        const FULL_HASH_OPENING = caseOf(digest.commitment_cases, "ckb, no tlcs, for remote, full payment hash");
-        // The full-hash opening's settlement plus its local reserve, 1 CKB above the legacy channel's.
-        const FUNDED_FULL_HASH = fundedShannonsOf(FULL_HASH_OPENING);
-        const OPENED_FULL_HASH_PINS: ChannelPins = {
-            ...OPENED_PINS,
-            fundedShannons: FUNDED_FULL_HASH,
-            fundingCapacityShannons: "96800000000",
-            lockLayout: "fullPaymentHash",
-        };
-        const OPENING_FULL_HASH_VIEW = { exposureShannons: FUNDED_FULL_HASH, tlcs: [], chargedShannons: {}, creditedShannons: {} };
-        const TWIN_OFFERED_HASH = OFFERED_HASH.slice(0, 40) + "00".repeat(12);
-        const TWIN_RECEIVED_HASH = RECEIVED_HASH.slice(0, 40) + "00".repeat(12);
-
-        function fullHashCommitment(): Extract<SignOperation, { kind: "commitment_tx" }>["input"] {
-            return { ...toCommitmentTxInput(FULL_HASH_OPENING, digest.remote), commitmentNumber: 11 };
-        }
-
-        // The full-hash opening's channel with TLCs of the three-TLC full-hash case, some with their unbound bytes moved.
-        function fullHashRequest(
-            commitmentNumber: number,
-            settlementLocalShannons: string,
-            hashes: Record<number, string>,
-        ): PolicySignRequest {
-            const base = toCommitmentTxInput(FULL_HASH_OPENING, digest.remote);
-            const tlcs = caseOf(digest.commitment_cases, "ckb, three tlcs, for remote, full payment hash")
-                .tlcs.filter((tlc) => tlc.id in hashes)
-                .map((tlc) => ({ ...toTlc(tlc), paymentHash: hexToBytes(hashes[tlc.id] as string) }));
-            const settlementLocal = BigInt(settlementLocalShannons);
-            const input = {
-                ...base,
-                commitmentNumber,
-                settlementLocalShannons: settlementLocal,
-                settlementRemoteShannons:
-                    base.liquidCapacityShannons - settlementLocal - tlcs.reduce((sum, tlc) => sum + tlc.amountShannons, 0n),
-                tlcs,
-            };
-            return signedRequest({ kind: "commitment_tx", input }, commitmentNumber);
-        }
-
-        async function registeredFullHash() {
-            const context = newEngine();
-            await context.engine.registerChannel(CHANNEL_ID, CHANNEL_INDEX, FUNDED_FULL_HASH, CLOSE_SCRIPT);
-            await context.engine.pinChannelTerms(CHANNEL_ID, TERMS);
-            return context;
-        }
-
-        // At the legacy opening's version, the remote view's first.
-        async function openedFullHash() {
-            const context = await registeredFullHash();
-            const input = { ...fullHashCommitment(), commitmentNumber: 10 };
-            await context.engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input }, 10));
-            return context;
-        }
-
-        it("pins the layout at first sight, from the opening commitment, beside the reserve it states under it", async () => {
-            const { engine, store } = await registeredFullHash();
-            await expect(
-                engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote, full payment hash")),
-            ).resolves.toMatchObject({ status: "fresh", commitmentNumber: 0 });
-            await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
-                pins: OPENED_FULL_HASH_PINS,
-                views: { remote: OPENING_FULL_HASH_VIEW, local: OPENING_FULL_HASH_VIEW },
-            });
-        });
-
-        it.each([
-            ["a commitment", () => signedRequest({ kind: "commitment_tx", input: ckbCommitment() }, 11)],
-            ["a revocation", () => revocationRequest("ckb, send side")],
-        ])("refuses %s under the legacy layout once the full hash is pinned, and moves nothing", async (_, request) => {
-            const { engine, store, storage } = await openedFullHash();
-            const held = await holdingReplacement(store, request());
-            const stored = new Map(storage.map);
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, held));
-            expect(refusal.code).toBe("policy_refusal");
-            expect(refusal.message).toBe("the request states lockLayout legacy, but the channel pinned fullPaymentHash");
-            expect(storage.map).toEqual(stored);
-        });
-
-        it.each([
-            ["a commitment", () => signedRequest({ kind: "commitment_tx", input: fullHashCommitment() }, 11)],
-            ["a revocation", () => revocationRequest("ckb, send side, full payment hash")],
-        ])("refuses %s under the full hash once the legacy layout is pinned", async (_, request) => {
-            const { engine, store, storage } = await opened();
-            const held = await holdingReplacement(store, request());
-            const stored = new Map(storage.map);
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, held));
-            expect(refusal.message).toBe("the request states lockLayout fullPaymentHash, but the channel pinned legacy");
-            expect(storage.map).toEqual(stored);
-        });
-
-        it("signs the revocation sized under the pinned layout, pinning nothing new", async () => {
-            const { engine, store } = await openedFullHash();
-            await expect(
-                engine.checkAndClaim(KEYS, await holdingReplacement(store, revocationRequest("ckb, send side, full payment hash"))),
-            ).resolves.toMatchObject({
-                status: "fresh",
-                context: "REVOKE",
-            });
-            await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({ pins: OPENED_FULL_HASH_PINS });
-        });
-
-        it("pins the layout from a revocation when it comes first", async () => {
-            const { engine, store } = await registeredFullHash();
-            await engine.checkAndClaim(KEYS, await holdingReplacement(store, revocationRequest("ckb, send side, full payment hash")));
-            await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({ pins: { lockLayout: "fullPaymentHash" } });
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote")));
-            expect(refusal.message).toBe("the request states lockLayout legacy, but the channel pinned fullPaymentHash");
-        });
-
-        // The reserve the layout computes: 100 CKB under the full hash over this close script, 99 under legacy.
-        it("refuses an opening under the full hash with the legacy reserve, 1 CKB short, writing nothing", async () => {
-            const { engine, storage } = await registeredFullHash();
-            const stored = new Map(storage.map);
-            const input = { ...fullHashCommitment(), commitmentNumber: 0, localReservedCkbShannons: 9_900_000_000n };
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input }, 0)));
-            expect(refusal.code).toBe("policy_refusal");
-            expect(refusal.message).toBe("the request states localReservedCkbShannons 9900000000, but the channel pinned 10000000000");
-            expect(storage.map).toEqual(stored);
-        });
-
-        it("refuses an opening under legacy with the full-hash reserve, 1 CKB over, writing nothing", async () => {
-            const { engine, storage } = await registered();
-            const stored = new Map(storage.map);
-            const input = { ...ckbCommitment(), commitmentNumber: 0, localReservedCkbShannons: 10_000_000_000n };
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, signedRequest({ kind: "commitment_tx", input }, 0)));
-            expect(refusal.message).toBe("the request states localReservedCkbShannons 10000000000, but the channel pinned 9900000000");
-            expect(storage.map).toEqual(stored);
-        });
-
-        // A close states no reserve and no layout, so either layout's channel takes it as it is.
-        it("signs a close on a full-hash channel without reading its layout", async () => {
-            const { engine, store } = await openedFullHash();
-            const input = { ...ckbClose(), localCapacityShannons: 71_900_000_000n };
-            await expect(engine.checkAndClaim(KEYS, signedRequest({ kind: "closing_tx", input }, 11))).resolves.toMatchObject({
-                status: "fresh",
-            });
-            await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({ pins: OPENED_FULL_HASH_PINS });
-        });
-
-        it("signs a commitment under the full hash and keeps the whole hashes in its view", async () => {
-            const { engine, store } = await openedFullHash();
-            await recordThreeTlcIntents(engine);
-            const request = fullHashRequest(11, THREE_TLC_SETTLEMENT, {
-                [OFFERED_TLC_ID]: OFFERED_HASH,
-                [OTHER_OFFERED_TLC_ID]: OTHER_OFFERED_HASH,
-                [RECEIVED_TLC_ID]: RECEIVED_HASH,
-            });
-            await expect(engine.checkAndClaim(KEYS, request)).resolves.toMatchObject({ status: "fresh" });
-            const record = await store.getChannelRecord(CHANNEL_INDEX);
-            expect(record?.views.remote).toEqual({
-                exposureShannons: "69750000000",
-                tlcs: [
-                    {
-                        direction: "offered",
-                        hashAlgorithm: "ckb-hash",
-                        boundPaymentHash: OFFERED_HASH.slice(0, 40),
-                        fullPaymentHash: OFFERED_HASH,
-                        amountShannons: OFFERED_AMOUNT,
-                        expirySeconds: "1723257890",
-                    },
-                    {
-                        direction: "offered",
-                        hashAlgorithm: "sha256",
-                        boundPaymentHash: OTHER_OFFERED_HASH.slice(0, 40),
-                        fullPaymentHash: OTHER_OFFERED_HASH,
-                        amountShannons: OTHER_OFFERED_AMOUNT,
-                        expirySeconds: "1699999999",
-                    },
-                    {
-                        direction: "received",
-                        hashAlgorithm: "sha256",
-                        boundPaymentHash: RECEIVED_HASH.slice(0, 40),
-                        fullPaymentHash: RECEIVED_HASH,
-                        amountShannons: RECEIVED_AMOUNT,
-                        expirySeconds: "1750000000",
-                    },
-                ],
-                chargedShannons: {},
-                creditedShannons: {},
-            });
-        });
-
-        it("refuses an offered TLC under a twin of its intent's hash, through a real request, writing nothing", async () => {
-            const { engine, store, storage } = await openedFullHash();
-            await recordThreeTlcIntents(engine);
-            const stored = new Map(storage.map);
-            const request = fullHashRequest(11, THREE_TLC_SETTLEMENT, {
-                [OFFERED_TLC_ID]: TWIN_OFFERED_HASH,
-                [OTHER_OFFERED_TLC_ID]: OTHER_OFFERED_HASH,
-                [RECEIVED_TLC_ID]: RECEIVED_HASH,
-            });
-            const refusal = await refusalOf(engine.checkAndClaim(KEYS, request));
-            expect(refusal.code).toBe("policy_refusal");
-            expect(refusal.message).toBe(
-                `the remote commitment offers a TLC under ${TWIN_OFFERED_HASH}, not the ${OFFERED_HASH} the debit intent under its bound hash names`,
-            );
-            expect(storage.map).toEqual(stored);
-            await expect(store.getDebitIntent(OFFERED_HASH.slice(0, 40))).resolves.toMatchObject({ channelIndexes: [] });
-        });
-
-        // The twin is not the invoice's, so it holds nothing back; the invoice's own TLC would.
-        it("releases a preimage while a channel lists a twin of the invoice beside an offered TLC", async () => {
-            const { engine, store } = await openedFullHash();
-            await addOtherChannel(engine);
-            await engine.recordDebitIntent(OFFERED_HASH, OFFERED_AMOUNT);
-            await engine.recordHoldInvoice(RECEIVED_HASH, RECEIVED_AMOUNT, "sha256", INVOICE_INDEX);
-            await engine.checkAndClaim(
-                KEYS,
-                fullHashRequest(11, "60500000000", { [OFFERED_TLC_ID]: OFFERED_HASH, [RECEIVED_TLC_ID]: TWIN_RECEIVED_HASH }),
-            );
-            await holdReceived(engine, OTHER_CHANNEL);
-            await engine.markHoldInvoiceReleased(RECEIVED_HASH, RELEASE_TIMING);
-            await expect(store.getHoldInvoiceRecord(RECEIVED_HASH.slice(0, 40))).resolves.toMatchObject({
-                released: true,
-                channelIndexes: [CHANNEL_INDEX, OTHER_CHANNEL_INDEX],
-            });
-        });
-
-        it("holds a preimage back while a channel lists the invoice's own TLC, bound whole, beside an offered TLC", async () => {
-            const { engine } = await openedFullHash();
-            await engine.recordDebitIntent(OFFERED_HASH, OFFERED_AMOUNT);
-            await engine.recordHoldInvoice(RECEIVED_HASH, RECEIVED_AMOUNT, "sha256", INVOICE_INDEX);
-            await engine.checkAndClaim(
-                KEYS,
-                fullHashRequest(11, "60500000000", { [OFFERED_TLC_ID]: OFFERED_HASH, [RECEIVED_TLC_ID]: RECEIVED_HASH }),
-            );
-            await expect(engine.markHoldInvoiceReleased(RECEIVED_HASH, RELEASE_TIMING)).rejects.toMatchObject({
-                code: "offered_in_flight",
-            });
-        });
-    });
-
     describe("atomicity", () => {
-        // Without the store's per-key lane the second write would drop the first claim.
-        it("lets only one of two concurrent sessions take a slot", async () => {
+        // Without the store's per-key lane the second write would drop the first binding.
+        it.each([
+            ["one name", CHANNEL_ID],
+            // The record's key is the index, so the alias a request arrives under cannot split the binding.
+            ["two names", TEMPORARY_ID],
+        ])("binds a nonce to only one of two concurrent contents arriving under %s", async (_, firstName) => {
             const { engine, store } = await registered(new AsyncInMemorySignerStorage());
-            const kase = caseOf(digest.commitment_cases, "ckb, no tlcs, for remote");
-            const first = commitmentRequest("ckb, no tlcs, for remote");
-            const second = commitmentRequest("ckb, no tlcs, for remote", {
-                session: session(hexToBytes(kase.digest), { aggregatedNonce: OTHER_AGGREGATED_NONCE }),
-            });
+            const first = commitmentRequest("ckb, no tlcs, for remote", { channelId: firstName });
+            const second = withSession(commitmentRequest("ckb, no tlcs, for remote"), { aggregatedNonce: OTHER_AGGREGATED_NONCE });
 
             const outcomes = await Promise.allSettled([engine.checkAndClaim(KEYS, first), engine.checkAndClaim(KEYS, second)]);
 
             expect(outcomes.map((outcome) => outcome.status)).toEqual(["fulfilled", "rejected"]);
-            await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
-                signedSessions: { "COMMITMENT:0": buildSessionCommitment(first.session) },
-            });
-        });
-
-        // Two names, one lane: the record's key is the index, so the alias they arrive under cannot split the claim.
-        it("lets only one of two concurrent sessions take a slot through different names", async () => {
-            const { engine, store } = await registered(new AsyncInMemorySignerStorage());
-            await engine.registerChannel("temporary-id", CHANNEL_INDEX, FUNDED, CLOSE_SCRIPT);
-            const kase = caseOf(digest.commitment_cases, "ckb, no tlcs, for remote");
-            const first = commitmentRequest("ckb, no tlcs, for remote", { channelId: "temporary-id" });
-            const second = commitmentRequest("ckb, no tlcs, for remote", {
-                session: session(hexToBytes(kase.digest), { aggregatedNonce: OTHER_AGGREGATED_NONCE }),
-            });
-
-            const outcomes = await Promise.allSettled([engine.checkAndClaim(KEYS, first), engine.checkAndClaim(KEYS, second)]);
-
-            expect(outcomes.map((outcome) => outcome.status)).toEqual(["fulfilled", "rejected"]);
-            await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
-                signedSessions: { "COMMITMENT:0": buildSessionCommitment(first.session) },
-            });
+            const record = await store.getChannelRecord(CHANNEL_INDEX);
+            expect(record?.nonces).toEqual(poolAfter(first));
         });
 
         it("writes nothing when a check refuses, not even on the intents it read", async () => {
@@ -5293,6 +5306,16 @@ describe("checkAndClaim", () => {
         expect(refusal.message).not.toContain(vectors.sdk_scheme.channel.channel_keys.funding_key);
         expect(refusal.message).not.toContain(vectors.sdk_scheme.channel.seed);
     });
+
+    // The verdict comes out of the record's updater, so a store that resolves without running it answers none.
+    it("throws when the store resolves the claim's update without running it", async () => {
+        const { engine, store } = await registered();
+        const current = await store.getChannelRecord(CHANNEL_INDEX);
+        jest.spyOn(store, "updateChannelRecord").mockResolvedValue(current as ChannelPolicyRecord);
+        const failure = engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote"));
+        await expect(failure).rejects.toBeInstanceOf(TypeError);
+        await expect(failure).rejects.toThrow("the claim's update decided nothing");
+    });
 });
 
 const WATCHTOWER_APPROVAL: WatchtowerApproval = {
@@ -5311,6 +5334,12 @@ const BROADCAST_CELL_DEPS: CellDep[] = [
 
 describe("the watchtower option", () => {
     const { destination } = WATCHTOWER_APPROVAL;
+
+    it("refuses options that are no object", () => {
+        expect(() => new PolicyEngine(new SignerStore(new InMemorySignerStorage()), null as never)).toThrow(
+            new TypeError("options must be an object"),
+        );
+    });
 
     it("takes an approval, and none", () => {
         expect(() => newEngine(undefined, { watchtower: WATCHTOWER_APPROVAL })).not.toThrow();
@@ -5380,14 +5409,22 @@ describe("the watchtower option", () => {
         await engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote"));
         watchtower.destination.args.fill(0);
         watchtower.destination.codeHash.fill(0);
-        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual({ status: "fresh" });
+        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual(FRESH);
     });
 });
 
 const SPEND_REQUEST_ID = hexToBytes("cc".repeat(32));
+// A payout of 61 CKB to the approved destination, as a record keeps it.
+const PAYOUT_OUTPUT = bytesToHex(moleculeCellOutput(6100000000n, WATCHTOWER_APPROVAL.destination, null));
 const WATCHTOWER_SIGNATURE = Uint8Array.from({ length: 65 }, (_, index) => index);
 
-// The device's balance in "ckb, no tlcs, for remote", settled from the cell the peer broadcast.
+// Fiber's `Script::default()`, the lock a template's payout waits under.
+const PLACEHOLDER_LOCK: Script = { codeHash: new Uint8Array(32), hashType: "data", args: new Uint8Array(0) };
+// What the device's balance releases, and the funded spend's size in a block: its fee, at fiber's 1000 shannons per 1000 bytes.
+const OWN_SETTLEMENT_SHANNONS = 72000000000n;
+const OWN_SETTLEMENT_FEE = 537n;
+
+// Fiber's template of the device's balance in "ckb, no tlcs, for remote", settled from the cell the peer broadcast.
 function ownSettlementSpend(): WatchtowerSpendRequest {
     const kase = caseOf(digest.commitment_cases, "ckb, no tlcs, for remote");
     const commitment = toTransaction(kase.transaction);
@@ -5405,17 +5442,27 @@ function ownSettlementSpend(): WatchtowerSpendRequest {
             inputs: [{ since: 0xa000010000000001n, previousOutput: { txHash: onchainHash, index: 0 } }],
             outputs: [
                 {
-                    capacityShannons: 24799999544n,
+                    capacityShannons: 24799999543n,
                     lock: { ...cell.lock, args: buildRemainderLockArgs(cell.lock.args, nextBody) },
                     type: null,
                 },
-                { capacityShannons: 71899900000n, lock: WATCHTOWER_APPROVAL.destination, type: null },
+                { capacityShannons: OWN_SETTLEMENT_SHANNONS, lock: PLACEHOLDER_LOCK, type: null },
             ],
             outputsData: [new Uint8Array(0), new Uint8Array(0)],
             witnesses: [hexToBytes(`1000000010000000100000001000000001${NO_TLC_REMOTE_WITNESS}ff00${"00".repeat(65)}`)],
         },
+        requiredExpirySince: null,
     };
 }
+
+// The template as the device funds it to a destination of 20 bytes of args.
+function fundedSettlementSpend(lock: Script): Transaction {
+    const { transaction } = ownSettlementSpend();
+    const [remainder] = transaction.outputs as [CellOutput];
+    return { ...transaction, outputs: [remainder, { capacityShannons: OWN_SETTLEMENT_SHANNONS - OWN_SETTLEMENT_FEE, lock, type: null }] };
+}
+
+const FRESH = { status: "fresh", transaction: fundedSettlementSpend(WATCHTOWER_APPROVAL.destination) };
 
 async function watchtowerEngine(options: PolicyEngineOptions = { watchtower: WATCHTOWER_APPROVAL }) {
     const context = await registeredEngine(undefined, options);
@@ -5430,30 +5477,34 @@ describe("setWatchtowerApproval", () => {
         maxFeeShannons: "100000",
     };
 
-    function spendPaidTo(lock: Script): WatchtowerSpendRequest {
-        const request = ownSettlementSpend();
-        const [remainder, paid] = request.transaction.outputs as [CellOutput, CellOutput];
-        return { ...request, transaction: { ...request.transaction, outputs: [remainder, { ...paid, lock }] } };
-    }
-
     it("lets a spend refused for want of an approval be signed once one is set", async () => {
         const { engine } = await watchtowerEngine({});
         const refusal = await refusalOf(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend()));
         expect(refusal.message).toBe("watchtower option: the host approved no destination, so the device signs no watchtower spend");
         engine.setWatchtowerApproval(WATCHTOWER_APPROVAL);
-        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual({ status: "fresh" });
+        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual(FRESH);
     });
 
-    it("replaces the approval: the old destination is refused, the new one passes", async () => {
+    it("replaces the approval: a spend is funded to the new destination", async () => {
         const { engine } = await watchtowerEngine();
         engine.setWatchtowerApproval(OTHER_APPROVAL);
-        expect((await refusalOf(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend()))).code).toBe("policy_refusal");
-        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, spendPaidTo(OTHER_APPROVAL.destination))).resolves.toEqual({
+        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual({
             status: "fresh",
+            transaction: fundedSettlementSpend(OTHER_APPROVAL.destination),
         });
     });
 
-    it("holds a spend to an approval replaced while its record was being read", async () => {
+    // The spend recorded is the one submitted: fiber takes a resubmission only byte for byte.
+    it("replaces the approval: a spend funded to the old destination is refused on its repeat", async () => {
+        const { engine } = await watchtowerEngine();
+        await engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend());
+        engine.setWatchtowerApproval(OTHER_APPROVAL);
+        const refusal = await refusalOf(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend()));
+        expect(refusal.code).toBe("policy_refusal");
+        expect(refusal.message).toBe("watchtower destination: output 1 must pay the approved destination, with no type");
+    });
+
+    it("funds a spend to an approval replaced while its record was being read", async () => {
         const storage = new AsyncInMemorySignerStorage();
         const { engine } = await registeredEngine(storage, { watchtower: WATCHTOWER_APPROVAL });
         await engine.checkAndClaim(KEYS, commitmentRequest("ckb, no tlcs, for remote"));
@@ -5470,11 +5521,11 @@ describe("setWatchtowerApproval", () => {
             }
             return get(key);
         });
-        const check = refusalOf(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend()));
+        const check = engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend());
         await started;
         engine.setWatchtowerApproval(OTHER_APPROVAL);
         releaseRead();
-        expect((await check).code).toBe("policy_refusal");
+        await expect(check).resolves.toEqual({ status: "fresh", transaction: fundedSettlementSpend(OTHER_APPROVAL.destination) });
     });
 
     it("takes a fee of zero and a fee at u64's maximum", () => {
@@ -5528,7 +5579,7 @@ describe("setWatchtowerApproval", () => {
     ])("refuses %s, leaving the previous approval in force", async (_, approval, error) => {
         const { engine } = await watchtowerEngine();
         expect(() => engine.setWatchtowerApproval(approval as never)).toThrow(error);
-        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual({ status: "fresh" });
+        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual(FRESH);
     });
 
     it("keeps a copy, so the host changing its object later changes nothing", async () => {
@@ -5538,7 +5589,7 @@ describe("setWatchtowerApproval", () => {
         approval.destination.args.fill(0);
         approval.destination.codeHash.fill(0);
         approval.maxFeeShannons = "0";
-        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual({ status: "fresh" });
+        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual(FRESH);
     });
 
     it("keeps a copy of a Buffer's bytes too, whose slice is a view of the host's memory", async () => {
@@ -5548,7 +5599,7 @@ describe("setWatchtowerApproval", () => {
         engine.setWatchtowerApproval({ ...WATCHTOWER_APPROVAL, destination: { codeHash, hashType: destination.hashType, args } });
         codeHash.fill(0);
         args.fill(0);
-        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual({ status: "fresh" });
+        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual(FRESH);
     });
 
     it("keeps a copy of the constructor option's Buffers as well", async () => {
@@ -5559,7 +5610,7 @@ describe("setWatchtowerApproval", () => {
         });
         codeHash.fill(0);
         args.fill(0);
-        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual({ status: "fresh" });
+        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual(FRESH);
     });
 });
 
@@ -5567,7 +5618,7 @@ describe("checkWatchtowerSpend", () => {
     it("claims the spend of the commitment cell the device signed, before anything is signed", async () => {
         const { engine, store } = await watchtowerEngine();
         const request = ownSettlementSpend();
-        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, request)).resolves.toEqual({ status: "fresh" });
+        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, request)).resolves.toEqual(FRESH);
         const [remainder] = request.transaction.outputs as [CellOutput];
         expect((await store.getChannelRecord(CHANNEL_INDEX))?.watchtowerSpends).toEqual([
             {
@@ -5576,9 +5627,15 @@ describe("checkWatchtowerSpend", () => {
                 view: "remote",
                 commitmentNumber: 0,
                 tlcEntry: null,
-                txHash: bytesToHex(computeTxHash(request.transaction)),
+                templateHash: bytesToHex(computeTxHash(request.transaction)),
                 remainder: {
                     output: bytesToHex(moleculeCellOutput(remainder.capacityShannons, remainder.lock, remainder.type)),
+                    outputData: "",
+                },
+                payout: {
+                    output: bytesToHex(
+                        moleculeCellOutput(OWN_SETTLEMENT_SHANNONS - OWN_SETTLEMENT_FEE, WATCHTOWER_APPROVAL.destination, null),
+                    ),
                     outputData: "",
                 },
                 signature: null,
@@ -5592,11 +5649,13 @@ describe("checkWatchtowerSpend", () => {
         await engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend());
         await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual({
             status: "already-signed",
+            transaction: FRESH.transaction,
             signature: null,
         });
         await engine.recordWatchtowerSignature(CHANNEL_ID, SPEND_REQUEST_ID, WATCHTOWER_SIGNATURE);
         await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend())).resolves.toEqual({
             status: "already-signed",
+            transaction: FRESH.transaction,
             signature: WATCHTOWER_SIGNATURE,
         });
     });
@@ -5639,6 +5698,16 @@ describe("checkWatchtowerSpend", () => {
             new TypeError(`channel ${CHANNEL_ID} resolves to channel index ${CHANNEL_INDEX}, which holds no record`),
         );
     });
+
+    // The verdict comes out of the record's updater, so a store that resolves without running it answers none.
+    it("throws when the store resolves the spend's update without running it", async () => {
+        const { engine, store } = await watchtowerEngine();
+        const current = await store.getChannelRecord(CHANNEL_INDEX);
+        jest.spyOn(store, "updateChannelRecord").mockResolvedValue(current as ChannelPolicyRecord);
+        const failure = engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, ownSettlementSpend());
+        await expect(failure).rejects.toBeInstanceOf(TypeError);
+        await expect(failure).rejects.toThrow(`channel ${CHANNEL_ID} decided no watchtower spend`);
+    });
 });
 
 describe("recordWatchtowerSignature", () => {
@@ -5661,9 +5730,10 @@ describe("recordWatchtowerSignature", () => {
             purpose: { kind: "tlc", commitmentNumber: 6 },
             view: "remote",
             commitmentNumber: 0,
-            tlcEntry: "ab".repeat(85),
-            txHash: "5f".repeat(32),
+            tlcEntry: "ab".repeat(97),
+            templateHash: "5f".repeat(32),
             remainder: null,
+            payout: { output: PAYOUT_OUTPUT, outputData: "" },
             signature: null,
             applied: false,
         };
@@ -5758,9 +5828,10 @@ describe("markWatchtowerSpendApplied", () => {
             purpose: { kind: "tlc", commitmentNumber: 6 },
             view: "remote",
             commitmentNumber: 0,
-            tlcEntry: "ab".repeat(85),
-            txHash: "5f".repeat(32),
+            tlcEntry: "ab".repeat(97),
+            templateHash: "5f".repeat(32),
             remainder: null,
+            payout: { output: PAYOUT_OUTPUT, outputData: "" },
             signature: "b4".repeat(65),
             applied: false,
         };
@@ -5794,7 +5865,10 @@ describe("markWatchtowerSpendApplied", () => {
     it("throws on a request served after the spend of its unlock was signed", async () => {
         const { engine } = await signedSpend();
         const later = { ...ownSettlementSpend(), requestId: hexToBytes("dd".repeat(32)) };
-        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, later)).resolves.toEqual({ status: "unclaimed" });
+        await expect(engine.checkWatchtowerSpend(KEYS, CHANNEL_ID, later)).resolves.toEqual({
+            status: "unclaimed",
+            transaction: FRESH.transaction,
+        });
         await expect(engine.markWatchtowerSpendApplied(CHANNEL_ID, later.requestId)).rejects.toThrow(
             new TypeError(`channel ${CHANNEL_ID} never claimed the watchtower request ${"dd".repeat(32)}`),
         );

@@ -1,73 +1,64 @@
 import { assertUnsignedInteger, isPlainObject } from "../../common";
-import type { NonceContext } from "../../derivation";
 import { MAX_COMMITMENT_NUMBER } from "../../derivation";
-import { ANNOUNCEMENT_SLOT_NUMBER } from "../policy.constants";
-import type {
-    NonceCounter,
-    PolicySignRequest,
-    SignOperation,
-    SignOperationKind,
-    SignSlot,
-    SignSlotClaim,
-    SignSlotRef,
-    SigningLane,
-} from "../policy.types";
+import type { ChannelNoncePurpose, ChannelNonceSlot } from "../../protocol";
+import { CHANNEL_SIGNING_RULES } from "../../protocol";
+import type { SignOperation, SignOperationKind, SignSlotClaim, SigningLane } from "../policy.types";
 
-// A close shares the commitment slot: fiber derives no closing nonce (`get_funding_sign_context`).
-const CONTEXT_BY_OPERATION: Record<SignOperationKind, NonceContext> = {
-    commitment_tx: "COMMITMENT",
-    closing_tx: "COMMITMENT",
-    revocation: "REVOKE",
-    channel_announcement: "ANNOUNCEMENT",
+const PURPOSE_BY_OPERATION: Record<SignOperationKind, ChannelNoncePurpose> = {
+    commitment_tx: "commitment",
+    closing_tx: "closing",
+    revocation: "revocation",
+    channel_announcement: "announcement",
 };
 
+// The purposes fiber allocates at one number rather than at a commitment's.
+const FIXED_SLOT_NUMBERS = new Map<ChannelNoncePurpose, number>(
+    Object.values(CHANNEL_SIGNING_RULES).flatMap(({ purpose, slotNumber }) => (slotNumber === null ? [] : [[purpose, slotNumber]])),
+);
+
 /**
- * Resolves the slot an operation claims, the one its nonce comes from, and its lane.
+ * Resolves the slot a request's nonce is allocated at, checked against the operation, and the lane that orders it.
  * @param operation Operation the request asks for.
- * @param slot The slot's number and the counter the node read it from.
- * @returns The claimed slot and its lane.
+ * @param slot The slot as the node named it.
+ * @returns The slot and its lane.
  */
-export function resolveSignSlot(operation: SignOperation, slot: PolicySignRequest["slot"]): SignSlotClaim {
-    const context = CONTEXT_BY_OPERATION[operation.kind] as NonceContext | undefined;
-    if (context === undefined) {
-        throw new TypeError(`operation.kind must be one of ${Object.keys(CONTEXT_BY_OPERATION).join(", ")}`);
+export function resolveSignSlot(operation: SignOperation, slot: ChannelNonceSlot): SignSlotClaim {
+    if (!Object.hasOwn(PURPOSE_BY_OPERATION, operation.kind)) {
+        throw new TypeError(`operation.kind must be one of ${Object.keys(PURPOSE_BY_OPERATION).join(", ")}`);
     }
+    const purpose = PURPOSE_BY_OPERATION[operation.kind];
     if (!isPlainObject(slot)) throw new TypeError("slot must be an object");
-    const { commitmentNumber, counter } = slot;
+    const { commitmentNumber } = slot;
+    if (slot.purpose !== purpose) throw new TypeError(`slot.purpose must be ${purpose} for a ${operation.kind}`);
     assertUnsignedInteger("slot.commitmentNumber", commitmentNumber, MAX_COMMITMENT_NUMBER);
-    const { counter: expected, lane } = laneOf(operation);
-    if (counter !== expected) {
-        throw new TypeError(`slot.counter must be ${expected ?? "null"} for a ${operation.kind}, the counter fiber reads its slot from`);
+    const fixedNumber = FIXED_SLOT_NUMBERS.get(purpose);
+    if (fixedNumber !== undefined && commitmentNumber !== fixedNumber) {
+        throw new TypeError(`slot.commitmentNumber must be ${fixedNumber} for a ${operation.kind}`);
     }
-    if (context === "ANNOUNCEMENT" && commitmentNumber !== ANNOUNCEMENT_SLOT_NUMBER) {
-        throw new TypeError(`slot.commitmentNumber must be ${ANNOUNCEMENT_SLOT_NUMBER} for a channel_announcement`);
+    // A commitment's nonce is allocated at its version; a revocation's, at the replacement's, one above the version it revokes.
+    if (operation.kind === "commitment_tx" && operation.input.commitmentNumber !== commitmentNumber) {
+        throw new TypeError(`slot.commitmentNumber must be the commitment's version ${operation.input.commitmentNumber}`);
     }
-    return { context, commitmentNumber, lane };
+    if (operation.kind === "revocation" && operation.input.revokedCommitmentNumber + 1 !== commitmentNumber) {
+        throw new TypeError(`slot.commitmentNumber must be one above the revoked version ${operation.input.revokedCommitmentNumber}`);
+    }
+    return { purpose, commitmentNumber, lane: laneOf(operation) };
 }
 
 /**
- * Builds the registry key of a slot.
- * @param slot Slot to key.
- * @returns The `<context>:<number>` key.
- */
-export function signSlotKey(slot: SignSlotRef): SignSlot {
-    return `${slot.context}:${slot.commitmentNumber}`;
-}
-
-/**
- * Names the counter fiber reads an operation's slot from, and the lane that counter orders.
+ * Names the lane that orders an operation's slots.
  * @param operation The operation.
- * @returns The counter, `null` for the announcement, and its lane.
+ * @returns The lane, `null` for a commitment, which its view orders, and for a close, which nothing orders.
  */
-function laneOf(operation: SignOperation): { counter: NonceCounter | null; lane: SigningLane } {
+function laneOf(operation: SignOperation): SigningLane | null {
     switch (operation.kind) {
         case "commitment_tx":
         case "closing_tx":
-            return { counter: "local", lane: "COMMITMENT:local" };
-        // Sending revokes the device's own commitment, versioned by the remote number; receiving, the peer's, by the local one.
+            return null;
+        // Sending revokes the device's own commitment; receiving, the peer's.
         case "revocation":
-            return operation.input.forRemote ? { counter: "local", lane: "REVOKE:local" } : { counter: "remote", lane: "REVOKE:remote" };
+            return operation.input.forRemote ? "revocation:remote" : "revocation:local";
         case "channel_announcement":
-            return { counter: null, lane: "ANNOUNCEMENT" };
+            return "announcement";
     }
 }

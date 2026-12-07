@@ -114,7 +114,7 @@ test("a restarted device serves the request whose signature never reached the no
                     event.channelId === channelId && event.requestId !== null && bareLowerHex(event.requestId) === lostSignature.requestId,
             ),
         );
-        assert.equal(served.outcome, "signed", "the same signature served again is no second session");
+        assert.equal(served.outcome, "signed", "the same request signed again");
         assert.equal(device.events.find((recorded) => recorded.event === served)?.generation, 1, "the old facade served the request");
         const [resubmitted] = submissionsOf(device.faults.sent(SUBMIT_CHANNEL_SIGNATURE_METHOD), channelId).filter(
             (submitted) => submitted.requestId === lostSignature.requestId,
@@ -145,7 +145,7 @@ test("a restarted device serves the request whose signature never reached the no
         assert.equal((await node2.getInvoice(invoice.paymentHashHex, device.accessToken)).status, "Paid");
         // The lost signature was never announced, so the restarted facade announces the payment's every step.
         assert.deepEqual(await device.waitForSigningSteps(channelId, eventsFrom, RECEIVED_STEPS.length), RECEIVED_STEPS);
-        assert.deepEqual(device.signingRecords(channelId, "refused"), [], "a request was refused, a third session among them");
+        assert.deepEqual(device.signingRecords(channelId, "refused"), [], "no request refused");
     } finally {
         t.diagnostic(`events: ${device.describeEvents()}`);
         await device.close();

@@ -7,7 +7,7 @@ import type {
     ISignerStorage,
     SignerRecordFormat,
 } from "../../../src/policy";
-import { ChannelRegistrationError, SignerStore } from "../../../src/policy";
+import { ChannelPolicyRecordVersionError, ChannelRegistrationError, SignerStore } from "../../../src/policy";
 
 const CHANNEL_ID = "0x1f".padEnd(66, "a");
 const CHANNEL_INDEX = 3;
@@ -26,23 +26,51 @@ const INVOICE: HoldInvoicePolicyRecord = {
     channelIndexes: [],
 };
 
-function counters(commitment: number): ChannelPolicyRecord["lastSignedCommitmentNumbers"] {
-    return { "COMMITMENT:local": commitment, "REVOKE:remote": 4 };
+// A commitment lock cell with no TLC, and the settlement body its lock args commit.
+const COMMITMENT_OUTPUT =
+    "8700000010000000180000008700000037c6ba89160000006f000000100000003000000031000000740dee83f87c6f309824d8fd3fbdd3c8380ee6fc9acc" +
+    "90b1a748438afcdf81d8013a0000007ff980b4d180ee128bbfc295ef936f8d73a5dea501000000000100a00000000000000000a3fb323d57dc2dd514d0f7" +
+    "640d3a778b930ceb260001";
+const SETTLEMENT_WITNESS =
+    "00e5b099614920970b0ec3c35f979f4d1a070336d600f831c60500000000000000000000006b5e8d9ad1828550472e07fe80b39585cc0837d600d088c310" +
+    "0000000000000000000000";
+
+function counters(revoked: number): ChannelPolicyRecord["lastSignedCommitmentNumbers"] {
+    return { "revocation:local": revoked, "revocation:remote": 4 };
 }
 
 function record(overrides: Partial<ChannelPolicyRecord> = {}): ChannelPolicyRecord {
     return {
-        version: 1,
+        version: 2,
         channelId: CHANNEL_ID,
         lastSignedCommitmentNumbers: counters(5),
-        signedSessions: { "COMMITMENT:5": "ab".repeat(32) },
-        nonceReuse: {},
-        commitmentHashes: { remote: { commitmentNumber: 5, txHash: "34".repeat(32) } },
+        nonces: [
+            {
+                publicNonce: "02" + "a1".repeat(32) + "03" + "a2".repeat(32),
+                seed: "b1".repeat(32),
+                boundContent: "c1".repeat(32),
+                publishedWith: null,
+            },
+            {
+                publicNonce: "03" + "a3".repeat(32) + "02" + "a4".repeat(32),
+                seed: "b2".repeat(32),
+                boundContent: null,
+                publishedWith: "c1".repeat(32),
+            },
+        ],
+        commitmentHashes: {
+            remote: {
+                commitmentNumber: 5,
+                txHash: "34".repeat(32),
+                source: { output: COMMITMENT_OUTPUT, outputData: "" },
+                settlementWitness: SETTLEMENT_WITNESS,
+            },
+        },
         revocations: [{ version: 3, forRemote: true, signature: "56".repeat(64) }],
         pins: {
             fundedShannons: "5000000100",
             localCloseScript: "ab".repeat(53),
-            localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: "10000000000" },
+            localReservedCkbShannons: "10000000000",
             udtTypeScript: null,
             commitmentFeeRate: "1000",
         },
@@ -54,7 +82,7 @@ function record(overrides: Partial<ChannelPolicyRecord> = {}): ChannelPolicyReco
                         direction: "offered",
                         hashAlgorithm: "ckb-hash",
                         boundPaymentHash: "33".repeat(20),
-                        fullPaymentHash: null,
+                        fullPaymentHash: "33".repeat(32),
                         amountShannons: "100",
                         expirySeconds: "1700000000",
                     },
@@ -75,7 +103,7 @@ function requireRecord(current: ChannelPolicyRecord | null): ChannelPolicyRecord
 
 function bumpCommitmentCounter(current: ChannelPolicyRecord | null): ChannelPolicyRecord {
     const existing = requireRecord(current);
-    return { ...existing, lastSignedCommitmentNumbers: counters((existing.lastSignedCommitmentNumbers["COMMITMENT:local"] ?? 0) + 1) };
+    return { ...existing, lastSignedCommitmentNumbers: counters((existing.lastSignedCommitmentNumbers["revocation:local"] ?? 0) + 1) };
 }
 
 describe("channel aliases", () => {
@@ -267,7 +295,7 @@ describe("channel records", () => {
 
     it("refuses to write a record with the wrong shape", async () => {
         const store = new SignerStore(new InMemorySignerStorage());
-        const corrupt = record({ lastSignedCommitmentNumbers: { "COMMITMENT:local": -1 } });
+        const corrupt = record({ lastSignedCommitmentNumbers: { "revocation:local": -1 } });
         await expect(store.setChannelRecord(CHANNEL_INDEX, corrupt)).rejects.toThrow(
             new TypeError("record is not a valid channel policy record"),
         );
@@ -290,10 +318,20 @@ describe("channel records", () => {
         );
     });
 
-    it("throws on a stored record from a future format version", async () => {
+    it("throws the typed error on a stored record from a future format version", async () => {
         const storage = new InMemorySignerStorage();
-        storage.map.set(CHANNEL_KEY, JSON.stringify({ ...record(), version: 2 }));
-        await expect(new SignerStore(storage).getChannelRecord(CHANNEL_INDEX)).rejects.toThrow(TypeError);
+        storage.map.set(CHANNEL_KEY, JSON.stringify({ ...record(), version: 3 }));
+        const error: unknown = await new SignerStore(storage).getChannelRecord(CHANNEL_INDEX).catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(ChannelPolicyRecordVersionError);
+        expect(error).toMatchObject({ channelIndex: CHANNEL_INDEX, version: 3 });
+    });
+
+    it.each([["2"], [0], [null]])("throws on a stored record of version %p as a corrupt one", async (version) => {
+        const storage = new InMemorySignerStorage();
+        storage.map.set(CHANNEL_KEY, JSON.stringify({ ...record(), version }));
+        await expect(new SignerStore(storage).getChannelRecord(CHANNEL_INDEX)).rejects.toThrow(
+            new TypeError(`stored value at ${CHANNEL_KEY} is not a channel policy record`),
+        );
     });
 
     it("tolerates unknown extra fields in a stored record", async () => {
@@ -302,8 +340,11 @@ describe("channel records", () => {
         await expect(new SignerStore(storage).getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject(record());
     });
 
-    // Hand-written v1 payload: must parse forever. Never update it to pass; a failure means the format needs a new version.
-    it("reads a v1 record written by any past version of the SDK", async () => {
+    // Hand-written v1 payload: refused by its version before its shape, never migrated.
+    it.each([
+        ["getChannelRecord", (store: SignerStore) => store.getChannelRecord(CHANNEL_INDEX)] as const,
+        ["updateChannelRecord", (store: SignerStore) => store.updateChannelRecord(CHANNEL_INDEX, () => record())] as const,
+    ])("refuses on %s a v1 record, with the typed error", async (_, call) => {
         const v1Json =
             '{"views":{"local":{"creditedShannons":{"' +
             "66".repeat(20) +
@@ -344,13 +385,95 @@ describe("channel records", () => {
             '","version":1}';
         const storage = new InMemorySignerStorage();
         storage.map.set(CHANNEL_KEY, v1Json);
-        await expect(new SignerStore(storage).getChannelRecord(CHANNEL_INDEX)).resolves.toEqual({
+        const error: unknown = await call(new SignerStore(storage)).catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(ChannelPolicyRecordVersionError);
+        expect(error).toMatchObject({
+            name: "ChannelPolicyRecordVersionError",
+            channelIndex: CHANNEL_INDEX,
             version: 1,
+            message: `channel record ${CHANNEL_INDEX} is of format version 1, and this SDK reads version 2 only`,
+        });
+        expect(storage.map.get(CHANNEL_KEY)).toBe(v1Json);
+    });
+
+    // Hand-written v2 payload: never update it to pass; a failure means the format needs a new version.
+    it("reads a v2 record written by any version of the SDK since", async () => {
+        const v2Json =
+            '{"views":{"local":{"creditedShannons":{"' +
+            "66".repeat(20) +
+            '":"2250000000"},"chargedShannons":{},"tlcs":[],"exposureShannons":"123456789"},' +
+            '"remote":{"creditedShannons":{},"chargedShannons":{"' +
+            "77".repeat(20) +
+            '":"1500000000"},"tlcs":[{"expirySeconds":"1723257890","amountShannons":"750000000","boundPaymentHash":"' +
+            "88".repeat(20) +
+            '","fullPaymentHash":"' +
+            "88".repeat(32) +
+            '","hashAlgorithm":"sha256","direction":"offered"}],"exposureShannons":"122706789"}},' +
+            '"revocations":[{"signature":"' +
+            "56".repeat(64) +
+            '","forRemote":true,"version":8}],"commitmentHashes":{"local":{"settlementWitness":"' +
+            SETTLEMENT_WITNESS +
+            '","source":{"outputData":"","output":"' +
+            COMMITMENT_OUTPUT +
+            '"},"txHash":"' +
+            "34".repeat(32) +
+            '","commitmentNumber":7}},"nonces":[{"publishedWith":null,"boundContent":"' +
+            "c1".repeat(32) +
+            '","seed":"' +
+            "b1".repeat(32) +
+            '","publicNonce":"02' +
+            "a1".repeat(32) +
+            "03" +
+            "a2".repeat(32) +
+            '"},{"publishedWith":"' +
+            "c1".repeat(32) +
+            '","boundContent":null,"seed":"' +
+            "b2".repeat(32) +
+            '","publicNonce":"03' +
+            "a3".repeat(32) +
+            "02" +
+            "a4".repeat(32) +
+            '"}],"lastSignedCommitmentNumbers":{"revocation:local":9,"revocation:remote":6,"announcement":0},' +
+            '"pins":{"remoteReservedCkbShannons":"6300000000","localReservedCkbShannons":"10000000000",' +
+            '"commitmentFeeRate":"1000","commitmentDelayEpoch":"1099511627777","remoteTlcBasePubkey":"03' +
+            "25".repeat(32) +
+            '","remoteFundingPubkey":"02' +
+            "63".repeat(32) +
+            '","liquidCapacityShannons":"245706789","fundingCapacityShannons":"256206789","fundingOutPoint":"' +
+            "6f".repeat(32) +
+            ':0","udtTypeScript":null,"localCloseScript":"' +
+            "ab".repeat(53) +
+            '","fundedShannons":"128456789"},"channelId":"' +
+            CHANNEL_ID +
+            '","version":2}';
+        const storage = new InMemorySignerStorage();
+        storage.map.set(CHANNEL_KEY, v2Json);
+        await expect(new SignerStore(storage).getChannelRecord(CHANNEL_INDEX)).resolves.toEqual({
+            version: 2,
             channelId: CHANNEL_ID,
-            lastSignedCommitmentNumbers: { "COMMITMENT:local": 10, "REVOKE:local": 9, "REVOKE:remote": 6 },
-            signedSessions: { "COMMITMENT:10": "ef".repeat(32), "REVOKE:9": "cd".repeat(32) },
-            nonceReuse: { "REVOKE:9": { sessionCommitment: "ab".repeat(32), message: "12".repeat(32) } },
-            commitmentHashes: { local: { commitmentNumber: 7, txHash: "34".repeat(32) } },
+            lastSignedCommitmentNumbers: { "revocation:local": 9, "revocation:remote": 6, announcement: 0 },
+            nonces: [
+                {
+                    publicNonce: "02" + "a1".repeat(32) + "03" + "a2".repeat(32),
+                    seed: "b1".repeat(32),
+                    boundContent: "c1".repeat(32),
+                    publishedWith: null,
+                },
+                {
+                    publicNonce: "03" + "a3".repeat(32) + "02" + "a4".repeat(32),
+                    seed: "b2".repeat(32),
+                    boundContent: null,
+                    publishedWith: "c1".repeat(32),
+                },
+            ],
+            commitmentHashes: {
+                local: {
+                    commitmentNumber: 7,
+                    txHash: "34".repeat(32),
+                    source: { output: COMMITMENT_OUTPUT, outputData: "" },
+                    settlementWitness: SETTLEMENT_WITNESS,
+                },
+            },
             revocations: [{ version: 8, forRemote: true, signature: "56".repeat(64) }],
             pins: {
                 fundedShannons: "128456789",
@@ -363,9 +486,8 @@ describe("channel records", () => {
                 remoteTlcBasePubkey: "03" + "25".repeat(32),
                 commitmentDelayEpoch: "1099511627777",
                 commitmentFeeRate: "1000",
-                localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: "10000000000" },
+                localReservedCkbShannons: "10000000000",
                 remoteReservedCkbShannons: "6300000000",
-                lockLayout: "fullPaymentHash",
             },
             views: {
                 remote: {
@@ -393,10 +515,10 @@ describe("channel records", () => {
         });
     });
 
-    // The form before the layouts: nothing released holds a record in it, so it is refused rather than migrated.
-    it("throws on a stored record whose reserve is one string", async () => {
+    // Version 1's reserve by lock layout, under version 2.
+    it("throws on a stored record whose reserve is one per layout", async () => {
         const storage = new InMemorySignerStorage();
-        const pins = { ...record().pins, localReservedCkbShannons: "9900000000" };
+        const pins = { ...record().pins, localReservedCkbShannons: { legacy: "9900000000", fullPaymentHash: "10000000000" } };
         storage.map.set(CHANNEL_KEY, JSON.stringify({ ...record(), pins }));
         await expect(new SignerStore(storage).getChannelRecord(CHANNEL_INDEX)).rejects.toThrow(
             new TypeError(`stored value at ${CHANNEL_KEY} is not a channel policy record`),
@@ -405,24 +527,24 @@ describe("channel records", () => {
 
     it("round-trips a record at every boundary at once", async () => {
         const boundary = record({
-            lastSignedCommitmentNumbers: {
-                "COMMITMENT:local": 2 ** 48 - 1,
-                "REVOKE:local": 2 ** 48 - 1,
-                "REVOKE:remote": 0,
-                ANNOUNCEMENT: 0,
-            },
-            signedSessions: {
-                [`COMMITMENT:${2 ** 48 - 1}`]: "ff".repeat(32),
-                "REVOKE:0": "00".repeat(32),
-                "ANNOUNCEMENT:0": "f0".repeat(32),
-            },
-            nonceReuse: {
-                [`COMMITMENT:${2 ** 48 - 1}`]: { sessionCommitment: "00".repeat(32), message: "ff".repeat(32) },
-                "REVOKE:0": { sessionCommitment: "ff".repeat(32), message: "00".repeat(32) },
-            },
+            lastSignedCommitmentNumbers: { "revocation:local": 2 ** 48 - 1, "revocation:remote": 0, announcement: 0 },
+            nonces: [
+                { publicNonce: "ff".repeat(66), seed: "ff".repeat(32), boundContent: "ff".repeat(32), publishedWith: "00".repeat(32) },
+                { publicNonce: "00".repeat(66), seed: "00".repeat(32), boundContent: "00".repeat(32), publishedWith: null },
+            ],
             commitmentHashes: {
-                remote: { commitmentNumber: 2 ** 48 - 1, txHash: "ff".repeat(32) },
-                local: { commitmentNumber: 0, txHash: "00".repeat(32) },
+                remote: {
+                    commitmentNumber: 2 ** 48 - 1,
+                    txHash: "ff".repeat(32),
+                    source: { output: COMMITMENT_OUTPUT, outputData: "" },
+                    settlementWitness: SETTLEMENT_WITNESS,
+                },
+                local: {
+                    commitmentNumber: 0,
+                    txHash: "00".repeat(32),
+                    source: { output: COMMITMENT_OUTPUT, outputData: "" },
+                    settlementWitness: SETTLEMENT_WITNESS,
+                },
             },
             revocations: [
                 { version: 0, forRemote: true, signature: "00".repeat(64) },
@@ -439,9 +561,8 @@ describe("channel records", () => {
                 remoteTlcBasePubkey: "00".repeat(33),
                 commitmentDelayEpoch: "18446744073709551615",
                 commitmentFeeRate: "0",
-                localReservedCkbShannons: { legacy: "18446744073709551615", fullPaymentHash: "0" },
+                localReservedCkbShannons: "18446744073709551615",
                 remoteReservedCkbShannons: "0",
-                lockLayout: "fullPaymentHash",
             },
             views: {
                 remote: {
@@ -459,7 +580,7 @@ describe("channel records", () => {
                             direction: "offered",
                             hashAlgorithm: "ckb-hash",
                             boundPaymentHash: "00".repeat(20),
-                            fullPaymentHash: null,
+                            fullPaymentHash: "00".repeat(32),
                             amountShannons: "0",
                             expirySeconds: "0",
                         },
@@ -480,7 +601,7 @@ describe("channel records", () => {
         const store = new SignerStore(storage);
         await store.setChannelRecord(CHANNEL_INDEX, record());
         await expect(
-            store.setChannelRecord(CHANNEL_INDEX, record({ lastSignedCommitmentNumbers: { "COMMITMENT:local": -1 } })),
+            store.setChannelRecord(CHANNEL_INDEX, record({ lastSignedCommitmentNumbers: { "revocation:local": -1 } })),
         ).rejects.toThrow(TypeError);
         expect(storage.map.get(CHANNEL_KEY)).toBe(JSON.stringify(record()));
     });
@@ -584,7 +705,7 @@ describe("updateChannelRecord", () => {
         await expect(
             store.updateChannelRecord(CHANNEL_INDEX, (current) => ({
                 ...requireRecord(current),
-                lastSignedCommitmentNumbers: { "COMMITMENT:local": -1 },
+                lastSignedCommitmentNumbers: { "revocation:local": -1 },
             })),
         ).rejects.toThrow(new TypeError("updated record is not a valid channel policy record"));
         expect(storage.ops).toEqual([`get ${CHANNEL_KEY}`]);
@@ -633,22 +754,23 @@ describe("concurrency", () => {
         await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({ lastSignedCommitmentNumbers: counters(2) });
     });
 
-    it("lets only one of two concurrent claims take a sign-once slot", async () => {
+    it("lets only one of two concurrent claims bind a nonce", async () => {
         const store = new SignerStore(new AsyncInMemorySignerStorage());
-        await store.setChannelRecord(CHANNEL_INDEX, record({ lastSignedCommitmentNumbers: {}, signedSessions: {} }));
-        const claim = (commitment: string): Promise<ChannelPolicyRecord> =>
+        const unbound = { publicNonce: "02" + "e1".repeat(65), seed: "e2".repeat(32), boundContent: null, publishedWith: null };
+        await store.setChannelRecord(CHANNEL_INDEX, record({ lastSignedCommitmentNumbers: {}, nonces: [unbound] }));
+        const claim = (content: string): Promise<ChannelPolicyRecord> =>
             store.updateChannelRecord(CHANNEL_INDEX, (current) => {
-                const existing = requireRecord(current);
-                const taken = existing.signedSessions["COMMITMENT:6"];
-                if (taken !== undefined && taken !== commitment) throw new Error("slot already signed");
-                return { ...existing, signedSessions: { ...existing.signedSessions, "COMMITMENT:6": commitment } };
+                const [nonce] = requireRecord(current).nonces;
+                if (nonce === undefined) throw new Error("no nonce");
+                if (nonce.boundContent !== null && nonce.boundContent !== content) throw new Error("nonce already bound");
+                return { ...requireRecord(current), nonces: [{ ...nonce, boundContent: content }] };
             });
 
         const outcomes = await Promise.allSettled([claim("aa".repeat(32)), claim("bb".repeat(32))]);
 
         expect(outcomes.map((outcome) => outcome.status)).toEqual(["fulfilled", "rejected"]);
         await expect(store.getChannelRecord(CHANNEL_INDEX)).resolves.toMatchObject({
-            signedSessions: { "COMMITMENT:6": "aa".repeat(32) },
+            nonces: [{ ...unbound, boundContent: "aa".repeat(32) }],
         });
     });
 

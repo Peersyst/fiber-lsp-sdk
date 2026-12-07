@@ -1,8 +1,6 @@
-import type { ChannelPins } from "../policy";
 import type { FiberRpcClient, RpcChannel } from "../rpc";
 import { readSdkChannelRecord } from "./channel-evidence";
 import { checkSdkCloseFee } from "./channel-closing";
-import { pinnedSdkLocalReserve } from "./channel-listing";
 import { SdkError } from "./sdk.error";
 import type { SdkChannelCloseEstimate, SdkContext } from "./sdk.types";
 
@@ -21,7 +19,7 @@ export async function estimateSdkChannelClose(
     const record = await readSdkChannelRecord(context.store, channelId);
     const { feeShannons } = checkSdkCloseFee(context.network, channelId, record.pins, undefined);
     const channel = await readReadyChannel(context.rpc, channelId, record.channelId);
-    const reserve = BigInt(readPinnedReserve(channelId, record.pins));
+    const reserve = BigInt(record.pins.localReservedCkbShannons);
     // Fiber pays the close from the local balance, which keeps an offered TLC until it is fulfilled: taken out, it is a floor.
     const spendable = BigInt(channel.localBalanceShannons) - BigInt(channel.offeredTlcBalanceShannons);
     const returned = (spendable > 0n ? spendable : 0n) + reserve - feeShannons;
@@ -47,16 +45,4 @@ async function readReadyChannel(rpc: FiberRpcClient, channelId: string, recorded
         );
     }
     return channel;
-}
-
-/**
- * Reads the device's reserve, which a ready channel pinned with its first commitment.
- * @param channelId The channel, named in the failure.
- * @param pins The channel's pins.
- * @returns The reserve, in decimal shannons.
- */
-function readPinnedReserve(channelId: string, pins: ChannelPins): string {
-    const reserve = pinnedSdkLocalReserve(pins);
-    if (reserve === null) throw new TypeError(`channel ${channelId} pins no lockLayout to read its reserve under`);
-    return reserve;
 }

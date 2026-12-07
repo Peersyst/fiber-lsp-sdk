@@ -131,23 +131,24 @@ export const SDK_EVENT_TYPES = [
     "PAYMENT_CANCELLED",
     "SIGNING",
     "WATCHTOWER_SIGNING",
+    "WATCHTOWER_BACKOFF",
     "ERROR",
 ] as const;
 
 /**
  * Fiber's answer while no watch row exists: `RemoteTxComplete` creates it, a tenant channel's ready or online event restores
- * it (`lsp/watch.rs:15-71`), neither of which a closed channel emits, and a cooperative close or a failed opening deletes it
- * (`rpc/watchtower.rs:395-400`, `event_handler.rs:41-76`, `fiber/network.rs:8532-8539`).
+ * it (`lsp/watch.rs:15-79`), neither of which a closed channel emits, and a cooperative close or a failed opening deletes it
+ * (`rpc/watchtower.rs:517-522`, `event_handler.rs:162-218`, `fiber/network.rs:9671-9678`).
  */
 export const WATCHTOWER_UNWATCHED_ERROR = { code: RPC_CALL_FAILED_CODE, message: "watched channel not found" } as const;
 
 /**
- * Fiber's answer to `settle_invoice` once the fulfil is applied (`fiber/network.rs:4990`, `rpc/utils.rs:90-131`): the settlement is done.
+ * Fiber's answer to `settle_invoice` once the fulfil is applied (`fiber/network.rs:5613`, `rpc/utils.rs:90-131`): the settlement is done.
  */
 export const SDK_INVOICE_ALREADY_PAID_ERROR = { code: RPC_CALL_FAILED_CODE, message: "Invoice is already paid" } as const;
 
 /**
- * Fiber's answer to `cancel_invoice` once the invoice is cancelled (`invoice/store.rs:61`, `rpc/invoice.rs:487`): the cancel is done.
+ * Fiber's answer to `cancel_invoice` once the invoice is cancelled (`invoice/store.rs:61`, `rpc/invoice.rs:568`): the cancel is done.
  */
 export const SDK_INVOICE_ALREADY_CANCELLED_ERROR = {
     code: RPC_CALL_FAILED_CODE,
@@ -170,7 +171,7 @@ export const DEFAULT_COMMITMENT_DELAY_EPOCH = 0x10000000001n;
 export const DEFAULT_COMMITMENT_FEE_RATE = 1000n;
 
 /**
- * Fiber's answer when a tenant opening outlasts the RPC's 30 s (`rpc/channel.rs:325-338`); the opening goes on.
+ * Fiber's answer when a tenant opening outlasts the RPC's 30 s (`rpc/channel.rs:478-495`); the opening goes on.
  */
 export const SDK_OPENING_INTERRUPTED_ERROR = {
     code: RPC_CALL_FAILED_CODE,
@@ -178,12 +179,12 @@ export const SDK_OPENING_INTERRUPTED_ERROR = {
 } as const;
 
 /**
- * An opening the peer has not accepted, as `list_channels` writes it under its temporary id (`fiber/channel.rs:5159-5161`).
+ * An opening the peer has not accepted, as `list_channels` writes it under its temporary id (`fiber/channel.rs:5318-5320`).
  */
 export const SDK_UNACCEPTED_OPENING_STATE = { stateName: "NegotiatingFunding", stateFlags: ["OUR_INIT_SENT", "INIT_SENT"] } as const;
 
 /**
- * Outlasts the moment fiber still lists an accepted opening as unaccepted (`fiber/channel.rs:639-649`).
+ * Outlasts the moment fiber still lists an accepted opening as unaccepted (`fiber/channel.rs:685-700`).
  */
 export const SDK_OPENING_ACCEPT_RECHECK_MS = 2_000;
 
@@ -193,7 +194,7 @@ export const SDK_OPENING_ACCEPT_RECHECK_MS = 2_000;
 export const SDK_OPENING_ABORT_RECHECK_MS = 2_000;
 
 /**
- * Fiber's answers to a funding tx it failed to build (`fiber/network.rs:2876`, `:2892-2932`): it never builds it again.
+ * Fiber's answers to a funding tx it failed to build (`fiber/network.rs:2945-2950`, `:2962-3002`): it never builds it again.
  */
 export const SDK_FUNDING_BUILD_FAILED_ERRORS = [
     { code: RPC_CALL_FAILED_CODE, messagePrefix: "Failed to build unsigned funding tx: " },
@@ -210,7 +211,43 @@ export const SDK_FUNDING_RESUBMITTED_ERROR = {
     message: "Repeated processing message: Signed funding tx has already been submitted",
 } as const;
 
+/**
+ * Fiber's answer to a funding tx submitted before the node verified the peer's first commitment (`fiber/channel.rs:4012-4023`),
+ * followed by the channel's Debug state.
+ */
+export const SDK_FUNDING_EARLY_ERROR = {
+    code: RPC_CALL_FAILED_CODE,
+    messagePrefix: "Invalid state: Cannot submit signed external funding tx until peer CommitmentSigned is verified; state ",
+} as const;
+
+/**
+ * Fiber's own agent waits 8 s on a devnet polled every 20 ms; a device polls every 2 s by default and the LSP may be slower.
+ */
+export const DEFAULT_INITIAL_COMMITMENTS_TIMEOUT_MS = 30_000;
+
+/**
+ * Each recheck reads the poller's last `list_channels` from memory; fiber's own agent asks every 20 ms.
+ */
+export const SDK_INITIAL_COMMITMENTS_RECHECK_MS = 250;
+
+/**
+ * Where fiber takes an opening's signed funding tx (`fiber/channel.rs:4013-4023`). Fiber writes the composite
+ * `COMMITMENT_SIGNED_SENT` once either bit is set, so only the two named bits tell that both signatures are in.
+ */
+export const SDK_FUNDING_SUBMITTABLE_STATE = {
+    stateName: "SigningCommitment",
+    stateFlags: ["OUR_COMMITMENT_SIGNED_SENT", "THEIR_COMMITMENT_SIGNED_SENT"],
+} as const;
+
+/**
+ * The states past it, which an external funding reaches only once fiber holds the signed tx (`fiber/channel.rs:9406-9408`),
+ * so a submission there is answered as already taken.
+ */
+export const SDK_FUNDING_SUBMITTED_STATE_NAMES = ["AwaitingTxSignatures", "AwaitingChannelReady", "ChannelReady"] as const;
+
 export const SDK_ERROR_CODES = [
+    "randomness_unavailable",
+    "unauthorized",
     "poll_failed",
     "clock_before_floor",
     "unknown_channel",
@@ -221,6 +258,7 @@ export const SDK_ERROR_CODES = [
     "opening_not_accepted",
     "opening_key_conflict",
     "opening_in_flight",
+    "initial_commitments_pending",
     "invoice_rejected",
     "invoice_unpayable",
     "payment_in_flight",
@@ -261,13 +299,13 @@ export const SDK_INVOICE_TIMESTAMP_SKEW_MS = 600_000n;
 export const SDK_RELEASE_EXPIRY_SLACK_MS = 600_000n;
 
 /**
- * Fiber's `get_payment` answer for a hash with no session, followed by `Hash256(0x…)` (`fiber/network.rs:5591-5606`,
- * `primitives.rs:358-369`): the send never ran.
+ * Fiber's `get_payment` answer for a hash with no session, its `Hash256(0x…)` inside the Debug form of the payment's session key
+ * (`fiber/network.rs:6260-6273`, `rpc/payment.rs:320-337`, `primitives.rs:358-362`): the send never ran.
  */
 export const SDK_PAYMENT_NOT_FOUND_ERROR = {
     code: RPC_CALL_FAILED_CODE,
-    messagePrefix: "InvalidParameter: Payment session not found: ",
-    messageSuffix: "",
+    messagePrefix: "InvalidParameter: Payment session not found: PaymentSessionKey { payment_hash: ",
+    messageSuffix: ", upstream_tlc_key: None }",
 } as const;
 
 export const SDK_PAYMENT_NEVER_SENT_REASON = "the node holds no session of the payment: it was never sent";
@@ -275,12 +313,12 @@ export const SDK_PAYMENT_NEVER_SENT_REASON = "the node holds no session of the p
 export const SDK_PAYMENT_UNEXPLAINED_FAILURE_REASON = "the node reports the payment failed without a reason";
 
 /**
- * Fiber's `DEFAULT_MAX_FEE_RATE` (`fiber/payment.rs:50`), which caps a payment's fees whatever the host asks.
+ * Fiber's `DEFAULT_MAX_FEE_RATE` (`fiber/payment.rs:51`), which caps a payment's fees whatever the host asks.
  */
 export const DEFAULT_SDK_MAX_FEE_PER_MILLE = 5n;
 
 /**
- * Fiber's `MAX_FEE_RATE_DENOMINATOR` (`fiber/payment.rs:51`).
+ * Fiber's `MAX_FEE_RATE_DENOMINATOR` (`fiber/payment.rs:52`).
  */
 export const SDK_MAX_FEE_RATE_DENOMINATOR = 1000n;
 
@@ -292,11 +330,15 @@ export const SDK_ACTOR_REPLY_LOST_ERROR = { code: RPC_CALL_FAILED_CODE, message:
 
 /**
  * Fiber's `send_payment` answers while it holds a session under the hash, each around `Hash256(0x…)`: the actor still
- * running (`fiber/network.rs:5688-5695`), a session not failed, with its Debug status (`fiber/payment.rs:2207-2211`), and a
- * failed one with attempts in flight (`fiber/payment.rs:2217-2221`).
+ * running, inside the Debug form of the session key (`fiber/network.rs:6376-6386, 6414-6416`), a session not failed, with
+ * its Debug status (`fiber/payment.rs:2751-2759`), and a failed one with channel work outstanding (`fiber/payment.rs:2765-2774`).
  */
 export const SDK_PAYMENT_SESSION_EXISTS_ERRORS = [
-    { code: RPC_CALL_FAILED_CODE, messagePrefix: "Payment session already exists, stop start new payment actor for ", messageSuffix: "" },
+    {
+        code: RPC_CALL_FAILED_CODE,
+        messagePrefix: "Payment session already exists for PaymentSessionKey { payment_hash: ",
+        messageSuffix: ", upstream_tlc_key: None }",
+    },
     ...RPC_PAYMENT_STATUSES.filter((status) => status !== "Failed").map((status) => ({
         code: RPC_CALL_FAILED_CODE,
         messagePrefix: "InvalidParameter: Payment session already exists: ",
@@ -305,7 +347,7 @@ export const SDK_PAYMENT_SESSION_EXISTS_ERRORS = [
     {
         code: RPC_CALL_FAILED_CODE,
         messagePrefix: "InvalidParameter: Payment session ",
-        messageSuffix: " has attempts that are in flight state, can not retry",
+        messageSuffix: " has outstanding channel work, can not retry",
     },
 ] as const;
 
@@ -313,31 +355,31 @@ export const SDK_INVOICE_UNPAYABLE = "the invoice cannot be paid";
 
 export const SDK_PAYMENT_REFUSED = "the device refuses the payment";
 
-// `send_payment`'s route failure, `Error::SendPaymentError` around `PathFindError` (`errors.rs:60-61`, `fiber/payment.rs:1401-1408`).
-const ROUTE_FAILURE = "Send payment error: Failed to build route, ";
+// `send_payment`'s route failure, `Error::BuildPaymentRouteError` around `PathFindError` (`errors.rs:54-55`, `fiber/payment.rs:1634, 1758`).
+const ROUTE_FAILURE = "Build payment route error: Failed to build route, ";
 
 /**
  * Fiber's `send_payment` answers that prove the send left nothing, by facade code, each `{}` a decimal number. A tenant's send
- * has no `trampoline_context`, which only the LSP's forwarding sets (`lsp/mod.rs:77-93`), so its route failures are never
- * collapsed to `TemporaryNodeFailure` (`fiber/payment.rs:1401-1406`).
+ * has no `trampoline_context`, which only a trampoline forward sets (`fiber/delivery.rs:117-131`), so its route failures are
+ * never collapsed to `TemporaryNodeFailure` (`fiber/payment.rs:2026-2039`).
  */
 export const SDK_PAYMENT_REFUSAL_TEMPLATES = {
-    // The device's outbound liquidity, single path or MPP, and a hop past it (`fiber/graph.rs:505-506, 1335-1350, 1491-1497`).
+    // The device's outbound liquidity, single path or MPP, and a hop past it (`fiber/graph.rs:511-512, 1300-1312, 1453-1460`).
     insufficient_balance: [
         `${ROUTE_FAILURE}Insufficient balance: max outbound liquidity {} is insufficient, required amount: {}`,
         `${ROUTE_FAILURE}Insufficient balance: total outbound liquidity {} is insufficient, required amount: {}`,
         `${ROUTE_FAILURE}Insufficient balance: route hop amount {} exceeds outbound liquidity {}`,
     ],
-    // No path, a hop's minimum TLC, a channel of the route too small (`fiber/graph.rs:497, 505-508, 1483-1489`), too few MPP
-    // routes (`fiber/payment.rs:1355, 1515`).
+    // No path, a hop's minimum TLC, a channel of the route too small (`fiber/graph.rs:503-504, 511-514, 1445-1451, 1462-1464`), too
+    // few MPP routes (`fiber/payment.rs:1711, 1863`).
     no_route: [
         `${ROUTE_FAILURE}PathFind error: no path found`,
         `${ROUTE_FAILURE}Path find failed for min_tlc_value error: {}`,
         `${ROUTE_FAILURE}Insufficient balance: route hop amount {} exceeds channel capacity {}`,
         "Send payment error: Failed to build enough routes for MPP payment",
     ],
-    // The trampoline's floor (`fiber/graph.rs:509-510, 1592-1595, 1642-1645, 1669-1672, 1684-1687`) and a direct route's fee
-    // (`fiber/payment.rs:1484-1490`).
+    // The trampoline's floor (`fiber/graph.rs:515-516, 1552-1558, 1603-1608, 1631-1634, 1645-1649`) and a direct route's fee
+    // (`fiber/payment.rs:1832-1837`).
     fee_budget_too_low: [
         `${ROUTE_FAILURE}Graph other error: max_fee_amount is too low for trampoline routing: recommend_minimal_fee={}, maximal_fee={} current_fee={}`,
         `${ROUTE_FAILURE}Graph other error: max_fee_amount is too low for trampoline routing: first_hop_fee={} current_fee={}`,
@@ -355,9 +397,9 @@ export const SDK_REGISTRATION_CONSUMED_ERROR = {
 } as const;
 
 /**
- * Fiber's `lsp_register_tenant` answers for a proof that does not verify (`lsp/service.rs:431-438`): secp256k1 0.30's
+ * Fiber's `lsp_register_tenant` answers for a proof that does not verify (`lsp/service.rs:909-916`): secp256k1 0.30's
  * `Error` Display for a signature that fails or does not parse, then `validate_signed_at` (`fiber-types/src/hosted_lsp.rs:115-124`).
- * "targets another LSP node" never reaches the RPC, which builds the payload from the node's own id (`rpc/lsp.rs:89-95`).
+ * "targets another LSP node" never reaches the RPC, which builds the payload from the node's own id (`rpc/lsp.rs:110-121`).
  */
 export const SDK_REGISTRATION_INVALID_ERRORS = [
     "signature failed verification",

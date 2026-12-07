@@ -10,8 +10,15 @@ The published package runs as it is in an app on Expo 55, React Native 0.83, Her
 Metro with no configuration. An app already on `@noble/*` or `@scure/*` v1 installs the SDK's v2 beside them, each resolved
 by its importer.
 
-It needs no polyfill: the only web API it uses that a runtime may lack is `TextEncoder`, which Hermes provides, and it draws
-no randomness.
+It uses two web APIs a runtime may lack. `TextEncoder` Hermes provides. `crypto.getRandomValues`, which the musig2 nonces are
+drawn from ([signing.md](./signing.md)), Hermes does not, so the app supplies one of two things:
+
+- `randomBytes` in the options, a function over the platform's secure source (`expo-crypto`'s `getRandomBytes`, for one) that
+  returns that many fresh bytes;
+- or a polyfill of the global, such as `react-native-get-random-values`, imported before the SDK is constructed: the
+  constructor reads `crypto.getRandomValues` once and keeps it.
+
+With neither, the constructor throws an `SdkError` with the code `randomness_unavailable`.
 
 ## What the app provides
 

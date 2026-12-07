@@ -10,49 +10,51 @@ blind-signs.
 - **Runs anywhere**: framework-agnostic TypeScript, shipped as both ESM and CommonJS. The same code runs unmodified in Node,
   browsers, and React Native (Hermes, bundled by Metro with no configuration: [react-native.md](./docs/react-native.md)).
 - **No I/O of its own**: the SDK performs no platform calls. The host injects every external effect: an `ISignerStorage` (key-value
-  persistence), `fetch` and a timer, the last two defaulting to the runtime's own; the clock defaults to `Date.now`.
+  persistence), `fetch`, a timer and a source of randomness, the last three defaulting to the runtime's own (`crypto.getRandomValues`
+  for the randomness, which Hermes lacks: there the app passes its own or a polyfill); the clock defaults to `Date.now`.
 - **Minimal, audited dependency surface**: the only runtime dependencies are `@noble/curves`, `@noble/hashes`, `@scure/bip32`, and
   `@scure/btc-signer`, accepted as `^2.2.0` so a host app on the same major converges on a single copy of each.
 - **Recoverable by design**: every derivation is a deterministic function of the master seed, so channel keys are recoverable from
   the wallet mnemonic alone. `deriveMasterSeed` owns the step above that, the hardened BIP32 path the master seed comes from, so
-  the chain has no link left to host convention. The keys, not the signing state: rebuilding what a lost storage took with it is
-  not implemented today ([persistence.md](./docs/persistence.md)).
+  the chain has no link left to host convention. The keys, not the signing state: the musig2 nonces are drawn fresh and live in
+  the storage alone, and rebuilding what a lost storage took with it is not implemented today
+  ([persistence.md](./docs/persistence.md)).
 
 These properties reflect the current specification and may evolve with it while the SDK is under active design.
 
 ## Modules
 
-| Module                           | Responsibility                                                                                                                                                                                                                                                                                                                                                               |
-| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`derivation`](./src/derivation) | Fiber key scheme port + SDK-owned derivations (channel seed, wallet identity key, hold invoice preimage, nonce seed)                                                                                                                                                                                                                                                         |
-| [`digest`](./src/digest)         | Rebuilds the four messages fiber signs, so the device never blind-signs; reads a watchtower spend's tx hash and settlement unlock; an opening's funding lock and channel id                                                                                                                                                                                                  |
-| [`invoice`](./src/invoice)       | Fiber's invoice string, read and written bit for bit, so the device knows what it pays and what it asked for                                                                                                                                                                                                                                                                 |
-| [`signer`](./src/signer)         | The entry of a signing request: the checks before the claim, the musig2 engine, the public material, the tenant identity, the hold invoice preimages, the watchtower's signature                                                                                                                                                                                             |
-| [`policy`](./src/policy)         | Policy engine + persisted per-channel records, and the watchtower's rules                                                                                                                                                                                                                                                                                                    |
-| [`wire`](./src/wire)             | How fiber writes values in JSON, the readers that refuse anything else, and the writers that produce it                                                                                                                                                                                                                                                                      |
-| [`protocol`](./src/protocol)     | Fiber's two signing statuses read strictly: the transition, its slot, the plaintext, the peer's evidence; the watchtower's spend                                                                                                                                                                                                                                             |
-| [`rpc`](./src/rpc)               | Typed fiber JSON-RPC client (Biscuit-authed)                                                                                                                                                                                                                                                                                                                                 |
-| [`sdk`](./src/sdk)               | Public facade wiring the above: `FiberLspSdk`, its lifecycle, events and errors, the time index, the registration and the operator's client that makes it, the evidence, the durable channel opening and close and their reading, the listing and the close estimate, the hold invoices and their cancel, the payments sent, the forced close, the poller and its five steps |
+| Module                           | Responsibility                                                                                                                                                                                                                                                                                                                                                                                      |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`derivation`](./src/derivation) | Fiber key scheme port + SDK-owned derivations (channel seed, wallet identity key, hold invoice preimage)                                                                                                                                                                                                                                                                                            |
+| [`digest`](./src/digest)         | Rebuilds the four messages fiber signs, so the device never blind-signs; reads a watchtower spend's tx hash and settlement unlock; an opening's funding lock and channel id                                                                                                                                                                                                                         |
+| [`invoice`](./src/invoice)       | Fiber's invoice string, read and written bit for bit, so the device knows what it pays and what it asked for                                                                                                                                                                                                                                                                                        |
+| [`signer`](./src/signer)         | The entry of a signing request: the checks before the claim, the musig2 engine, the public material and the fresh nonces it publishes, the tenant identity, the hold invoice preimages, the watchtower's signature                                                                                                                                                                                  |
+| [`policy`](./src/policy)         | Policy engine + persisted per-channel records, each nonce of a channel's pool bound to the one content it signs, and the watchtower's rules and the funding of its spend                                                                                                                                                                                                                            |
+| [`wire`](./src/wire)             | How fiber writes values in JSON, the readers that refuse anything else, and the writers that produce it                                                                                                                                                                                                                                                                                             |
+| [`protocol`](./src/protocol)     | Fiber's two signing statuses read strictly: the transition, its slot and nonce binding, the plaintext, the peer's evidence; the watchtower's spend and its backoff                                                                                                                                                                                                                                  |
+| [`rpc`](./src/rpc)               | Typed fiber JSON-RPC client (Biscuit-authed)                                                                                                                                                                                                                                                                                                                                                        |
+| [`sdk`](./src/sdk)               | Public facade wiring the above: `FiberLspSdk`, its lifecycle, events and errors, the time index, the registration and the operator's client that makes it and revokes its tokens, the evidence, the durable channel opening and close and their reading, the listing and the close estimate, the hold invoices and their cancel, the payments sent, the forced close, the poller and its five steps |
 
 `derivation`, `digest`, `invoice`, `signer`, `policy`, `wire`, `protocol` and `rpc` are implemented; `sdk` has its core,
-construction, `connect`/`disconnect`, the events, the tenant's registration and token with the operator's side of it (the registration verified and registered through `LspOperatorClient`, the LSP's status checked), a channel's evidence, and the
-channel opening, checked against what was asked before anything is signed and kept under the host's key so a restart
+construction, `connect`/`disconnect`, the events, the tenant's registration and token with the operator's side of it (the registration verified and registered through `LspOperatorClient`, the token's expiry and revocation, the LSP's status checked), a channel's evidence, and the
+channel opening, checked against what was asked before anything is signed, handed to the host's signer only once the
+device signed its first two commitments, and kept under the host's key so a restart
 resumes it instead of opening a second channel, with the listing of the node's channels,
 and the hold invoices, each string checked against what was asked and each preimage released only once the device's
 channels hold the payment, with the cancel of an invoice not settled, and the payments sent, each invoice checked before its budget is approved and each outcome
 read back from the node, and the cooperative close, which a repeated ask settles and the device reads back and quotes, refused before the node is asked when its fee would exceed the bound the
-device signs under, and the forced close the host asks for. The public API is not settled yet. The upstream reference is the head of Fiber's hosted-LSP PR (nervosnetwork/fiber#1623, `d8dd6d28`), whose polled
-signing protocol the modules under the facade are being aligned to: `digest` and `policy` know both commitment-lock
-layouts, `rpc` writes the tenant API's forms, `invoice` reads the trampoline route hint every tenant invoice carries,
-and `signer` answers the node's signing status, which the facade's poller reads and answers on every tick, and the
-watchtower's requests to spend a force-closed commitment, signed only toward a destination the host approved (today
-fiber's watchtower pays the LSP node's own lock, so approving it is trusting the LSP after a force close:
+device signs under, and the forced close the host asks for. The public API is not settled yet. The upstream reference is Fiber's `v0.11.0-rc2` (`b6f722f5`), the first tag with the hosted LSP merged, whose polled
+signing protocol the modules under the facade follow: `rpc` writes the tenant API's forms, `invoice` reads the trampoline
+route hint every tenant invoice carries, and `signer` answers the node's signing status, which the facade's poller reads
+and answers on every tick, each signature under a fresh nonce bound to the one content it signs, and the watchtower's
+requests to spend a force-closed commitment, which the device funds itself, paying the destination the host approved
+and taking the fee out of that payout (a TLC's timeout, whose funding needs a wallet cell, is refused:
 [signing.md](./docs/signing.md)); `signer` also holds the tenant identity that signs the registration, which the facade
 exposes, and the verification of one that the backend registering it runs. A test double of the tenant's node runs fiber's tenant opening, its sequences of signing requests, its
-watchtower's spends, its hold invoices, its invoice cancels, its payments sent, its cooperative closes and its forced closes through that poller, and shows that under Fiber's current nonces a channel still stops at the settlement of a payment
-it sends and at its second payment received, even with `nonceReuse: "allow"` ([policy.md](./docs/policy.md), "The known
-cost"); fiber's devnet shows the first, where the node force-closes the tenant's channel some 30 to 33 s after the refused
-session ([e2e-agent.md](./docs/e2e-agent.md), "Scenarios").
+watchtower's spends, its hold invoices, its invoice cancels, its payments sent, its cooperative closes and its forced closes through that poller,
+payments in either direction one after another on one channel among them; fiber's devnet runs the SDK's own scenarios
+([e2e-agent.md](./docs/e2e-agent.md), "Scenarios").
 
 ## Repository layout
 
@@ -71,26 +73,28 @@ e2e/agent/      The device of fiber's e2e suites, run by the SDK, and its own sc
 Full index in [docs/README.md](./docs/README.md). The load-bearing ones:
 
 - [How keys are derived](./docs/derivation.md): what each channel key protects, the primitives behind the scheme, the full
-  derivation tree, and why nonces are deterministic.
+  derivation tree, and why no nonce is derived from the seed.
 - [What the device signs](./docs/digest.md): the four message constructions rebuilt on the device, the trust model of
   the inputs they take, the settlement unlock a watchtower's spend carries, and an opening's funding lock and channel id.
-- [How signatures are produced](./docs/signing.md): the musig2 engine, its deterministic nonces, the conditions that
-  make them safe, the dispatch that gates every musig2 signature at one call site, the tenant identity's registration
-  signature, and the watchtower's signature with the trust its destination takes.
-- [What the device refuses](./docs/policy.md): the six checks every musig2 request passes, the sign-once rule those
-  conditions rest on, and the rules a watchtower's spend passes instead.
-- [What crosses the wire](./docs/protocol.md): the two signing statuses the node publishes, each transition with its slot
-  and plaintext, the watchtower's spend with its key, and the forms it refuses.
+- [How signatures are produced](./docs/signing.md): the musig2 engine, its fresh nonces, the conditions that make them
+  safe, the dispatch that gates every musig2 signature at one call site, the tenant identity's registration signature, and
+  the watchtower's signature over the spend the device funds.
+- [What the device refuses](./docs/policy.md): the six checks every musig2 request passes, the binding of each nonce to the
+  one content it signs that those conditions rest on, and the rules a watchtower's spend passes instead.
+- [What crosses the wire](./docs/protocol.md): the two signing statuses the node publishes, each transition with its slot,
+  nonce binding and plaintext, the watchtower's spend with its key and its backoff, and the forms it refuses.
 - [How an invoice is read](./docs/invoice.md): fiber's string decoded and written by the device itself, one string per
   invoice, and where the reader is stricter than fiber's.
 - [How the node is called](./docs/rpc.md): one POST per call over the host's fetch, the three errors a call fails
-  with, split by what the caller can conclude, and the channel, invoice, payment and signing methods on top.
+  with, split by what the caller can conclude, the channel, invoice, payment and signing methods on top, and the tenant's
+  token with its expiry and revocation.
 - [What a wallet talks to](./docs/sdk.md): the facade, the effects it is given and their defaults, `connect` and
-  `disconnect`, the events and the errors, the time index a wipe cannot reset, the channel opening and the listing, a
+  `disconnect`, the events and the errors, the time index a wipe cannot reset, the channel opening with its wait for the
+  first two commitments and the listing, a
   payment received on a hold invoice, a payment sent with `transfer`, its fee estimated and read back, and the poller with its channel, signing,
   watchtower, invoice and payment steps.
-- [Running in React Native](./docs/react-native.md): what the package needs, the storage and the `fetch` the app provides, and
-  the poller in the background.
+- [Running in React Native](./docs/react-native.md): what the package needs, the randomness among it, the storage and the
+  `fetch` the app provides, and the poller in the background.
 - [Cross-implementation harness](./interop/README.md): how the vectors are generated and re-validated against a new fiber
   release.
 - [The device agent for fiber's e2e suites](./docs/e2e-agent.md): the SDK behind the control contract of fiber's own test
@@ -142,7 +146,7 @@ const sdk = new FiberLspSdk(masterSeed, {
   rpcUrl: "https://lsp.example/rpc",
   biscuitToken,
   lspPubkey, // the LSP node's key, 33 bytes; signTenantRegistration signs the registration for it
-  nonceReuse: "allow", // Fiber's current nonces ask a second session of some slots; drop it once they are strict
+  // randomBytes: (length) => Uint8Array, where the nonces' seeds come from; omitted, crypto.getRandomValues (a polyfill on Hermes)
   watchtower: { destination, maxFeeShannons: "100000" }, // omitted: every watchtower request is refused
 });
 
@@ -185,20 +189,25 @@ if (signedAtMs < now - TENANT_REGISTRY_MAX_SIGNED_AT_AGE_MS || signedAtMs > now 
   throw new Error("stale registration"); // fiber's window
 }
 if (!verifyTenantRegistration(lspPubkey, registration)) throw new Error("invalid registration"); // a malformed field throws instead
-const { tenantId, accessToken } = await operator.registerTenant(registration); // lsp_register_tenant; refuses an answer naming another tenant
+const { tenantId, accessToken, expiresAtMs } = await operator.registerTenant(registration); // lsp_register_tenant; refuses an answer naming another tenant
 // a spent request id is SdkError "registration_consumed", a proof the node does not accept "registration_invalid"
+// Later, to cut a tenant off: lsp_revoke_tenant_tokens, after which every token issued to it so far is refused
+await operator.revokeTenantTokens(tenantId);
 
 // At startup: the node must be the LSP the backend and its devices are configured with
 const { publicNodeId } = await operator.getStatus(); // lsp_get_status
 if (bytesToHex(publicNodeId) !== bytesToHex(lspPubkey)) throw new Error("the node is not the configured LSP");
 ```
 
+A token stops working at `expiresAtMs` (Unix milliseconds) or once revoked, and every call under it is then `SdkError`
+`unauthorized`: the device registers again, under a fresh request id, and hands the new token to `setBiscuitToken`.
 `computeTenantId(rootSignerPubkey)` gives the tenant id of a key, for a backend that keys its records by it.
 
 ### Opening a channel
 
 The user's lock funds the channel and is where the device's side of a close pays; the amount is decimal shannons, the
-reserve included. The SDK checks and pins the node's answer before the host signs anything:
+reserve included. The SDK checks and pins the node's answer, then waits until the device has signed the channel's first two
+commitments, which the poller does, so the facade must be connected, before the host signs anything:
 
 ```js
 // openingKey: the host's name for this opening, such as its deposit id; the same key resumes it or hands back its result
@@ -222,7 +231,7 @@ const channels = await sdk.listChannels(); // channelId, state, the four balance
 const balance = await sdk.getBalance(); // decimal shannons: the ready registered channels, offered TLCs taken out
 ```
 
-A retry under the same key resumes the opening the node still holds, delivers again a tx the host already signed without asking for another signature, and hands back the result of one already settled, so a restart never opens a second channel; the same key with other arguments is `opening_key_conflict`, and a new opening while another key's signed one has not settled is `opening_in_flight`. The device runs its openings one at a time. A second submission of the same tx counts as delivered. `computeSdkChannelReserves(userLock)` gives the device's reserve on a channel that lock would fund under each commitment lock layout, `{ legacy, fullPaymentHash }`, for a host that quotes an opening before it is made: the node's first commitment picks one, and fiber opens a new channel under `fullPaymentHash`, the larger. A node that fails to build the funding tx once the LSP accepted it drops the opening as `funding_build_failed`, and an opening the LSP has not accepted when fiber's 30 s run out, such as one below its auto-accept floor, as `opening_not_accepted`; the next call opens a new one. A custom `network` object needs its
+A retry under the same key resumes the opening the node still holds, delivers again a tx the host already signed without asking for another signature, and hands back the result of one already settled, so a restart never opens a second channel; the same key with other arguments is `opening_key_conflict`, and a new opening while another key's signed one has not settled is `opening_in_flight`. The device runs its openings one at a time. A second submission of the same tx counts as delivered. An opening whose first two commitments are not signed within `initialCommitmentsTimeoutMs` (30 s by default) is `initial_commitments_pending`, and kept: the same call resumes it. `computeSdkChannelReserve(userLock)` gives the device's reserve on a channel that lock would fund, for a host that quotes an opening before it is made. A node that fails to build the funding tx once the LSP accepted it drops the opening as `funding_build_failed`, and an opening the LSP has not accepted when fiber's 30 s run out, such as one below its auto-accept floor, as `opening_not_accepted`; the next call opens a new one. A custom `network` object needs its
 `fundingLock` template beside its `commitmentLock`.
 
 ### Receiving a payment
@@ -311,8 +320,9 @@ is refused (`close_fee_too_high`) before the node is asked.
 `forceCloseChannel` asks for a force close instead. The device signs nothing for it, so it needs no record of the channel,
 and the node closes it; but a channel with no record is not watched, tells no `CHANNEL_CLOSED`, and nothing signs the
 watchtower's spend, so the device's balance stays on the commitment's cell until a device holding the channel's record
-signs. Where there is a record, the watchtower's spend that follows is signed toward the approval the host gives, which it
-may replace at any time:
+signs. Where there is a record, the device funds each watchtower spend that follows: it pays the destination the host
+approves, less a fee within the approval's `maxFeeShannons`, and signs it. A TLC's timeout is refused, since its funding
+needs a wallet cell. The host may replace the approval at any time:
 
 ```js
 await sdk.forceCloseChannel(channelId);

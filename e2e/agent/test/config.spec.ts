@@ -21,7 +21,6 @@ describe("parseAgentConfig", () => {
             lspNodeId: LSP_NODE_ID,
             intervalMs: 200,
             network: { name: "devnet", contractsDir: resolve("../deploy/contracts") },
-            nonceCapBypass: false,
         });
     });
 
@@ -34,7 +33,6 @@ describe("parseAgentConfig", () => {
             "/tmp/agent-store",
             "--operator-token=operator",
             `--lsp-node-id=0x${LSP_NODE_ID}`,
-            "--nonce-cap-bypass",
             "--status-file",
             "/tmp/status.json",
             "--control-addr=127.0.0.1:21799",
@@ -54,7 +52,6 @@ describe("parseAgentConfig", () => {
             lspNodeId: LSP_NODE_ID,
             intervalMs: 50,
             network: { name: "devnet", contractsDir: "/opt/contracts" },
-            nonceCapBypass: true,
         });
     });
 
@@ -69,7 +66,6 @@ describe("parseAgentConfig", () => {
             FIBER_LSP_SDK_AGENT_CONTROL_ADDR: "127.0.0.1:21799",
             FIBER_LSP_SDK_AGENT_INTERVAL_MS: "50",
             FIBER_LSP_SDK_AGENT_NETWORK: "testnet",
-            FIBER_LSP_SDK_AGENT_NONCE_CAP_BYPASS: "true",
         };
         assert.deepEqual(parseAgentConfig([], env), {
             rpcUrl: "http://127.0.0.1:21714",
@@ -80,7 +76,6 @@ describe("parseAgentConfig", () => {
             lspNodeId: LSP_NODE_ID,
             intervalMs: 50,
             network: { name: "testnet" },
-            nonceCapBypass: true,
         });
     });
 
@@ -94,7 +89,6 @@ describe("parseAgentConfig", () => {
             FIBER_LSP_SDK_AGENT_CONTROL_ADDR: "127.0.0.1:2",
             FIBER_LSP_SDK_AGENT_INTERVAL_MS: "3",
             FIBER_LSP_SDK_AGENT_NETWORK: "testnet",
-            FIBER_LSP_SDK_AGENT_NONCE_CAP_BYPASS: "false",
         };
         const argv = [
             ...REQUIRED,
@@ -106,7 +100,6 @@ describe("parseAgentConfig", () => {
             "50",
             "--network",
             "devnet",
-            "--nonce-cap-bypass",
         ];
         assert.deepEqual(parseAgentConfig(argv, env), {
             rpcUrl: "http://127.0.0.1:21714",
@@ -117,7 +110,6 @@ describe("parseAgentConfig", () => {
             lspNodeId: LSP_NODE_ID,
             intervalMs: 50,
             network: { name: "devnet", contractsDir: resolve("../deploy/contracts") },
-            nonceCapBypass: true,
         });
     });
 
@@ -127,14 +119,12 @@ describe("parseAgentConfig", () => {
             FIBER_LSP_SDK_AGENT_CONTROL_ADDR: "",
             FIBER_LSP_SDK_AGENT_INTERVAL_MS: "",
             FIBER_LSP_SDK_AGENT_NETWORK: "",
-            FIBER_LSP_SDK_AGENT_NONCE_CAP_BYPASS: "",
         };
         const config = parseAgentConfig(REQUIRED, env);
         assert.equal(config.statusFile, null);
         assert.equal(config.controlAddr, null);
         assert.equal(config.intervalMs, 200);
         assert.deepEqual(config.network, { name: "devnet", contractsDir: resolve("../deploy/contracts") });
-        assert.equal(config.nonceCapBypass, false);
     });
 
     it("keeps an http or https scheme and prepends http to a bare address", () => {
@@ -193,12 +183,6 @@ describe("parseAgentConfig", () => {
         assert.throws(() => parseAgentConfig([...REQUIRED, "--rpc=node:2"], NO_ENV), { message: "--rpc is given more than once" });
     });
 
-    it("refuses --nonce-cap-bypass given twice", () => {
-        assert.throws(() => parseAgentConfig([...REQUIRED, "--nonce-cap-bypass", "--nonce-cap-bypass"], NO_ENV), {
-            message: "--nonce-cap-bypass is given more than once",
-        });
-    });
-
     it("refuses a flag without its value", () => {
         assert.throws(() => parseAgentConfig([...REQUIRED, "--status-file"], NO_ENV), { message: "--status-file requires a value" });
         assert.throws(() => parseAgentConfig(["--rpc", "--store", "/s", "--operator-token", "t"], NO_ENV), {
@@ -240,37 +224,6 @@ describe("parseAgentConfig", () => {
                 });
             });
         }
-    });
-
-    describe("--nonce-cap-bypass", () => {
-        const bypass = (argv: readonly string[], env: Record<string, string>) =>
-            parseAgentConfig([...REQUIRED, ...argv], env).nonceCapBypass;
-
-        it("is off unless asked for", () => {
-            assert.equal(bypass([], NO_ENV), false);
-        });
-
-        it("takes no value", () => {
-            assert.throws(() => bypass(["--nonce-cap-bypass=true"], NO_ENV), { message: "--nonce-cap-bypass takes no value" });
-            assert.throws(() => bypass(["--nonce-cap-bypass="], NO_ENV), { message: "--nonce-cap-bypass takes no value" });
-        });
-
-        it("leaves the next argument to the parser", () => {
-            assert.throws(() => bypass(["--nonce-cap-bypass", "true"], NO_ENV), { message: 'unexpected argument "true"' });
-        });
-
-        it("reads its environment variable as true, false, 1 or 0", () => {
-            const fromEnv = (value: string) => bypass([], { FIBER_LSP_SDK_AGENT_NONCE_CAP_BYPASS: value });
-            assert.deepEqual(["true", "1", "false", "0"].map(fromEnv), [true, true, false, false]);
-        });
-
-        it("refuses any other value of its environment variable", () => {
-            for (const value of ["yes", "TRUE", "on", "2", " 1"]) {
-                assert.throws(() => bypass([], { FIBER_LSP_SDK_AGENT_NONCE_CAP_BYPASS: value }), {
-                    message: `FIBER_LSP_SDK_AGENT_NONCE_CAP_BYPASS must be true, false, 1 or 0, got ${JSON.stringify(value)}`,
-                });
-            }
-        });
     });
 
     describe("--control-addr", () => {
@@ -384,7 +337,7 @@ describe("parseAgentConfig", () => {
         it("refuses an empty or missing value, and a second --network", () => {
             assert.throws(() => network(["--network="]), { message: "--network requires a value" });
             assert.throws(() => network(["--network"]), { message: "--network requires a value" });
-            assert.throws(() => network(["--network", "--nonce-cap-bypass"]), { message: "--network requires a value" });
+            assert.throws(() => network(["--network", "--interval-ms", "5"]), { message: "--network requires a value" });
             assert.throws(() => network(["--network", "devnet", "--network=testnet"]), { message: "--network is given more than once" });
         });
     });

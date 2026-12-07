@@ -1,15 +1,7 @@
 import { join } from "node:path";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { RpcError, SdkError } from "@peersyst/fiber-lsp-sdk";
-import type {
-    FiberLspSdk,
-    ISignerStorage,
-    LspOperatorClient,
-    LspRegisteredTenant,
-    SdkChannelOpening,
-    SdkEvent,
-    SdkNetwork,
-} from "@peersyst/fiber-lsp-sdk";
+import type { FiberLspSdk, LspOperatorClient, LspRegisteredTenant, SdkChannelOpening, SdkEvent, SdkNetwork } from "@peersyst/fiber-lsp-sdk";
 import { AgentRequestError } from "./agent.error";
 import type {
     AgentChannel,
@@ -35,7 +27,6 @@ import { FacadeGate } from "./facade-gate";
 import { FileSignerStorage, writeFileAtomically } from "./file-storage";
 import { agentOperatorClient, AgentJsonRpc } from "./json-rpc";
 import { messageOf, readJsonObject } from "./agent.utils";
-import { NonceCapBypassStorage } from "./nonce-cap-bypass";
 import { readOpenChannelRequest, readScriptJson, sameScriptJson, scriptFromJson } from "./open-params";
 import { agentStatus } from "./status";
 import type { AgentStatusChannel } from "./status";
@@ -106,8 +97,6 @@ export class Agent {
 
     private readonly storage: FileSignerStorage;
 
-    private readonly sdkStorage: ISignerStorage;
-
     private readonly network: SdkNetwork;
 
     private readonly rpc: AgentJsonRpc;
@@ -149,7 +138,6 @@ export class Agent {
         this.seed = loadOrCreateMasterSeed(config.storeDir);
         this.state = readAgentState(config.storeDir);
         this.storage = new FileSignerStorage(join(config.storeDir, SDK_STORE_FILE));
-        this.sdkStorage = config.nonceCapBypass ? new NonceCapBypassStorage(this.storage) : this.storage;
         this.network = config.network.name === "devnet" ? devnetNetwork(config.network.contractsDir) : config.network.name;
         this.rpc = new AgentJsonRpc(config.rpcUrl, effects.fetch);
         this.operator = agentOperatorClient(config.rpcUrl, effects.fetch, config.operatorToken);
@@ -179,7 +167,7 @@ export class Agent {
     }
 
     /**
-     * Opens a channel to the LSP up to its unsigned funding tx, binding it once the SDK accepted the node's answer.
+     * Opens a channel to the LSP up to its unsigned funding tx, binding it once the SDK signed both first commitments.
      * @param body The driver's body, `{ params }` in fiber's JSON.
      * @returns The node's `open_channel_with_external_funding` result, verbatim.
      */
@@ -278,14 +266,14 @@ export class Agent {
         const gate = new FacadeGate(this.capture.fetch);
         const sdk = this.effects.createSdk(this.seed, {
             network: this.network,
-            storage: this.sdkStorage,
+            storage: this.storage,
             rpcUrl: this.config.rpcUrl,
             lspPubkey: hexToBytes(this.config.lspNodeId),
             biscuitToken: tenantToken ?? undefined,
             fetch: gate.fetch,
             now: this.effects.now,
+            randomBytes: this.effects.randomBytes,
             pollIntervalMs: this.config.intervalMs,
-            nonceReuse: "allow",
             watchtower:
                 watchtower === null
                     ? undefined

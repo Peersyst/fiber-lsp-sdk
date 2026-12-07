@@ -41,7 +41,7 @@ const DIGEST = "0da1c848b192e6bb08bd55dda31cf01dccce57909313e305562557b1d7d3321f
 const SIGNATURE =
     "758bd70fedc06ea87fef9f2bddcfd86975978e6eb697c52dd31ac299cc117dbc" + "55a0bf5c2d8091307842cf205743415e42483539806935a43576358dba0c827d";
 
-// Fiber's fixed vectors (`fiber-types/src/hosted_lsp.rs:188-200`): the RootSigner of the secret 42 repeated, the LSP of the
+// Fiber's fixed vectors (`fiber-types/src/hosted_lsp/tests.rs:3-37`): the RootSigner of the secret 42 repeated, the LSP of the
 // secret 7 repeated, the request id 3 repeated, signed at 1_700_000_000_123.
 const FIBER_ROOT_SIGNER_PUBKEY = "035be5e9478209674a96e60f1f037f6176540fd001fa1d64694770c56a7709c42c";
 const FIBER_LSP_NODE_ID = "02989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f";

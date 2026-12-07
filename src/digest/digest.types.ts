@@ -1,7 +1,4 @@
 import type { OutPoint, Script, ScriptTemplate, TlcDirection, TlcHashAlgorithm } from "../common";
-import type { COMMITMENT_LOCK_LAYOUTS } from "./digest.constants";
-
-export type CommitmentLockLayout = (typeof COMMITMENT_LOCK_LAYOUTS)[number];
 
 /**
  * Selection and status filtering happen node-side: the signature only binds to the set the device was shown.
@@ -67,10 +64,6 @@ export type CommitmentTxInput = {
     remoteReservedCkbShannons: bigint;
     tlcs: SettlementTlc[];
     commitmentLock: ScriptTemplate;
-    /**
-     * Shapes the lock args, each TLC record of the witness and the fee mock.
-     */
-    lockLayout: CommitmentLockLayout;
 };
 
 export type ShutdownTxInput = {
@@ -134,10 +127,6 @@ export type RevocationInput = {
      * The commitment fee is sized over a mock carrying this lock, so the digest depends on it.
      */
     commitmentLock: ScriptTemplate;
-    /**
-     * The revoked args carry no feature byte, but the commitment mock the fee is sized over does.
-     */
-    lockLayout: CommitmentLockLayout;
 };
 
 export type ChannelAnnouncementInput = {
@@ -199,7 +188,6 @@ export type CommitmentSettlementTerms = {
     localReservedCkbShannons: bigint;
     remoteReservedCkbShannons: bigint;
     commitmentLock: ScriptTemplate;
-    lockLayout: CommitmentLockLayout;
 };
 
 export type SettlementBalance = {
@@ -212,7 +200,7 @@ export type SettlementBalance = {
 
 export type SettlementBody = {
     /**
-     * Raw, `65 + h` bytes each, `h` the layout's payment hash length.
+     * Raw, `SETTLEMENT_TLC_ENTRY_LENGTH` bytes each.
      */
     tlcEntries: Uint8Array[];
     /**

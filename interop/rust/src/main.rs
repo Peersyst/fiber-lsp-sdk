@@ -107,11 +107,6 @@ impl FiberSigner {
     fn derive_tlc_key(&self, n: u64) -> SecretKey {
         derive_private_key(&self.tlc_base_key, &self.get_commitment_point(n))
     }
-
-    /// fiber's per-commitment nonce secret, which `nonce_seed` binds a context to.
-    fn musig2_nonce_seckey(&self, n: u64) -> SecretKey {
-        derive_private_key(&self.musig2_base_nonce, &self.get_commitment_point(n))
-    }
 }
 
 // SDK-owned derivations, not fiber's.
@@ -167,11 +162,6 @@ fn channel_seed(master_seed: &[u8; 32], channel_index: u64) -> [u8; 32] {
     ])
 }
 
-fn nonce_seed(signer: &FiberSigner, commitment_number: u64, context: &str) -> [u8; 32] {
-    let seckey = signer.musig2_nonce_seckey(commitment_number);
-    ckb_blake2b(&[&seckey.secret_bytes(), context.as_bytes()])
-}
-
 // The digests: fiber-types' own functions where public; what fiber-lib keeps private is ported, cited.
 
 use ckb_types::packed::{
@@ -182,7 +172,7 @@ use ckb_jsonrpc_types::Transaction as JsonTransaction;
 use ckb_types::core::Capacity;
 use ckb_types::prelude::*;
 use fiber_types::{
-    compute_tx_message, settlement_data_to_witness, settlement_matches_commitment_tx, CommitmentContractFeatures,
+    compute_tx_message, settlement_data_to_witness, settlement_matches_commitment_tx, ChannelFeatures,
     HashAlgorithm, SettlementData, SettlementTlc, TLCId, TenantId, TenantRegistryPayload, TenantRegistrySignature,
 };
 
@@ -190,22 +180,6 @@ const FUNDING_CELL_WITNESS_LEN: usize = 112;
 const SINCE_RELATIVE_EPOCH_FLAGS: u64 = 0xA000_0000_0000_0000;
 const FEE_RATE_WEIGHT_SCALE: u128 = 1000;
 const DEFAULT_MIN_SHUTDOWN_FEE: u64 = 100_000_000;
-
-fn lock_layout_name(features: CommitmentContractFeatures) -> &'static str {
-    if features.has_full_payment_hash() {
-        "full_payment_hash"
-    } else {
-        "legacy"
-    }
-}
-
-fn lock_layout_features(name: &str) -> CommitmentContractFeatures {
-    match name {
-        "legacy" => CommitmentContractFeatures::LEGACY,
-        "full_payment_hash" => CommitmentContractFeatures::ONCHAIN_FULL_PAYMENT_HASH,
-        other => panic!("unknown lock_layout {other}"),
-    }
-}
 
 fn blake160(data: &[u8]) -> [u8; 20] {
     blake2b_256(data)[0..20].try_into().unwrap()
@@ -287,7 +261,7 @@ struct TlcVector {
     remote_tlc_pubkey: String,
 }
 
-/// fiber `get_active_tlcs_for_settlement` (crates/fiber-lib/src/fiber/channel.rs:8848-8872) over `get_tlc_keys` (8770-8802).
+/// fiber `get_active_tlcs_for_settlement` (crates/fiber-lib/src/fiber/channel.rs:8550-8574) over `get_tlc_keys` (8488-8519).
 fn settlement_tlc(local: &FiberSigner, tlc: &TlcVector, for_remote: bool) -> SettlementTlc {
     let id = match tlc.direction.as_str() {
         "offered" => TLCId::Offered(tlc.id),
@@ -315,7 +289,7 @@ fn settlement_tlc(local: &FiberSigner, tlc: &TlcVector, for_remote: bool) -> Set
     }
 }
 
-/// fiber `get_active_tlcs` ordering (crates/fiber-lib/src/fiber/channel.rs:8828-8846): two direction groups, ascending by id.
+/// fiber `get_active_tlcs_v2` ordering (crates/fiber-lib/src/fiber/channel.rs:8417-8441): two direction groups, ascending by id.
 fn ordered_tlcs(tlcs: &[TlcVector], for_remote: bool) -> Vec<&TlcVector> {
     let first_direction = if for_remote { "received" } else { "offered" };
     let mut first: Vec<&TlcVector> = tlcs.iter().filter(|tlc| tlc.direction == first_direction).collect();
@@ -343,7 +317,7 @@ fn settlement_data(
     }
 }
 
-/// fiber `get_settlement_pubkeys` (crates/fiber-lib/src/fiber/channel.rs:8821-8826): both TLC base keys.
+/// fiber `get_settlement_pubkeys` (crates/fiber-lib/src/fiber/channel.rs:8539-8544): both TLC base keys.
 fn settlement_pubkeys(local: &FiberSigner, remote_tlc_base: &PublicKey) -> (fiber_types::Pubkey, fiber_types::Pubkey) {
     (fiber_pubkey(&pubkey_of(&local.tlc_base_key)), fiber_pubkey(remote_tlc_base))
 }
@@ -362,15 +336,10 @@ fn mock_tx_size(cell_deps_count: usize, outputs: Vec<CellOutput>, outputs_data: 
     (tx.as_slice().len() + 4) as u64
 }
 
-/// fiber `commitment_tx_size` (crates/fiber-lib/src/fiber/fee.rs:27-62): the lock mocked with `lock_args_len()` zero bytes.
-fn commitment_tx_size(
-    cell_deps_count: usize,
-    udt_type_script: &Option<ScriptVector>,
-    commitment_lock: &ScriptVector,
-    features: CommitmentContractFeatures,
-) -> u64 {
+/// fiber `commitment_tx_size` (crates/fiber-lib/src/fiber/fee.rs:36-69): the lock mocked with `LOCK_ARGS_LEN` zero bytes.
+fn commitment_tx_size(cell_deps_count: usize, udt_type_script: &Option<ScriptVector>, commitment_lock: &ScriptVector) -> u64 {
     let mock_lock = ScriptVector {
-        args: hex::encode(vec![0u8; features.lock_args_len()]),
+        args: hex::encode(vec![0u8; ChannelFeatures::LOCK_ARGS_LEN]),
         ..commitment_lock.clone()
     };
     let output = CellOutput::new_builder()
@@ -381,7 +350,7 @@ fn commitment_tx_size(
     mock_tx_size(cell_deps_count, vec![output], vec![data.pack()])
 }
 
-/// fiber `shutdown_tx_size` (crates/fiber-lib/src/fiber/fee.rs:65-109).
+/// fiber `shutdown_tx_size` (crates/fiber-lib/src/fiber/fee.rs:71-116).
 fn shutdown_tx_size(cell_deps_count: usize, udt_type_script: &Option<ScriptVector>, close_scripts: [&ScriptVector; 2]) -> u64 {
     let outputs = close_scripts
         .iter()
@@ -396,10 +365,10 @@ fn shutdown_tx_size(cell_deps_count: usize, udt_type_script: &Option<ScriptVecto
     mock_tx_size(cell_deps_count, outputs, vec![data.pack(), data.pack()])
 }
 
-/// fiber `reserved_capacity` (crates/fiber-lib/src/fiber/channel.rs:5971-6008): close script args at no less than `lock_args_len()`.
-fn reserved_capacity(shutdown_script: &ScriptVector, features: CommitmentContractFeatures) -> u64 {
+/// fiber `reserved_capacity` (crates/fiber-lib/src/fiber/channel.rs:6168-6200): close script args at no less than `LOCK_ARGS_LEN`.
+fn reserved_capacity(shutdown_script: &ScriptVector) -> u64 {
     let script = packed_script(shutdown_script);
-    let lock_args_len = features.lock_args_len();
+    let lock_args_len = ChannelFeatures::LOCK_ARGS_LEN;
     let min_lock_script = if script.args().raw_data().len() < lock_args_len {
         PackedScript::new_builder().args(vec![0u8; lock_args_len].pack()).build()
     } else {
@@ -418,23 +387,15 @@ fn fee_from_rate(fee_rate: u64, tx_size: u64) -> u64 {
     u64::try_from(u128::from(fee_rate) * u128::from(tx_size) / FEE_RATE_WEIGHT_SCALE).unwrap()
 }
 
-/// fiber's commitment lock args (crates/fiber-lib/src/fiber/channel.rs:11519-11539): the features byte follows the `0x00`.
-fn commitment_lock_args(
-    xonly: &[u8; 32],
-    delay_epoch: u64,
-    commitment_number: u64,
-    witness: &[u8],
-    features: CommitmentContractFeatures,
-) -> Vec<u8> {
-    let mut args = Vec::with_capacity(features.lock_args_len());
+/// fiber's commitment lock args (crates/fiber-lib/src/fiber/channel.rs:10173-10201): the features byte follows the `0x00`.
+fn commitment_lock_args(xonly: &[u8; 32], delay_epoch: u64, commitment_number: u64, witness: &[u8]) -> Vec<u8> {
+    let mut args = Vec::with_capacity(ChannelFeatures::LOCK_ARGS_LEN);
     args.extend(&blake2b_256(xonly)[0..20]);
     args.extend((SINCE_RELATIVE_EPOCH_FLAGS | delay_epoch).to_le_bytes());
     args.extend(commitment_number.to_be_bytes());
     args.extend(blake160(witness));
     args.push(0x00);
-    if features.has_full_payment_hash() {
-        args.push(features.bits());
-    }
+    args.push(ChannelFeatures::V2.bits());
     args
 }
 
@@ -467,14 +428,7 @@ struct DigestVectors {
 struct ReserveCaseVector {
     name: String,
     shutdown_script: ScriptVector,
-    reserved: ReservedByLayout,
-}
-
-/// The device's reserve under each lock layout: a channel opens before its layout is known, so the device computes both.
-#[derive(Serialize, Deserialize)]
-struct ReservedByLayout {
-    legacy: String,
-    full_payment_hash: String,
+    reserved: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -488,7 +442,6 @@ struct RemoteSignerVector {
 struct CommitmentCaseVector {
     name: String,
     for_remote: bool,
-    lock_layout: String,
     funding_out_point: OutPointVector,
     commitment_number: u64,
     delay_epoch: String,
@@ -537,7 +490,6 @@ struct ShutdownCaseVector {
 struct RevocationCaseVector {
     name: String,
     for_remote: bool,
-    lock_layout: String,
     revoked_commitment_number: u64,
     payout_script: ScriptVector,
     delay_epoch: String,
@@ -600,7 +552,6 @@ struct CommitmentVector {
     point: String,
     tlc_privkey: String,
     tlc_pubkey: String,
-    musig2_nonce_seckey: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -631,14 +582,6 @@ struct SdkChannelVector {
     channel_index: u64,
     seed: String,
     channel_keys: ChannelKeysVector,
-    nonce_seeds: Vec<NonceSeedVector>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct NonceSeedVector {
-    commitment_number: u64,
-    context: String,
-    seed: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -692,7 +635,7 @@ const MASTER_SEED: [u8; 32] = [0x24; 32];
 const BIP39_SEED: [u8; 64] = [0x37; 64];
 const REMOTE_SEED: [u8; 32] = [0x99; 32];
 const LSP_NODE_SECRET: [u8; 32] = [0x11; 32];
-// The request id and the timestamp of fiber's own fixed vector (crates/fiber-types/src/hosted_lsp.rs:188-200).
+// The request id and the timestamp of fiber's own fixed vector (crates/fiber-types/src/hosted_lsp/tests.rs:26-37).
 const TENANT_REGISTRY_REQUEST_ID: [u8; 32] = [3; 32];
 const TENANT_REGISTRY_SIGNED_AT: u64 = 1_700_000_000_123;
 
@@ -718,11 +661,8 @@ const COMMITMENT_NUMBERS: [u64; 9] = [
 /// Up to JS's `Number.MAX_SAFE_INTEGER`: the index is formatted into a string, so both sides must agree there.
 const CHANNEL_INDICES: [u64; 6] = [0, 1, 2, 7, 1000, 9007199254740991];
 
-/// A cooperative close signs under the `COMMITMENT` context: fiber's `NoncePurpose` has no close of its own.
-const NONCE_CONTEXTS: [&str; 3] = ["COMMITMENT", "REVOKE", "ANNOUNCEMENT"];
-
 const SCHEME_VERSION: u32 = 1;
-const FIBER_REF: &str = "d8dd6d28";
+const FIBER_REF: &str = "b6f722f5";
 
 const REMOTE_SIGNER_SEED: [u8; 32] = [0x77; 32];
 
@@ -739,7 +679,7 @@ fn remote_secnonce() -> SecNonce {
     SecNonceBuilder::new(REMOTE_SEED).build()
 }
 
-/// One commitment as fiber builds it (crates/fiber-lib/src/fiber/channel.rs:11486-11574), with the parts the vectors pin.
+/// One commitment as fiber builds it (crates/fiber-lib/src/fiber/channel.rs:10148-10234), with the parts the vectors pin.
 struct CommitmentBuild {
     tx: Transaction,
     settlement: SettlementData,
@@ -757,7 +697,6 @@ fn build_commitment(
     commitment_lock: &ScriptVector,
     case: &CommitmentCaseVector,
 ) -> CommitmentBuild {
-    let features = lock_layout_features(&case.lock_layout);
     let local_pub = pubkey_of(&local.funding_key);
     let remote_pub = pubkey_of(&remote.funding_key);
     let xonly = if case.for_remote {
@@ -779,10 +718,10 @@ fn build_commitment(
     let remote_tlc_base = pubkey_of(&remote.tlc_base_key);
     let settlement = settlement_data(local, case.for_remote, witness_local, witness_remote, &case.tlcs);
     let (local_settlement_key, remote_settlement_key) = settlement_pubkeys(local, &remote_tlc_base);
-    let witness = settlement_data_to_witness(&settlement, case.for_remote, features, local_settlement_key, remote_settlement_key);
-    let args = commitment_lock_args(&xonly, case.delay_epoch.parse().unwrap(), case.commitment_number, &witness, features);
+    let witness = settlement_data_to_witness(&settlement, case.for_remote, local_settlement_key, remote_settlement_key);
+    let args = commitment_lock_args(&xonly, case.delay_epoch.parse().unwrap(), case.commitment_number, &witness);
 
-    let tx_size = commitment_tx_size(case.cell_deps_count as usize, &case.udt_type_script, commitment_lock, features);
+    let tx_size = commitment_tx_size(case.cell_deps_count as usize, &case.udt_type_script, commitment_lock);
     let fee = fee_from_rate(case.fee_rate.parse().unwrap(), tx_size);
     let liquid = to_local + to_remote;
     let total_reserved = local_reserved + remote_reserved;
@@ -906,7 +845,7 @@ fn build_shutdown_case(local: &FiberSigner, remote: &FiberSigner, mut case: Shut
     case
 }
 
-/// One revocation's plaintext as fiber builds it (crates/fiber-lib/src/fiber/channel.rs:8130-8188 and 10310-10368).
+/// One revocation's plaintext as fiber builds it (crates/fiber-lib/src/fiber/channel.rs:13692-13722).
 struct RevocationBuild {
     output: CellOutput,
     output_data: Vec<u8>,
@@ -936,12 +875,7 @@ fn build_revocation(
     let remote_reserved: u64 = case.remote_reserved.parse().unwrap();
     let fee = fee_from_rate(
         case.fee_rate.parse().unwrap(),
-        commitment_tx_size(
-            case.cell_deps_count as usize,
-            &case.udt_type_script,
-            commitment_lock,
-            lock_layout_features(&case.lock_layout),
-        ),
+        commitment_tx_size(case.cell_deps_count as usize, &case.udt_type_script, commitment_lock),
     );
     let liquid = to_local + to_remote;
     let total_reserved = local_reserved + remote_reserved;
@@ -1081,7 +1015,7 @@ fn funding_keys_xonly(keys: &[[u8; 33]; 2]) -> [u8; 32] {
     ctx.aggregated_pubkey::<musig2::secp::Point>().serialize_xonly()
 }
 
-/// fiber's private `derive_channel_id_from_tlc_keys` (crates/fiber-lib/src/fiber/channel.rs:5914-5922), ported, in its JSON form.
+/// fiber's private `derive_channel_id_from_tlc_keys` (crates/fiber-lib/src/fiber/channel.rs:6101-6105), ported, in its JSON form.
 pub(crate) fn derived_channel_id(mut tlc_base_keys: [[u8; 33]; 2]) -> String {
     tlc_base_keys.sort();
     let channel_id = fiber_json_types::Hash256(ckb_hash::blake2b_256(tlc_base_keys.concat()));
@@ -1089,7 +1023,7 @@ pub(crate) fn derived_channel_id(mut tlc_base_keys: [[u8; 33]; 2]) -> String {
 }
 
 /// As fiber's channel actor derives them from its private state: the args in the key order of
-/// `get_deterministic_musig2_agg_context` (crates/fiber-lib/src/fiber/channel.rs:8608-8637, 11196-11209).
+/// `get_deterministic_musig2_agg_context` (crates/fiber-lib/src/fiber/channel.rs:8336-8369, 9966-9970).
 fn funding_lock_vector() -> FundingLockVector {
     let (device, peer) = signing::channel_parties();
     let device_funding = fiber_types::Pubkey(pubkey_bytes(&device.funding_pubkey));
@@ -1121,7 +1055,7 @@ fn funding_lock_vector() -> FundingLockVector {
 }
 
 /// fiber-lsp-sdk's two private checks, ported: `musig2_matches_approved_lock` on the sorted keys' context
-/// (crates/fiber-lsp-sdk/src/signer.rs:1455-1468) and `validate_opening` on the id (crates/fiber-lsp-sdk/src/opening.rs:179-198).
+/// (crates/fiber-lsp-sdk/src/signer.rs:1581-1594) and `validate_opening` on the id (crates/fiber-lsp-sdk/src/opening.rs:179-198).
 fn check_funding_lock(case: &FundingLockVector) -> Result<(), Vec<String>> {
     let mut failures = Vec::new();
     let device_funding = pubkey_bytes(&case.device.funding_pubkey);
@@ -1178,7 +1112,6 @@ fn gen_vectors(out_path: &str) {
                 point: hex::encode(signer.get_commitment_point(n).serialize()),
                 tlc_privkey: hex::encode(tlc_key.secret_bytes()),
                 tlc_pubkey: hex::encode(pubkey_of(&tlc_key).serialize()),
-                musig2_nonce_seckey: hex::encode(signer.musig2_nonce_seckey(n).secret_bytes()),
             }
         })
         .collect();
@@ -1186,17 +1119,6 @@ fn gen_vectors(out_path: &str) {
     let sdk_channel_index = CHANNEL_INDICES[0];
     let sdk_channel_seed = channel_seed(&MASTER_SEED, sdk_channel_index);
     let sdk_signer = FiberSigner::generate_from_seed(&sdk_channel_seed);
-    let mut nonce_seeds = Vec::new();
-    for &n in COMMITMENT_NUMBERS.iter() {
-        for context in NONCE_CONTEXTS.iter() {
-            nonce_seeds.push(NonceSeedVector {
-                commitment_number: n,
-                context: context.to_string(),
-                seed: hex::encode(nonce_seed(&sdk_signer, n, context)),
-            });
-        }
-    }
-
     let remote_sk = SecretKey::from_slice(&blake2b_256(&REMOTE_SEED)).unwrap();
     let message = blake2b_256(b"fiber remote signer test message");
 
@@ -1239,7 +1161,6 @@ fn gen_vectors(out_path: &str) {
                 channel_index: sdk_channel_index,
                 seed: hex::encode(sdk_channel_seed),
                 channel_keys: channel_keys_vector(&sdk_signer),
-                nonce_seeds,
             },
         },
         tenant_registry: tenant_registry_vector(),
@@ -1339,15 +1260,12 @@ fn digest_vectors(local: &FiberSigner) -> DigestVectors {
         },
     ];
 
-    let legacy = CommitmentContractFeatures::LEGACY;
-    let full_payment_hash = CommitmentContractFeatures::ONCHAIN_FULL_PAYMENT_HASH;
-    // The device computes its own reserve under the channel's layout and refuses any other.
-    let local_reserved = |features: CommitmentContractFeatures| reserved_capacity(&local_close, features).to_string();
+    // The device computes its own reserve over its close script and refuses any other.
+    let local_reserved = reserved_capacity(&local_close).to_string();
 
-    let commitment_case = |name: &str, for_remote: bool, features: CommitmentContractFeatures| CommitmentCaseVector {
+    let commitment_case = |name: &str, for_remote: bool| CommitmentCaseVector {
         name: name.to_string(),
         for_remote,
-        lock_layout: lock_layout_name(features).to_string(),
         funding_out_point: funding.clone(),
         commitment_number: 11,
         delay_epoch: DEFAULT_DELAY_EPOCH.to_string(),
@@ -1358,7 +1276,7 @@ fn digest_vectors(local: &FiberSigner) -> DigestVectors {
         to_remote: "18500000000".to_string(),
         settlement_local: "59750000000".to_string(),
         settlement_remote: "16250000000".to_string(),
-        local_reserved: local_reserved(features),
+        local_reserved: local_reserved.clone(),
         remote_reserved: "6300000000".to_string(),
         tlcs: Vec::new(),
         settlement_witness: String::new(),
@@ -1372,7 +1290,7 @@ fn digest_vectors(local: &FiberSigner) -> DigestVectors {
 
     let commitment_cases = vec![
         build_commitment_case(local, &remote, &commitment_lock, {
-            let mut case = commitment_case("ckb, no tlcs, for remote", true, legacy);
+            let mut case = commitment_case("ckb, no tlcs, for remote", true);
             case.commitment_number = 0;
             case.settlement_local = case.to_local.clone();
             case.settlement_remote = case.to_remote.clone();
@@ -1380,7 +1298,7 @@ fn digest_vectors(local: &FiberSigner) -> DigestVectors {
         }),
         // The next case's opening: the device signs no later state before it.
         build_commitment_case(local, &remote, &commitment_lock, {
-            let mut case = commitment_case("ckb, three tlcs channel, opening, for remote", true, legacy);
+            let mut case = commitment_case("ckb, three tlcs channel, opening, for remote", true);
             case.funding_out_point = OutPointVector { index: 3, ..funding.clone() };
             case.fee_rate = "1537".to_string();
             case.commitment_number = 0;
@@ -1389,54 +1307,21 @@ fn digest_vectors(local: &FiberSigner) -> DigestVectors {
             case
         }),
         build_commitment_case(local, &remote, &commitment_lock, {
-            let mut case = commitment_case("ckb, three tlcs, for remote", true, legacy);
+            let mut case = commitment_case("ckb, three tlcs, for remote", true);
             case.funding_out_point = OutPointVector { index: 3, ..funding.clone() };
             case.fee_rate = "1537".to_string();
             case.tlcs = ckb_tlcs.clone();
             case
         }),
         build_commitment_case(local, &remote, &commitment_lock, {
-            let mut case = commitment_case("ckb, three tlcs, for local", false, legacy);
+            let mut case = commitment_case("ckb, three tlcs, for local", false);
             case.delay_epoch = ((12u64 << 40) | (3 << 24) | 7).to_string();
             case.commitment_number = 12;
             case.tlcs = ckb_tlcs.clone();
             case
         }),
         build_commitment_case(local, &remote, &commitment_lock, {
-            let mut case = commitment_case("udt, two tlcs, for remote", true, legacy);
-            case.cell_deps_count = 3;
-            case.udt_type_script = Some(udt_script.clone());
-            case.to_local = "500000000000000000000".to_string();
-            case.to_remote = "300000000000000000000".to_string();
-            case.settlement_local = "400000000000000000000".to_string();
-            case.settlement_remote = "250000000000000000000".to_string();
-            case.tlcs = udt_tlcs.clone();
-            case
-        }),
-        // The same channels under the full-payment-hash layout: 58-byte args, the whole hash per record, the fee mock a byte larger.
-        build_commitment_case(local, &remote, &commitment_lock, {
-            let mut case = commitment_case("ckb, no tlcs, for remote, full payment hash", true, full_payment_hash);
-            case.commitment_number = 0;
-            case.settlement_local = case.to_local.clone();
-            case.settlement_remote = case.to_remote.clone();
-            case
-        }),
-        build_commitment_case(local, &remote, &commitment_lock, {
-            let mut case = commitment_case("ckb, three tlcs, for remote, full payment hash", true, full_payment_hash);
-            case.funding_out_point = OutPointVector { index: 3, ..funding.clone() };
-            case.fee_rate = "1537".to_string();
-            case.tlcs = ckb_tlcs.clone();
-            case
-        }),
-        build_commitment_case(local, &remote, &commitment_lock, {
-            let mut case = commitment_case("ckb, three tlcs, for local, full payment hash", false, full_payment_hash);
-            case.delay_epoch = ((12u64 << 40) | (3 << 24) | 7).to_string();
-            case.commitment_number = 12;
-            case.tlcs = ckb_tlcs.clone();
-            case
-        }),
-        build_commitment_case(local, &remote, &commitment_lock, {
-            let mut case = commitment_case("udt, two tlcs, for remote, full payment hash", true, full_payment_hash);
+            let mut case = commitment_case("udt, two tlcs, for remote", true);
             case.cell_deps_count = 3;
             case.udt_type_script = Some(udt_script.clone());
             case.to_local = "500000000000000000000".to_string();
@@ -1459,8 +1344,7 @@ fn digest_vectors(local: &FiberSigner) -> DigestVectors {
         udt_type_script: None,
         to_local: "62000000000".to_string(),
         to_remote: "18500000000".to_string(),
-        // A close carries no layout: the reserve of a legacy channel.
-        local_reserved: local_reserved(legacy),
+        local_reserved: local_reserved.clone(),
         remote_reserved: "6300000000".to_string(),
         tx_size: 0,
         local_fee: String::new(),
@@ -1480,32 +1364,29 @@ fn digest_vectors(local: &FiberSigner) -> DigestVectors {
         }),
     ];
 
-    let revocation_case = |name: &str, for_remote: bool, payout: &ScriptVector, features: CommitmentContractFeatures| {
-        RevocationCaseVector {
-            name: name.to_string(),
-            for_remote,
-            lock_layout: lock_layout_name(features).to_string(),
-            revoked_commitment_number: 4,
-            payout_script: payout.clone(),
-            delay_epoch: DEFAULT_DELAY_EPOCH.to_string(),
-            fee_rate: "1000".to_string(),
-            cell_deps_count: 2,
-            udt_type_script: None,
-            to_local: "62000000000".to_string(),
-            to_remote: "18500000000".to_string(),
-            local_reserved: local_reserved(features),
-            remote_reserved: "6300000000".to_string(),
-            fee: String::new(),
-            output: String::new(),
-            output_data: String::new(),
-            commitment_lock_script_args: String::new(),
-            digest: String::new(),
-        }
+    let revocation_case = |name: &str, for_remote: bool, payout: &ScriptVector| RevocationCaseVector {
+        name: name.to_string(),
+        for_remote,
+        revoked_commitment_number: 4,
+        payout_script: payout.clone(),
+        delay_epoch: DEFAULT_DELAY_EPOCH.to_string(),
+        fee_rate: "1000".to_string(),
+        cell_deps_count: 2,
+        udt_type_script: None,
+        to_local: "62000000000".to_string(),
+        to_remote: "18500000000".to_string(),
+        local_reserved: local_reserved.clone(),
+        remote_reserved: "6300000000".to_string(),
+        fee: String::new(),
+        output: String::new(),
+        output_data: String::new(),
+        commitment_lock_script_args: String::new(),
+        digest: String::new(),
     };
     let revocation_cases = vec![
-        build_revocation_case(local, &remote, &commitment_lock, revocation_case("ckb, send side", false, &remote_close, legacy)),
+        build_revocation_case(local, &remote, &commitment_lock, revocation_case("ckb, send side", false, &remote_close)),
         build_revocation_case(local, &remote, &commitment_lock, {
-            let mut case = revocation_case("udt, receive side", true, &local_close, legacy);
+            let mut case = revocation_case("udt, receive side", true, &local_close);
             case.revoked_commitment_number = 9;
             case.cell_deps_count = 3;
             case.udt_type_script = Some(udt_script.clone());
@@ -1513,13 +1394,6 @@ fn digest_vectors(local: &FiberSigner) -> DigestVectors {
             case.to_remote = "300000000000000000000".to_string();
             case
         }),
-        // The revoked commitment's args keep their 36 bytes under either layout; only the fee mock grows by a byte.
-        build_revocation_case(
-            local,
-            &remote,
-            &commitment_lock,
-            revocation_case("ckb, send side, full payment hash", false, &remote_close, full_payment_hash),
-        ),
     ];
 
     let node_one = pubkey_of(&SecretKey::from_slice(&blake2b_256(b"node one")).unwrap()).serialize();
@@ -1551,7 +1425,7 @@ fn digest_vectors(local: &FiberSigner) -> DigestVectors {
         }),
     ];
 
-    // Both sides of both floors, 57 and 58 bytes: the reserve reads only the args' length.
+    // Both sides of the 58-byte floor, and a 57-byte script under it: the reserve reads only the args' length.
     let reserve_cases = [
         ("no args", "data", 0),
         ("20-byte args", "type", 20),
@@ -1567,10 +1441,7 @@ fn digest_vectors(local: &FiberSigner) -> DigestVectors {
             hash_type: hash_type.to_string(),
             args: hex::encode(vec![0x5a; args_len]),
         };
-        let reserved = ReservedByLayout {
-            legacy: reserved_capacity(&shutdown_script, legacy).to_string(),
-            full_payment_hash: reserved_capacity(&shutdown_script, full_payment_hash).to_string(),
-        };
+        let reserved = reserved_capacity(&shutdown_script).to_string();
         ReserveCaseVector { name: name.to_string(), shutdown_script, reserved }
     })
     .collect();

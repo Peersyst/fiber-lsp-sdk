@@ -1,8 +1,9 @@
 # Key derivation
 
-Everything the device signs with descends from one 32-byte master seed the host injects at construction. Nothing is drawn at
-random and nothing is stored: given the seed, every key of every channel is a pure function of a channel index and a commitment
-number, and the preimage of every hold invoice the device issues a pure function of an invoice index.
+Every key the device signs with descends from one 32-byte master seed the host injects at construction. No key is drawn at
+random and none is stored: given the seed, every key of every channel is a pure function of a channel index and a commitment
+number, and the preimage of every hold invoice the device issues a pure function of an invoice index. The musig2 nonces are the
+one exception: they are drawn at random and stored, and this module derives none of them ([signing.md](./signing.md)).
 
 Three things have to hold at once, and each fails in its own way:
 
@@ -11,7 +12,7 @@ Three things have to hold at once, and each fails in its own way:
 - **The keys must be deterministic.** Losing the device would otherwise mean losing the funds: there would be no way to rebuild
   them from the mnemonic.
 - **Two different signatures must never share a nonce.** Schnorr leaks the private key from two signatures made with the same
-  nonce, so a collision in the nonce derivation is a total-loss bug, not a correctness bug.
+  nonce, so a reused nonce is a total-loss bug, not a correctness bug.
 
 This document covers the scheme itself. For the surrounding architecture see the [README](../README.md); for how the scheme is
 verified against fiber's Rust implementation see [`interop/README.md`](../interop/README.md).
@@ -20,12 +21,12 @@ verified against fiber's Rust implementation see [`interop/README.md`](../intero
 
 fiber's `InMemorySigner` holds four secrets per channel. They are not equally dangerous:
 
-| Secret            | What it is                                                       | If it leaks                                                                                   |
-| ----------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `fundingKey`      | The local half of the 2-of-2 that locks the channel's funds      | An attacker holding the other half can sign any state: total loss                             |
-| `musig2BaseNonce` | Root of every musig2 nonce in the channel                        | Predictable nonces let `fundingKey` be recovered from signatures: total loss                  |
-| `commitmentSeed`  | Root of the per-commitment revocation secret chain               | Old states can be revoked and penalised: the channel can be claimed                           |
-| `tlcBaseKey`      | Base key the per-commitment TLC settlement keys are tweaked from | Settlement of in-flight payments after a close can be skewed, but the funding cannot be spent |
+| Secret            | What it is                                                             | If it leaks                                                                                   |
+| ----------------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `fundingKey`      | The local half of the 2-of-2 that locks the channel's funds            | An attacker holding the other half can sign any state: total loss                             |
+| `musig2BaseNonce` | Root of the announcement nonce a fiber node signing for itself derives | Nothing the device signs: none of its nonces descends from it                                 |
+| `commitmentSeed`  | Root of the per-commitment revocation secret chain                     | Old states can be revoked and penalised: the channel can be claimed                           |
+| `tlcBaseKey`      | Base key the per-commitment TLC settlement keys are tweaked from       | Settlement of in-flight payments after a close can be skewed, but the funding cannot be spent |
 
 That last row is why the split matters. `fundingKey` never leaves the device under any circumstance, and neither does
 `tlcBaseKey`: a watchtower that settles TLCs after a force close while the phone is off asks the device for each
@@ -45,7 +46,7 @@ installations apart impossible with this derivation alone.
 
 ### CKB's personalized blake2b-256
 
-CKB does not use SHA-256. It uses blake2b with a 32-byte output and the personalization `ckb-default-hash` — a standard blake2b
+CKB does not use SHA-256. It uses blake2b with a 32-byte output and the personalization `ckb-default-hash`, a standard blake2b
 parameter (16 bytes max; this string is exactly 16) mixed into the initial state. Hash the same bytes with a different
 personalization and every digest differs.
 
@@ -56,7 +57,7 @@ ckbBlake2b("") = 44f4c69744d5f8c55d642062949dcae49bc4e7ef43d388c5a12f42b5633d163
 That value is a well-known CKB constant and is pinned as a test. It is the cheapest possible proof that the hash is wired up
 correctly.
 
-**The salt trap.** fiber has a helper `blake2b_hash_with_salt(data, salt)` that hashes `salt || data` — the reverse of its own
+**The salt trap.** fiber has a helper `blake2b_hash_with_salt(data, salt)` that hashes `salt || data`, the reverse of its own
 argument order. It is the perfect silent bug: it compiles, the types line up, determinism tests pass, and every key comes out
 wrong. The port keeps the same signature so it reads against upstream, and concentrates the hazard in one function that carries
 its own comment and its own test.
@@ -72,7 +73,7 @@ derived private  d' = (d + t) mod n
 derived public   P' = d'·G = (d + t)·G = d·G + t·G = P + t·G
 ```
 
-So whoever knows only the public key `P` and the commitment point — which is public — can compute `P'` without knowing `d`. Hence
+So whoever knows only the public key `P` and the commitment point, which is public, can compute `P'` without knowing `d`. Hence
 the two functions: `derivePrivateKey(d, point)` for the device, which holds the secret, and `derivePublicKey(P, point)` for the
 node, which does not. The tests pin the invariant that ties them together across many commitment numbers:
 
@@ -109,7 +110,8 @@ Reading it:
 - Only the **low 48 bits** are read. `number` and `number + 2⁴⁸` produce exactly the same secret.
 
 That last property is the reason `MAX_COMMITMENT_NUMBER` exists. Two different commitments sharing a secret also share the
-derived musig2 nonce, which is catastrophic. The code turns it into a `RangeError` instead of letting it through.
+commitment point and the TLC key, and revoking one reveals the secret of the other. The code turns it into a `RangeError`
+instead of letting it through.
 
 **Derivability, and a consequence worth knowing.** Because the walk goes high bit to low, the secret at index `I` lets you derive
 the secrets of every index that shares `I`'s high bits and only adds bits _below_ its lowest set bit. Lightning exploits this by
@@ -117,7 +119,7 @@ counting **downwards**, so revealing one state's secret never reveals future one
 itself, so from it every other secret follows. A channel that started at 0 and counted up would hand over the entire chain with
 its first revocation. The reference implementation (LDK) maps `real_index = INITIAL_COMMITMENT_NUMBER - n` with
 `INITIAL_COMMITMENT_NUMBER = 2⁴⁸ - 1` precisely for this reason. Fiber does not: its `INITIAL_COMMITMENT_NUMBER` is 0, it counts
-up and derives at the number unmapped (`fiber-types/src/channel.rs:328,1248-1258`), and a signing request's slot carries that
+up and derives at the number unmapped (`fiber-types/src/channel.rs:338,1252-1262`), and a signing request's slot carries that
 number as is ([protocol.md](./protocol.md)). The function here is a pure function of the number it is given, so it derives
 what fiber derives; the property above is fiber's to weigh, not a convention the SDK chooses.
 
@@ -131,7 +133,7 @@ list, and the aggregated key has to be the key of the cell the signature unlocks
 funding keys sorted ascending for the funding cell (commitments, the close) and for the announcement, the role order of the
 revoked lock for a revocation, `[remote, local]` when the device revokes and `[local, remote]` when the peer does. The device
 checks the order a request declares against that rule for its transition ([signing.md](./signing.md)); any other order makes a
-signature that unlocks nothing and burns the slot.
+signature that unlocks nothing.
 
 **Every signature needs a single-use secret nonce.** Sign two different messages with the same nonce `k` and the private key
 falls out:
@@ -143,29 +145,13 @@ s2 = k + e2·d    ⇒    d = (s1 - s2) / (e1 - e2)
 
 musig2 uses two nonces per signer to resist adaptive (Wagner/ROS) attacks in concurrent sessions, but that does not make reuse
 safe: BIP-327 forbids it outright and the security proof collapses without it. The nonce is generated by whoever holds the key,
-and only the public nonce crosses the wire — a node able to choose or influence our nonce could induce reuse.
+and only the public nonce crosses the wire: a node able to choose or influence our nonce could induce reuse.
 
-From which follows the decision that shapes the SDK:
-
-> Nonces are **deterministic**: the same `(channel, commitment number, context)` slot always produces the same nonce.
-
-That reads like a violation of the golden rule, and it is not, provided the other half holds:
-
-> The **sign-once** policy guarantees a slot ever serves **one** signing session: one ordered key list, one aggregated nonce,
-> one message. A byte-identical repeat returns the same signature; anything else on an already-served slot is refused, unless
-> the host allows one second session ([signing.md](./signing.md)), which two partial signatures leave safe and a third would not.
-
-Deterministic nonce + sign-once = single-use nonce _per session_. Counting messages instead would not do: the challenge a
-partial signature answers is a function of the aggregated nonce too, so a node that re-asks for one slot and one message under
-three aggregates of its choosing recovers the funding key ([signing.md](./signing.md)). The payoff on mobile is large: if the
-device stops between signing and submitting and the node asks again, the device produces the same response byte for byte, so
-retries are idempotent without persisting the signature itself. The three contexts (`COMMITMENT`, `REVOKE`, `ANNOUNCEMENT`) are
-fiber's three nonce purposes, so two operations fiber keeps apart on one commitment number never share a nonce. A cooperative
-close has no context of its own: fiber signs it in the `COMMITMENT` slot of the local commitment number, the one a commitment
-of that number would use, and sign-once is what keeps the two from sharing it. A channel announcement is signed once, so its
-context has one slot, number 0, the only one fiber's `validate_nonce_slot` takes (`fiber-lsp-sdk/src/signer.rs:1587-1594`).
-
-This module derives the nonce **seed**. The nonce itself (BIP-327 `nonceGen`) belongs to the signing engine.
+So no nonce is derived from the seed. Each one is BIP-327 `nonceGen` over 32 fresh bytes of the host's randomness, with the
+funding key as its secret key, and is stored before its public half is published; the policy binds it to the one content it
+signs ([signing.md](./signing.md), [policy.md](./policy.md)). A lost nonce store is not lost funds: a nonce is never rebuilt from
+the mnemonic, and a channel whose nonces are gone is closed by the peer or the watchtower. `musig2BaseNonce` is still derived,
+because it is one of fiber's channel keys and the port reproduces them whole, but nothing the device signs uses it.
 
 ## The scheme
 
@@ -202,36 +188,34 @@ user mnemonic                       (the SDK never sees it)
                               │     └── tlcKey(n) = tlcBaseKey + ckbBlake2b(commitmentPoint(n))   [settlement material]
                               │
                               └── musig2BaseNonce = ckbBlake2b("musig nocne"   ‖ tlcBaseKey)
-                                    └── nonceSeckey(n) = musig2BaseNonce + ckbBlake2b(commitmentPoint(n))
-                                          └── nonceSeed(n, ctx) = ckbBlake2b(nonceSeckey(n) ‖ ctx)   [SDK-owned]
+                                    └─ ported whole: the device's nonces are random, none descends from it
 ```
 
 `‖` is byte concatenation; `+` on keys is modular scalar addition.
 
 ### Normative table
 
-| Derivation                   | Formula                                                                   | Owner |
-| ---------------------------- | ------------------------------------------------------------------------- | ----- |
-| `masterSeed(a)`              | BIP32 private key at `m/1017'/309'/{a}'` over the BIP39 seed              | SDK   |
-| `walletIdentityKey`          | `ckbBlake2b(masterSeed ‖ "wallet identity")`                              | SDK   |
-| `preimage(k)`                | `ckbBlake2b(masterSeed ‖ "hold invoice {k}")`                             | SDK   |
-| `channelSeed(i)`             | `ckbBlake2b(masterSeed ‖ "fiber channel {i}")`                            | SDK   |
-| `seed`                       | `ckbBlake2b(channelSeed)`                                                 | fiber |
-| `commitmentSeed`             | `ckbBlake2b(seed ‖ "commitment seed")`                                    | fiber |
-| `fundingKey`                 | `ckbBlake2b("funding key" ‖ seed)`                                        | fiber |
-| `tlcBaseKey`                 | `ckbBlake2b("HTLC base key" ‖ fundingKey)`                                | fiber |
-| `musig2BaseNonce`            | `ckbBlake2b("musig nocne" ‖ tlcBaseKey)`                                  | fiber |
-| `commitmentSecret(n)`        | 48-bit chain over `commitmentSeed`                                        | fiber |
-| `commitmentPoint(n)`         | `commitmentSecret(n)·G`                                                   | fiber |
-| `tweak(point)`               | `ckbBlake2b(point)`                                                       | fiber |
-| `derivePrivateKey(d, point)` | `(d + tweak(point)) mod n`                                                | fiber |
-| `derivePublicKey(P, point)`  | `P + tweak(point)·G`                                                      | fiber |
-| `tlcKey(n)`                  | `derivePrivateKey(tlcBaseKey, commitmentPoint(n))`                        | fiber |
-| `nonceSeed(n, ctx)`          | `ckbBlake2b(derivePrivateKey(musig2BaseNonce, commitmentPoint(n)) ‖ ctx)` | SDK   |
+| Derivation                   | Formula                                                      | Owner |
+| ---------------------------- | ------------------------------------------------------------ | ----- |
+| `masterSeed(a)`              | BIP32 private key at `m/1017'/309'/{a}'` over the BIP39 seed | SDK   |
+| `walletIdentityKey`          | `ckbBlake2b(masterSeed ‖ "wallet identity")`                 | SDK   |
+| `preimage(k)`                | `ckbBlake2b(masterSeed ‖ "hold invoice {k}")`                | SDK   |
+| `channelSeed(i)`             | `ckbBlake2b(masterSeed ‖ "fiber channel {i}")`               | SDK   |
+| `seed`                       | `ckbBlake2b(channelSeed)`                                    | fiber |
+| `commitmentSeed`             | `ckbBlake2b(seed ‖ "commitment seed")`                       | fiber |
+| `fundingKey`                 | `ckbBlake2b("funding key" ‖ seed)`                           | fiber |
+| `tlcBaseKey`                 | `ckbBlake2b("HTLC base key" ‖ fundingKey)`                   | fiber |
+| `musig2BaseNonce`            | `ckbBlake2b("musig nocne" ‖ tlcBaseKey)`                     | fiber |
+| `commitmentSecret(n)`        | 48-bit chain over `commitmentSeed`                           | fiber |
+| `commitmentPoint(n)`         | `commitmentSecret(n)·G`                                      | fiber |
+| `tweak(point)`               | `ckbBlake2b(point)`                                          | fiber |
+| `derivePrivateKey(d, point)` | `(d + tweak(point)) mod n`                                   | fiber |
+| `derivePublicKey(P, point)`  | `P + tweak(point)·G`                                         | fiber |
+| `tlcKey(n)`                  | `derivePrivateKey(tlcBaseKey, commitmentPoint(n))`           | fiber |
 
 Note the asymmetric concatenation: `commitmentSeed` hashes `seed ‖ label`, while the three keys hash `label ‖ data`. That is not
-a slip on our side, it is how fiber does it, and the code makes it visible by using two different functions — `ckbBlake2b(...)`
-against `blake2bHashWithSalt(data, salt)` — instead of hiding it in the order of two arguments.
+a slip on our side, it is how fiber does it, and the code makes it visible by using two different functions, `ckbBlake2b(...)`
+against `blake2bHashWithSalt(data, salt)`, instead of hiding it in the order of two arguments.
 
 ### Where the master seed comes from
 
@@ -255,8 +239,8 @@ matter:
 
 The function is pure and lives outside the SDK instance: the host calls it, gets 32 bytes, and passes those to the constructor.
 The BIP39 seed is an argument and nothing more, so the instance never holds the root of the wallet. A host that derives its own
-seed some other way can still do so; what the function buys is that the promise of recoverability now covers the whole chain,
-including the step the SDK used to leave undefined. If a host picks its own path and later changes it, the channels derived under
+seed some other way can still do so; what the function buys is that the promise of recoverability covers the whole chain,
+the step above the tree included. If a host picks its own path and later changes it, the channels derived under
 the old one are gone, and no test in this repo would notice.
 
 ### The hold invoice preimage
@@ -279,7 +263,7 @@ deliberate and cuts both ways.
 storage, is not losing funds: counters and balances are reseeded from the state the node sends, and monotonicity protects against
 being rolled back.
 
-**Against:** the channel index becomes part of the state to recover — you have to know how many channels existed — and all
+**Against:** the channel index becomes part of the state to recover (you have to know how many channels existed) and all
 security rests on the master seed. It also means the scheme is a consensus with our future selves: changing it orphans existing
 channels. Hence `DERIVATION_SCHEME_VERSION` and the **additive-only** rule: a new version applies to new channels only, and v1
 must keep working forever.
@@ -299,9 +283,9 @@ must keep working forever.
 | File                                     | Contents                                                                                                                      |
 | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | `src/derivation/fiber-scheme.ts`         | The literal port of `crates/fiber-types/src/channel.rs`                                                                       |
-| `src/derivation/device-scheme.ts`        | The SDK-owned derivations: wallet identity key, hold invoice preimage, channel seed, nonce seed                               |
+| `src/derivation/device-scheme.ts`        | The SDK-owned derivations: wallet identity key, hold invoice preimage, channel seed                                           |
 | `src/derivation/master-seed.ts`          | The step above the tree: BIP39 seed to master seed, the boundary with the host                                                |
-| `src/derivation/derivation.constants.ts` | Lengths, bounds (the invoice index's among them), scheme version, nonce contexts                                              |
+| `src/derivation/derivation.constants.ts` | Lengths, bounds (the invoice index's among them), scheme version                                                              |
 | `src/derivation/utils/ckb-hash.utils.ts` | CKB's blake2b-256 and the salted variant                                                                                      |
 | `src/common/utils/assert.utils.ts`       | Input guards for lengths and ranges, shared with the rest of the SDK                                                          |
 | `src/derivation/index.ts`                | The module surface: scheme internals stay unexported, but for `blake2bHashWithSalt`, which `signer` hashes the tenant id with |
@@ -312,15 +296,15 @@ reading the two side by side.
 
 ## What the tests guarantee
 
-188 tests across the 5 suites of `test/tests/derivation/`, in four layers with different jobs. The input guards the module leans
+143 tests across the 5 suites of `test/tests/derivation/`, in four layers with different jobs. The input guards the module leans
 on are generic and live in `common/`, tested alongside them.
 
 **Cross-implementation vectors** (`test/tests/derivation/interop-vectors.spec.ts`) compare every derivation against
 `interop/vectors/vectors.json`. This is _the_ contract: while it is green, the TypeScript produces the same bytes as an
 independent implementation. It covers 4 hashing KATs; the 4 channel keys and 2 of their public halves; 9 commitment numbers
-(0, 1, 2, 5, 1000, 65535, 2³²−1, 2⁴⁷, 2⁴⁸−1) across secret, point, TLC key by both paths and nonce seckey; 3 master seeds at accounts
+(0, 1, 2, 5, 1000, 65535, 2³²−1, 2⁴⁷, 2⁴⁸−1) across secret, point and TLC key by both paths; 3 master seeds at accounts
 0, 1 and 2³¹−1; the wallet identity key; 6 channel seeds including `MAX_SAFE_INTEGER`; the full master seed → channel → keys chain;
-27 nonce seeds (9 numbers × 3 contexts); and the device of `signing.json`, derived from the master seed and channel index the
+and the device of `signing.json`, derived from the master seed and channel index the
 signing vectors name it by. The vector file is shape-checked when loaded, and a guard test demands the boundary cases are
 present so a regenerated, thinner file fails loudly instead of silently testing less.
 
@@ -328,13 +312,13 @@ The master seed half is worth a note: the Rust side implements BIP32 hardened de
 with `@scure/bip32` is two independent implementations meeting, not one library checked against itself.
 
 **Invariants** hold whatever the input: the private and public derivation paths agree; the first 65 commitment secrets are all
-distinct; the first 101 channel seeds are all distinct; the three nonce seeds of one commitment differ; nothing mutates its
+distinct; the first 101 channel seeds are all distinct; nothing mutates its
 inputs; `getCommitmentSecret` returns a copy, accepts a view into a larger buffer, and reaches a later secret from an earlier one
-whenever the extra bits are lower — the property that lets the counterparty store every revealed secret in 48 values.
+whenever the extra bits are lower, the property that lets the counterparty store every revealed secret in 48 values.
 
-**Refusal paths** get a test each — bad lengths, bad types, a value that is not a number, negative, fractional, `NaN`,
+**Refusal paths** get a test each: bad lengths, bad types, a value that is not a number, negative, fractional, `NaN`,
 `Infinity`, above the maximum, an uncompressed point, a point off the curve, the zero key, a key at the curve order, a tweak that
-cancels the key on either derivation path, malformed channel keys, an unknown context (the retired `CLOSE` among them). The
+cancels the key on either derivation path, malformed channel keys. The
 first group is exercised directly against the guards in `test/tests/common/utils/assert.utils.spec.ts`.
 
 **Pinned outputs** hardcode results by hand, deliberately redundant with the vectors, because the vectors live in a generated
@@ -349,10 +333,10 @@ assertions are right. For that, silent breakages were introduced deliberately an
 
 | Mutation                                           | Tests that failed |
 | -------------------------------------------------- | ----------------- |
-| "Fixing" the `musig nocne` typo to `musig nonce`   | 49                |
-| 47-bit chain instead of 48 (`bitpos = 46`)         | 13                |
-| Hashing `data ‖ salt` instead of `salt ‖ data`     | 61                |
-| `fiber channel {i}` changed to `fiber channel-{i}` | 45                |
+| "Fixing" the `musig nocne` typo to `musig nonce`   | 3                 |
+| 47-bit chain instead of 48 (`bitpos = 46`)         | 5                 |
+| Hashing `data ‖ salt` instead of `salt ‖ data`     | 16                |
+| `fiber channel {i}` changed to `fiber channel-{i}` | 9                 |
 | Purpose 1017 changed to 1018                       | 4                 |
 | Coin type 309 changed to 310                       | 4                 |
 | Any path level left unhardened                     | 4                 |
@@ -380,7 +364,7 @@ metrics):
 | Decision                                    | Rejected alternative                   | Why                                                                                                    |
 | ------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `commitmentNumber: number` capped at 2⁴⁸−1  | `bigint`                               | The cap fits exactly in `number`, and the rest of the API already uses `number`                        |
-| Reject `n > 2⁴⁸−1`                          | Mask the low 48 bits                   | Masking silently aliases secrets and nonces; throwing turns a crypto disaster into a programming error |
+| Reject `n > 2⁴⁸−1`                          | Mask the low 48 bits                   | Masking silently aliases secrets; throwing turns a crypto disaster into a programming error            |
 | Master seed of exactly 32 bytes             | Accept any length, the hash absorbs it | Requiring it catches a miswired host immediately                                                       |
 | BIP43 purpose 1017 for the master seed path | Reuse BIP44 with CKB's coin type       | A purpose no wallet spends from makes a collision with an on-chain key impossible, not just unlikely   |
 | `deriveMasterSeed` as a pure function       | Take the BIP39 seed in the constructor | The instance would then hold the root of the whole wallet, not just the material scoped to Fiber       |
@@ -399,13 +383,11 @@ be fixed before integration against a real node.
 1. **Account index convention.** `deriveMasterSeed` takes one and defaults to 0. Confirm whether the wallet keeps one Fiber
    account per wallet account, and whether that index is the same one it uses for its on-chain BIP44 accounts, since recovery has
    to know it as surely as it knows the channel index.
-2. **Nonce construction on both sides.** Only public nonces cross the wire, so the internal constructions may differ. Confirm
-   during integration that fiber assumes nothing about how our secret nonce was built.
-3. **Channel index after a restore.** Re-deriving requires knowing which indexes existed. How an index is handed out is
+2. **Channel index after a restore.** Re-deriving requires knowing which indexes existed. How an index is handed out is
    settled, as the time of the open in seconds so that a wiped storage cannot hand one out twice ([sdk.md](./sdk.md));
    finding the indexes of a restored device's channels again is not, and depends on this scheme. The same holds for the
    index of a hold invoice whose payment is still held, which its invoice's timestamp bounds ([persistence.md](./persistence.md)).
-4. **Telling two installations apart.** `walletIdentityKey` is a function of the master seed alone, so a wallet installed on two
+3. **Telling two installations apart.** `walletIdentityKey` is a function of the master seed alone, so a wallet installed on two
    devices presents one identity. If the LSP ever needs per-installation identity (revoking one device, warning about
    a second login), it needs a component that is not derived from the seed, and therefore registered with the LSP rather than
    rederived.
@@ -425,7 +407,7 @@ be fixed before integration against a real node.
 | **Nonce**                   | Single-use secret per signature; reusing one leaks the private key                         |
 | **Personalization**         | blake2b parameter altering the initial state; CKB uses `ckb-default-hash`                  |
 | **Shannon**                 | CKB's smallest unit: 1 CKB = 10⁸ shannons                                                  |
-| **Sign-once**               | Policy rule: a `(channel, number, context)` slot serves one signing session                |
+| **Sign-once**               | Policy rule: a nonce signs the first content it is bound to and no other                   |
 | **TLC**                     | Fiber's equivalent of Lightning's HTLC                                                     |
 | **Tweak**                   | Scalar added to a key to derive another                                                    |
 | **Watchtower**              | Service that watches the channel and punishes fraudulent closes while the owner is offline |

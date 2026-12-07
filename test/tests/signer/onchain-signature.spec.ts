@@ -4,9 +4,9 @@ import type { Transaction } from "../../../src/common";
 import type { FiberChannelKeys } from "../../../src/derivation";
 import { MAX_COMMITMENT_NUMBER, deriveTlcKey, pubkeyOf } from "../../../src/derivation";
 import type { WatchtowerKeyPurpose } from "../../../src/policy";
-import type { WatchtowerSigningRequest } from "../../../src/protocol";
 import { decodeWatchtowerSigningStatus } from "../../../src/protocol";
 import { signOnchain } from "../../../src/signer";
+import { toTransaction } from "../../utils/digest-inputs";
 import { signingDeviceKeys } from "../../utils/signing-channel";
 import type { SigningWatchtowerSpendVector } from "../../utils/signing-vectors";
 import { loadSigningVectors, watchtowerSpendOf, watchtowerStatusField } from "../../utils/signing-vectors";
@@ -16,10 +16,11 @@ const KEYS = signingDeviceKeys(vectors);
 const DEVICE_SPENDS = vectors.watchtower.views.flatMap((view) => view.spends);
 const INBOUND_TLC = "peer's commitment: inbound TLC by preimage";
 
-function requestOf(spend: SigningWatchtowerSpendVector): WatchtowerSigningRequest {
+// The purpose fiber's request names, and the spend as fiber's agent funded its template.
+function requestOf(spend: SigningWatchtowerSpendVector): { purpose: WatchtowerKeyPurpose; transaction: Transaction } {
     const status = decodeWatchtowerSigningStatus(watchtowerStatusField(spend));
     if (status.kind !== "required") throw new Error(`${spend.name} decodes to no request`);
-    return status;
+    return { purpose: status.purpose, transaction: toTransaction(spend.transaction) };
 }
 
 // Under fiber's order: `r`, `s`, then the recovery id.

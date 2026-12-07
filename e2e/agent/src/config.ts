@@ -13,12 +13,10 @@ type AgentFlag =
     | "interval-ms"
     | "network"
     | "contracts-dir"
-    | "ckb-rpc"
-    | "nonce-cap-bypass";
+    | "ckb-rpc";
 
-// Fiber's agent reads these from the environment too; `--contracts-dir` and `--ckb-rpc` it does not. `--interval-ms`,
-// `--network` and `--nonce-cap-bypass` are this agent's alone. `--ws-rpc` is taken and left: fiber's agent subscribes there,
-// this one polls.
+// Fiber's agent reads these from the environment too; `--contracts-dir` and `--ckb-rpc` it does not. `--interval-ms` and
+// `--network` are this agent's alone. `--ws-rpc` is taken and left: fiber's agent subscribes there, this one polls.
 const FLAG_ENV_VARS: Readonly<Record<AgentFlag, string | null>> = {
     rpc: "FIBER_LSP_SDK_AGENT_RPC",
     "ws-rpc": "FIBER_LSP_SDK_AGENT_WS_RPC",
@@ -31,12 +29,7 @@ const FLAG_ENV_VARS: Readonly<Record<AgentFlag, string | null>> = {
     network: "FIBER_LSP_SDK_AGENT_NETWORK",
     "contracts-dir": null,
     "ckb-rpc": null,
-    "nonce-cap-bypass": "FIBER_LSP_SDK_AGENT_NONCE_CAP_BYPASS",
 };
-
-const SWITCH_FLAGS: readonly AgentFlag[] = ["nonce-cap-bypass"];
-
-const SWITCH_VALUES: Readonly<Record<string, boolean>> = { true: true, "1": true, false: false, "0": false };
 
 const DEFAULT_INTERVAL_MS = 200;
 
@@ -74,11 +67,6 @@ function readFlags(argv: readonly string[]): Map<AgentFlag, string> {
         const name = separator === -1 ? argument.slice(2) : argument.slice(2, separator);
         if (!isAgentFlag(name)) throw new Error(`unknown flag --${name}`);
         if (flags.has(name)) throw new Error(`--${name} is given more than once`);
-        if (SWITCH_FLAGS.includes(name)) {
-            if (separator !== -1) throw new Error(`--${name} takes no value`);
-            flags.set(name, "true");
-            continue;
-        }
         let value: string | undefined;
         if (separator !== -1) {
             value = argument.slice(separator + 1);
@@ -118,20 +106,6 @@ function readNodeId(value: string): string {
         throw new Error(`--lsp-node-id must be a 33-byte compressed public key in hex, got ${JSON.stringify(value)}`);
     }
     return value.slice(value.length - 66).toLowerCase();
-}
-
-/**
- * Reads a switch: on when given as a flag, else as its environment variable says.
- * @param value The setting's value, `"true"` when the flag was given.
- * @param name The switch, for the refusal.
- * @returns Whether it is on.
- */
-function readSwitch(value: string | null, name: AgentFlag): boolean {
-    if (value === null) return false;
-    const on = Object.hasOwn(SWITCH_VALUES, value) ? SWITCH_VALUES[value] : undefined;
-    if (on === undefined)
-        throw new Error(`${FLAG_ENV_VARS[name] ?? `--${name}`} must be true, false, 1 or 0, got ${JSON.stringify(value)}`);
-    return on;
 }
 
 /**
@@ -228,6 +202,5 @@ export function parseAgentConfig(argv: readonly string[], env: AgentEnv): AgentC
         lspNodeId,
         intervalMs: intervalMs === null ? DEFAULT_INTERVAL_MS : readInteger("interval-ms", intervalMs, 1, MAX_TIMER_DELAY_MS),
         network: readNetwork(readSetting(flags, env, "network"), readSetting(flags, env, "contracts-dir")),
-        nonceCapBypass: readSwitch(readSetting(flags, env, "nonce-cap-bypass"), "nonce-cap-bypass"),
     };
 }

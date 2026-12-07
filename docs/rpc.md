@@ -1,11 +1,11 @@
 # RPC
 
 The client of the fiber node's JSON-RPC: one HTTP POST per call, over the host's `fetch` or the runtime's. This document
-covers its transport (how a call is written, how the answer is read, and the three ways a call fails) and the seventeen
+covers its transport (how a call is written, how the answer is read, and the three ways a call fails) and the eighteen
 methods built on it, by subject: channels, invoices, payments, the tenant's channels, the signing requests, the
-registration and the LSP's status.
+registration, the token revocation and the LSP's status.
 
-Every claim about fiber refers to `nervosnetwork/fiber` @ `d8dd6d28`, and the forms it rests on are pinned by
+Every claim about fiber refers to `nervosnetwork/fiber` @ `b6f722f5` (`v0.11.0-rc2`), and the forms it rests on are pinned by
 `interop/vectors/rpc.json`, written by fiber's own serde and jsonrpsee `0.25.1` (see [interop/README.md](../interop/README.md)).
 
 ## The host's fetch
@@ -50,7 +50,7 @@ it.
   case-sensitively by fiber. Each call gets its own copy, so a `fetch` that alters them cannot reach the next call.
 - **Ids** are a counter per client, from 1, one per call and never reused, a failed call included. A notification (no
   id) is always refused by fiber, so there is none.
-- **The params are typed per method** by `RpcParamsWireByMethod`, which names all seventeen, `null` for the one without
+- **The params are typed per method** by `RpcParamsWireByMethod`, which names all eighteen, `null` for the one without
   params, so `call` cannot be handed the params of another method. The typed method of each RPC is what a caller uses; `call` is what they share. Each of the
   seven methods of the tenant API has its client method: the four the poller's two steps call
   (`getChannelSigningStatus`, `submitChannelSignature`, `getWatchtowerSigningStatus`, `submitWatchtowerSignature`), the
@@ -81,11 +81,13 @@ were thrown:
 | `RpcResponseError`  | The node answered something the client cannot read: `method`, `path`, `reason`   | The node answered, the client cannot say what |
 
 - `RpcTransportError` carries the `status` when a response arrived, and the runtime's error as its `cause`.
-- `RpcError` is told apart by `code` alone. Fiber answers every handler failure as `-32000` (`RPC_CALL_FAILED_CODE`) with
-  free text, and an auth refusal as `-32999` (`RPC_UNAUTHORIZED_CODE`) with one of five messages; with auth on, an
-  unknown method is `-32999` too. Both codes are published, since a host meets them on the errors the facade passes
-  through. Nothing machine-readable tells two `-32000` failures apart, so the client never parses a message: the
-  facade's payments and `LspOperatorClient`'s registration match fiber's exact texts above it ([sdk.md](./sdk.md)).
+- `RpcError` is told apart by `code` alone. Fiber answers every handler failure as `-32000` (`RPC_CALL_FAILED_CODE`) with free
+  text, and an auth refusal as `-32999` (`RPC_UNAUTHORIZED_CODE`) with one of five messages; with auth on, an unknown method is
+  `-32999` too, and so is a tenant token past its expiry or revoked. Both codes are published, since a host meets them on the
+  errors the facade passes through. A `-32999` is thrown as `RpcUnauthorizedError`, an `RpcError` a catch can tell apart without
+  reading the code, which the facade reports as `SdkError` `unauthorized` ([sdk.md](./sdk.md)). Nothing machine-readable tells
+  two `-32000` failures apart, so the client never parses a message: the facade's payments and `LspOperatorClient`'s
+  registration match fiber's exact texts above it ([sdk.md](./sdk.md)).
 - `RpcResponseError` wraps the `WireError` of the field that failed, so `path` says whether the envelope or the result
   was unreadable (`response.id`, `response.result.channel_id`). A decoder that throws anything but a `WireError` is a bug,
   and it propagates as it is. `LspOperatorClient` ([sdk.md](./sdk.md)) raises it too, for an answer it read and refuses
@@ -125,7 +127,7 @@ the rest even when they are malformed.
 - **`public` is always sent**, true included, and the peer's key is required: fiber defaults `public` to `true`, and whether a
   channel is announced is the SDK's decision, not an inherited default.
 - **The funding lock's cell deps are sent only when given**, as `fundingLockScriptCellDeps`: without them fiber resolves
-  the funding lock's deps among the chain's genesis scripts alone (`funding_tx.rs:223-238`), so a user's lock outside
+  the funding lock's deps among the chain's genesis scripts alone (`funding_tx.rs:241-256`), so a user's lock outside
   them cannot fund the channel. Each is checked as a cell dep by `common`'s `assertCellDeps` (an out point and `code` or
   `dep_group`), refused by its index before anything is sent, and written as CKB's JSON writes one. An empty list is sent
   as `[]`, which fiber reads as none.
@@ -148,6 +150,9 @@ the rest even when they are malformed.
   `listChannels` refuses it, so the channel step, which must keep reading a watched channel whatever state a newer fiber
   gives it, is the one that calls it ([sdk.md](./sdk.md)). Every other field is ignored. The signing and watchtower steps
   never list: a tenant's `list_channels` wakes it when the LSP evicted it.
+- **`channel_features` must be `0x1`**, fiber's `ChannelFeatures::V2` (`CHANNEL_FEATURES_V2`), the only features it
+  accepts and the one commitment lock layout the device signs for ([digest.md](./digest.md)): `listChannels` refuses a
+  channel with any other, and keeps nothing of it.
 
 A channel is read as:
 
@@ -195,7 +200,7 @@ the preimage, the one call that carries one.
 
 - **`expiry` is required**, a u64 of seconds: fiber has no default, and an invoice created without one never expires.
 - **`final_expiry_delta` is required**, milliseconds above zero and at most 14 days (`RPC_MAX_FINAL_EXPIRY_DELTA_MS`,
-  fiber's `MAX_PAYMENT_TLC_EXPIRY_LIMIT`, `rpc/invoice.rs:383-396`), the least time a TLC paying the invoice must have
+  fiber's `MAX_PAYMENT_TLC_EXPIRY_LIMIT`, `rpc/invoice.rs:450-463`), the least time a TLC paying the invoice must have
   left. Fiber writes its minimum when it is absent, two thirds of its default commitment delay, which leaves a held
   payment no margin to settle ([sdk.md](./sdk.md)). The client bounds it below at 1 and not at that minimum, because
   the minimum is the build's (9,600,000 ms in release, 1,333 ms in debug): the node refuses one below its own.
@@ -206,7 +211,7 @@ the preimage, the one call that carries one.
   the prefix of the string ([invoice.md](./invoice.md)).
 - **`description` is optional**, and an empty one is sent as it is: fiber stores it as a description, which is not the
   invoice it builds without one. It is at most 639 bytes of well-formed UTF-8 (`RPC_MAX_INVOICE_DESCRIPTION_BYTES`,
-  fiber's `MAX_DESCRIPTION_LENGTH` held to the string's UTF-8 length, `invoice/invoice_impl.rs:214-219`), checked by the
+  fiber's `MAX_DESCRIPTION_LENGTH` held to the string's UTF-8 length, `invoice/invoice_impl.rs:222-227`), checked by the
   client before anything is sent: more is a `RangeError`, and a lone surrogate a `TypeError`, since serde_json refuses
   one in a string and the platform's encoders would replace it in silence. The guard, `assertRpcInvoiceDescription`,
   counts the bytes with the writer the invoice codec uses (`encodeWellFormedUtf8`, [invoice.md](./invoice.md)), and the
@@ -238,12 +243,13 @@ the preimage, the one call that carries one.
   by its `max_fee_rate`, and only the sending node's route finding enforces either.
 - **`dry_run` is always sent**, false included. A dry run finds the route and answers the payment it would send, its fee
   included, and stores nothing.
-- **`trampoline_hops` is required of the caller and sent only when not empty**: `trampolineHops` is a list of at most
-  five compressed keys (`RPC_MAX_TRAMPOLINE_HOPS`, fiber's `MAX_TRAMPOLINE_HOPS_LIMIT`, `fiber/payment.rs:49`), in route
-  order, each a point on the curve, written as bare hex as fiber's `Pubkey` serde reads it. Fiber refuses an empty list
-  ("trampoline_hops must be non-empty when provided", `fiber/payment.rs:263-266`), so an empty one is left out, and the
-  node then takes the invoice's trampoline hint when it carries one, or routes on its own graph
-  (`fiber/payment.rs:408-415`). The list is read by index, so a hole in a sparse array is refused as the `undefined` it is.
+- **`trampoline_hops` is required of the caller and sent only when not empty**: `trampolineHops` is a list of at most five
+  compressed keys (`RPC_MAX_TRAMPOLINE_HOPS`, fiber's `MAX_TRAMPOLINE_HOPS_LIMIT`, `fiber/payment.rs:50`), in route order, each
+  a point on the curve, written as bare hex as fiber's `Pubkey` serde reads it. Fiber refuses an empty list ("trampoline_hops
+  must be non-empty when provided", `fiber/payment.rs:264-267`), so an empty one is left out, and the node then takes the
+  invoice's trampoline hint when it carries one, behind the hosted LSP when the payer is its tenant and the hint names another
+  node, or routes on its own graph (`fiber/payment.rs:415-428`). The list is read by index, so a hole in a sparse array is
+  refused as the `undefined` it is.
 - **Left to the node on the send**: `target_pubkey`, `amount` and `payment_hash` (the invoice's), `final_tlc_expiry_delta`,
   `tlc_expiry_limit`, `timeout`, `max_fee_rate`, `max_parts`, `keysend`, `udt_type_script`, `allow_self_payment`,
   `custom_records` and `hop_hints`.
@@ -277,9 +283,12 @@ public signer material at the open, and signs on request afterwards ([Signing re
   facade's opening calls ([sdk.md](./sdk.md)): the same members, the funding lock's cell deps included, written by the
   same encoder, with `public` always `false`. A tenant channel is private, fiber refuses to announce one, and the choice is the SDK's,
   not an inherited default; an input that carries `public: true` still sends `false`.
-- **`external_channel_signer` is the device's public material**: `base_public_keys` (`funding_pubkey`, `tlc_base_key`),
+- **`external_channel_signer` is the device's public material**: `v2_nonces`, the channel's first pool nonces, from one
+  to 128 (`RPC_MAX_V2_NONCE_BATCH`, fiber's `MAX_V2_NONCE_BATCH`), `base_public_keys` (`funding_pubkey`, `tlc_base_key`),
   `first_commitment_point`, `second_commitment_point`, each a 33-byte point written bare, and `commitment_nonce`,
-  `next_commitment_nonce`, `revocation_nonce`, each a 66-byte musig2 public nonce written with its `0x`.
+  `next_commitment_nonce`, `revocation_nonce`, three more nonces of the pool. Every nonce is a 66-byte musig2 public nonce
+  written with its `0x`; `encodeRpcV2Nonces` writes the list and refuses one empty or past the bound
+  ([protocol.md](./protocol.md), "The material an answer carries").
   `channel_announcement_nonce` is written only when the input has one; the SDK's input is `null` for the private channel
   it opens, since fiber refuses the nonce on one.
 - **The two options are sent only when given**, as `U64Hex`: the delay as the full `EpochNumberWithFraction` value, the
@@ -303,9 +312,9 @@ public signer material at the open, and signs on request afterwards ([Signing re
 
 - **The shutdown sends the id alone for a cooperative close on the node's defaults**, on the client as `shutdownChannel`,
   which the facade's close calls ([sdk.md](./sdk.md)): `close_script` (by default the shutdown script of the open, the
-  device's for a tenant), `fee_rate` (by default the channel's commitment fee rate, `fiber/channel.rs:2838-2844`) and
+  device's for a tenant), `fee_rate` (by default the channel's commitment fee rate, `fiber/channel.rs:11797-11804`) and
   `force` (`false`) are written only when given, never as `null`. Fiber refuses `force` beside either of the other two
-  (`rpc/channel.rs:694-700`), which the client leaves to it. It answers `null`, read as such.
+  (`rpc/channel.rs:867-873`), which the client leaves to it. It answers `null`, read as such.
 
 ## Signing request methods
 
@@ -313,7 +322,8 @@ Four methods carry the polled signing protocol: the device reads whether the nod
 Two getters and two submissions, one pair for the channel and one for the watchtower, with the same forms. The channel
 pair is on the client as `getChannelSigningStatus({ channelId })` and `submitChannelSignature({ channelId, requestId,
 partialSignature, nextMaterial })`, which the facade's signing step calls; the watchtower pair as
-`getWatchtowerSigningStatus({ channelId })` and `submitWatchtowerSignature({ channelId, requestId, signature })`, which its
+`getWatchtowerSigningStatus({ channelId })` and `submitWatchtowerSignature({ channelId, requestId, signature,
+signedTransaction })`, which its
 watchtower step calls ([sdk.md](./sdk.md)).
 
 | Method                          | Sends                                                                   | Reads                  |
@@ -321,17 +331,23 @@ watchtower step calls ([sdk.md](./sdk.md)).
 | `get_channel_signing_status`    | `channel_id`                                                            | `channel_id`, `status` |
 | `submit_channel_signature`      | `channel_id`, `request_id`, `partial_signature`; `next_material` if any | `type`                 |
 | `get_watchtower_signing_status` | `channel_id`                                                            | `channel_id`, `status` |
-| `submit_watchtower_signature`   | `channel_id`, `request_id`, `signature`                                 | `type`                 |
+| `submit_watchtower_signature`   | `channel_id`, `request_id`, `signature`, `signed_transaction`           | `type`                 |
 
-- **The status is the signing protocol's**, a tagged object: `{ "type": "NoSignatureRequired" }` or
-  `{ "type": "SignatureRequired", ... }` with the request's id and what to sign: the transition and its plaintext for a
-  channel, the key purpose and the transaction for the watchtower ([protocol.md](./protocol.md)). The client reads
+- **The status is the signing protocol's**, a tagged object: `{ "type": "NoSignatureRequired" }` or a request with its
+  id and what to sign, `SignatureRequired` with the transition and its plaintext for a channel, `ExternalFundingRequired`
+  with the key purpose and the transaction to fund for the watchtower, which also answers `Backoff`
+  ([protocol.md](./protocol.md)). The client reads
   the `channel_id` and hands `status` over as the `WireField` it arrived in, positioned at `response.result.status`, so
   the protocol's decoder refuses with the full path; `rpc` never reads inside it, and does not import `protocol`.
-- **A channel signature is a 32-byte musig2 partial signature** for the request it names, with `next_material`: the next
-  commitment point (bare) and the next commitment and revocation nonces (`0x`), all three always written, or left out
-  when the request takes none, never sent as `null`, as every absent option of the client is.
-- **A watchtower signature is recoverable ECDSA**, 65 bytes with the recovery id, written with its `0x`.
+- **A channel signature is a 32-byte musig2 partial signature** for the request it names, with `next_material`:
+  `v2_nonces`, from one to 128 fresh public nonces (`0x`), and `commitment_points`, at most 16
+  (`RPC_MAX_V2_COMMITMENT_POINT_BATCH`, fiber's `MAX_V2_COMMITMENT_POINT_BATCH`), each the pair of its number in `U64Hex` and
+  its point bare, written `[]` when the transition installs none. Fiber's three other members, which it reads and never
+  uses, are not written. The material is left out when the request takes none, never sent as `null`, as every absent
+  option of the client is.
+- **A watchtower signature is recoverable ECDSA**, 65 bytes with the recovery id, written with its `0x`, beside
+  `signed_transaction`, the funded transaction it signs in CKB's JSON. A retry sends the same transaction, byte for byte, to
+  read `AlreadyApplied`: one funded again is a mismatch the node refuses.
 - **A submission answers one of two outcomes**, read from the `type` tag against `RPC_SUBMISSION_RESULTS`: `Applied`, the
   signature verified and the node resumed, or `AlreadyApplied`, the same signature already taken for this request. Both
   are success: a device that lost the answer resubmits and reads the second without reconciling anything.
@@ -346,21 +362,23 @@ reaches the method through `LspOperatorClient`, which holds one built with the o
 answer names ([sdk.md](./sdk.md), "The operator's side"). A token is checked by `assertRpcToken(name, token)`, which the
 client's own `token` and the operator's `operatorToken` share.
 
-| Method                | Sends                                                        | Reads                    |
-| --------------------- | ------------------------------------------------------------ | ------------------------ |
-| `lsp_register_tenant` | `root_signer_pubkey`, `request_id`, `signed_at`, `signature` | `tenant`, `access_token` |
+| Method                | Sends                                                        | Reads                                     |
+| --------------------- | ------------------------------------------------------------ | ----------------------------------------- |
+| `lsp_register_tenant` | `root_signer_pubkey`, `request_id`, `signed_at`, `signature` | `tenant`, `access_token`, `expires_at_ms` |
 
 - **The request id is single use and the time is the device's**: `request_id` is 32 bytes the host draws, written with its
   `0x`, and `signed_at` the host's clock in Unix milliseconds, a u64 written as `0x` hex. The node accepts a `signed_at`
   inside the window the SDK publishes as `TENANT_REGISTRY_MAX_SIGNED_AT_AGE_MS` and
   `TENANT_REGISTRY_MAX_SIGNED_AT_FUTURE_SKEW_MS` ([signing.md](./signing.md)) and refuses a request id it has seen
   (window `crates/fiber-types/src/hosted_lsp.rs:16-20`, checked at `:115-124`; replay
-  `crates/fiber-lib/src/lsp/registry.rs:283-295`, at `d8dd6d28`).
+  `crates/fiber-lib/src/lsp/registry.rs:283-295`, at `b6f722f5`).
 - **The signature is compact ECDSA**, 64 bytes, over fiber's `TenantRegistryPayload`, and is written as **bare hex**, 128
   characters without `0x`, as fiber's own agent writes it. Fiber reads a prefixed one too, so the params loop of
   [interop/README.md](../interop/README.md) is what pins the spelling.
 - **The answer is the tenant and its access token**, a non-empty string, the Biscuit the device calls everything else
-  with. The tenant is read field by field:
+  with, and `expires_at_ms`, a u64 of Unix milliseconds, exclusive: the node refuses the token from then on, 30 days after
+  issue by default (`DEFAULT_LSP_TOKEN_TTL_SECS`, `crates/fiber-lib/src/lsp_config.rs:25`). Renewing it is registering
+  again. The tenant is read field by field:
 
 | Field              | From                 | Form                                                                          |
 | ------------------ | -------------------- | ----------------------------------------------------------------------------- |
@@ -374,10 +392,25 @@ client's own `token` and the operator's `operatorToken` share.
 A channel of `channels` is read as `channelId` (`channel_id`, the wire string in `0x` hex), `fundingUdtTypeScript`
 (`funding_udt_type_script`, a script or `null`) and `online` (`online`, a boolean).
 
+## Token revocation method
+
+One method revokes every token issued to a tenant so far, under the operator's token: fiber's `lsp_revoke_tenant_tokens`
+(`crates/fiber-lib/src/rpc/lsp.rs:55-59`, `write("lsp")` at `rpc/biscuit.rs:152`) advances the tenant's token epoch, and the
+node refuses any earlier token with `-32999`. The client's `revokeTenantTokens({ tenantId })` sends it; a backend reaches it
+through `LspOperatorClient.revokeTenantTokens(tenantId)`, which checks the answer names the tenant it revoked
+([sdk.md](./sdk.md), "The operator's side").
+
+| Method                     | Sends       | Reads                      |
+| -------------------------- | ----------- | -------------------------- |
+| `lsp_revoke_tenant_tokens` | `tenant_id` | `tenant_id`, `token_epoch` |
+
+`tenant_id` is the 32 bytes of bare hex the registration returned, refused otherwise before anything is sent; the answer's is
+read in the same form, and `token_epoch`, the new minimum, as a `bigint`, a u64 in `0x` hex.
+
 ## LSP status method
 
 One method reads the hosted LSP's own status, under the operator's token: fiber's `lsp_get_status` takes no params
-(`crates/fiber-lib/src/rpc/lsp.rs:25`) and needs the Biscuit's `read("lsp")` (`rpc/biscuit.rs:147`), so a tenant's token
+(`crates/fiber-lib/src/rpc/lsp.rs:25`) and needs the Biscuit's `read("lsp")` (`rpc/biscuit.rs:148`), so a tenant's token
 cannot call it. The client's `getLspStatus` sends it with an empty params array; a backend reaches it through
 `LspOperatorClient.getStatus()` ([sdk.md](./sdk.md), "The operator's side"), to check at startup that the node is the LSP
 it is configured with.
@@ -386,7 +419,7 @@ it is configured with.
 | ---------------- | ------- | ----------------------------------------------------------------------------- |
 | `lsp_get_status` | Nothing | `public_node_id`, `tenant_store_root`, `registered_tenants`, `active_tenants` |
 
-The answer is fiber's `LspServiceStatus` (`crates/fiber-json-types/src/lsp.rs:104-117`), read by `decodeLspNodeStatus`
+The answer is fiber's `LspServiceStatus` (`crates/fiber-json-types/src/lsp.rs:121-134`), read by `decodeLspNodeStatus`
 into `LspNodeStatus`:
 
 | Field               | From                 | Form                                                                             |
@@ -399,9 +432,9 @@ into `LspNodeStatus`:
 ## What a tenant's token allows
 
 Fiber's middleware checks a tenant token against an allowlist after the Biscuit's own checks (`TENANT_SCOPED_METHODS`,
-`crates/fiber-lib/src/rpc/tenant.rs:61-85` at `d8dd6d28`), and every method outside it is refused. Of the seventeen methods
-of the client, a tenant may call all but three: `lsp_register_tenant` and `lsp_get_status`, which take the operator's
-token, as above, and `abandon_channel`, which stays in the client because a node that is not a hosted LSP has it.
+`crates/fiber-lib/src/rpc/tenant.rs:130-154` at `b6f722f5`), and every method outside it is refused. Of the eighteen methods
+of the client, a tenant may call all but four: `lsp_register_tenant`, `lsp_revoke_tenant_tokens` and `lsp_get_status`, which
+take the operator's token, as above, and `abandon_channel`, which stays in the client because a node that is not a hosted LSP has it.
 
 ## Forms only the RPC uses
 
@@ -436,26 +469,27 @@ inputs do, and the host hands it to its CKB signer as it is.
 
 ## Where it lives
 
-| File                                  | Contents                                                                                                                                                                                                                                                                                   |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `src/rpc/fiber-rpc-client.ts`         | `FiberRpcClient`: the token and `setToken`, `assertRpcToken`, the request, the status, the three errors, the methods                                                                                                                                                                       |
-| `src/rpc/channels.ts`                 | The codecs of the four channel methods, the tenant's form of the open and `shutdown_channel`, the channel, its state, the listing read for its ids and states, and the opening context                                                                                                     |
-| `src/rpc/invoices.ts`                 | The codecs of the four invoice methods, and the description's guard                                                                                                                                                                                                                        |
-| `src/rpc/payments.ts`                 | The codecs of the two payment methods                                                                                                                                                                                                                                                      |
-| `src/rpc/signing.ts`                  | The codecs of the four signing request methods: the status handed over as a field, the two signatures, the two outcomes                                                                                                                                                                    |
-| `src/rpc/tenants.ts`                  | The codec of the registration method, the tenant's status, the LSP's status                                                                                                                                                                                                                |
-| `src/rpc/json-rpc.ts`                 | The pure envelope codec: the request text, its params or none, the response read against its id                                                                                                                                                                                            |
-| `src/rpc/rpc.error.ts`                | `RpcTransportError`, `RpcError`, `RpcResponseError`                                                                                                                                                                                                                                        |
-| `src/rpc/rpc.constants.ts`            | The seventeen methods, the version, the Bearer prefix, fiber's two error codes, the channel states and their flags, the listing's filters, the invoice, payment, submission and tenant runtime statuses, the final expiry delta's and the description's bounds, the trampoline hops' bound |
-| `src/rpc/interfaces/i-fetch.ts`       | `IFetchLike`                                                                                                                                                                                                                                                                               |
-| `src/rpc/utils/amount.utils.ts`       | Decimal shannons to and from `U128Hex`                                                                                                                                                                                                                                                     |
-| `src/rpc/utils/payment-hash.utils.ts` | The params of the three methods that take a payment hash and nothing else                                                                                                                                                                                                                  |
-| `src/rpc/utils/channel-id.utils.ts`   | The params of the three methods that take a channel id and nothing else: the abandon and the two signing status getters                                                                                                                                                                    |
-| `src/wire/flags.ts`                   | Fiber's flag sets                                                                                                                                                                                                                                                                          |
-| `src/wire/transaction.ts`             | CKB's transaction JSON, read and written                                                                                                                                                                                                                                                   |
-| `test/mocks/rpc/fetch.mock.ts`        | `FetchMock`: records every request and its receiver, answers from a script                                                                                                                                                                                                                 |
-| `test/utils/rpc-typed.ts`             | The vectors' values projected into the client's typed params and results                                                                                                                                                                                                                   |
-| `test/utils/rpc-answers.ts`           | The result field and the scripted answers the method specs share                                                                                                                                                                                                                           |
+| File                                  | Contents                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/rpc/fiber-rpc-client.ts`         | `FiberRpcClient`: the token and `setToken`, `assertRpcToken`, the request, the status, the three errors, the methods                                                                                                                                                                                                                      |
+| `src/rpc/channels.ts`                 | The codecs of the four channel methods, the tenant's form of the open and `shutdown_channel`, the channel, its state, the listing read for its ids and states, and the opening context                                                                                                                                                    |
+| `src/rpc/invoices.ts`                 | The codecs of the four invoice methods, and the description's guard                                                                                                                                                                                                                                                                       |
+| `src/rpc/payments.ts`                 | The codecs of the two payment methods                                                                                                                                                                                                                                                                                                     |
+| `src/rpc/signing.ts`                  | The codecs of the four signing request methods: the status handed over as a field, the two signatures, the next material, the funded transaction, the two outcomes                                                                                                                                                                        |
+| `src/rpc/tenants.ts`                  | The codecs of the registration and the revocation methods, the tenant's status, the LSP's status                                                                                                                                                                                                                                          |
+| `src/rpc/json-rpc.ts`                 | The pure envelope codec: the request text, its params or none, the response read against its id                                                                                                                                                                                                                                           |
+| `src/rpc/rpc.error.ts`                | `RpcTransportError`, `RpcError` and its `RpcUnauthorizedError`, `RpcResponseError`                                                                                                                                                                                                                                                        |
+| `src/rpc/rpc.constants.ts`            | The eighteen methods, the version, the Bearer prefix, fiber's two error codes, the channel states and their flags, the listing's filters, the invoice, payment, submission and tenant runtime statuses, the final expiry delta's and the description's bounds, the trampoline hops' bound, the nonce and commitment point batches' bounds |
+| `src/rpc/interfaces/i-fetch.ts`       | `IFetchLike`                                                                                                                                                                                                                                                                                                                              |
+| `src/rpc/utils/amount.utils.ts`       | Decimal shannons to and from `U128Hex`                                                                                                                                                                                                                                                                                                    |
+| `src/rpc/utils/payment-hash.utils.ts` | The params of the three methods that take a payment hash and nothing else                                                                                                                                                                                                                                                                 |
+| `src/rpc/utils/channel-id.utils.ts`   | The params of the three methods that take a channel id and nothing else: the abandon and the two signing status getters                                                                                                                                                                                                                   |
+| `src/rpc/utils/v2-nonces.utils.ts`    | `encodeRpcV2Nonces`: a batch of public nonces as fiber's `Vec<SliceHex>`, from one to `RPC_MAX_V2_NONCE_BATCH`, for the open's material and the next material                                                                                                                                                                             |
+| `src/wire/flags.ts`                   | Fiber's flag sets                                                                                                                                                                                                                                                                                                                         |
+| `src/wire/transaction.ts`             | CKB's transaction JSON, read and written                                                                                                                                                                                                                                                                                                  |
+| `test/mocks/rpc/fetch.mock.ts`        | `FetchMock`: records every request and its receiver, answers from a script                                                                                                                                                                                                                                                                |
+| `test/utils/rpc-typed.ts`             | The vectors' values projected into the client's typed params and results                                                                                                                                                                                                                                                                  |
+| `test/utils/rpc-answers.ts`           | The result field and the scripted answers the method specs share                                                                                                                                                                                                                                                                          |
 
 ## What the tests guarantee
 
@@ -489,7 +523,7 @@ inputs do, and the host hands it to its CKB signer as it is.
 - **One refusal per field read**, with its full path from `response.result` (`response.result.channels[1].state.state_flags`):
   a hash or id bare or short, a key prefixed, short or uppercase, each balance and `created_at` in decimal, with a leading zero
   or past its width, a state name unknown, flags on a state without any, missing or `null` on one with them, a flag of another
-  state, twice, or with an empty segment; and the members not read accepted however malformed.
+  state, twice, padded or with an empty segment; and the members not read accepted however malformed.
 - **The invoice and payment methods against fiber**: every params case of the six methods written as fiber's serde wrote it
   and read back unchanged by its deserializers, so the loop covers the ten methods, which the map of encoders the interop
   spec runs is total over by type; every result case decoded and compared with the vector's input values: the created
@@ -528,14 +562,19 @@ inputs do, and the host hands it to its CKB signer as it is.
   cannot write refused before any fetch; and `openTenantChannel` sending
   every params case and reading every result through the client, a bad param refused before any fetch, the node's refusal
   as an `RpcError`, and a result without its opening context named by its path.
-- **The signing request methods against fiber**: every params case of the four (a submit with and without next material,
-  the 65-byte watchtower signature) written as fiber's serde wrote it; `NoSignatureRequired` of both getters decoded and
-  compared with the vector's values, which pins that fiber writes the unit variant as its tag alone; both outcomes of both
-  submissions; `SignatureRequired` of the watchtower's getter under both key purposes, `Settlement` and `Tlc`, handed
+- **The signing request methods against fiber**: every params case of the four (a submit with and without next material, the
+  65-byte watchtower signature) written as fiber's serde wrote it; `NoSignatureRequired` of both getters decoded and compared
+  with the vector's values, which pins that fiber writes the unit variant as its tag alone; both outcomes of both submissions;
+  `ExternalFundingRequired` of the watchtower's getter under both key purposes, `Settlement` and `Tlc`, and `Backoff`, handed
   over as fiber wrote it; the status handed over untouched, the same value with its path, whatever it holds; a null next
-  material left out and never sent as `null`; the exact body of all four methods through the client's own methods,
-  `Applied` and `AlreadyApplied` both resolved as results, a result it cannot read named by its path, and a bad param
-  refused before any fetch.
+  material left out and never sent as `null`; the exact body of all four methods through the client's own methods, `Applied` and
+  `AlreadyApplied` both resolved as results, a result it cannot read named by its path, and a bad param refused before any
+  fetch.
+- **The V2 forms**: `v2_nonces` written from one nonce up to 128 and refused empty or past it, `commitment_points` written
+  `[]` when the transition installs none and refused past 16, the watchtower's `signed_transaction` written in CKB's JSON
+  and refused when not an object; `channel_features` read at `0x1` and refused at any other, past a `U8Hex` and in any other
+  form; `expires_at_ms` and `token_epoch` read up to a u64; the revocation's tenant id refused in any other form, with
+  nothing sent; and a `-32999` thrown as `RpcUnauthorizedError` whatever its message.
 - **The registration method against fiber**: its two params cases (a signed payload and one signed at the largest
   timestamp) written as fiber's serde wrote it, the signature bare; both tenants decoded and compared with the vector's
   values, which carry both runtime statuses, a tenant without a root signer or a channel and one with both; a literal
@@ -563,247 +602,289 @@ inputs do, and the host hands it to its CKB signer as it is.
 - **Amounts**: every amount of the params vectors, `u128::MAX` included, written as fiber's serde wrote it and read back;
   the bounds; one refusal per malformed form.
 
-Coverage of the module and of `wire` is 100% on all four metrics, and the assertions were checked by breaking the code on purpose:
+Coverage of the module is 100% on all four metrics from its own specs, and of `wire` from these and its own. The
+assertions were checked by breaking the code on purpose (`test/tests/rpc`): the client, its codecs and the `wire` readers
+and writers they call. Dropping a method from `RPC_METHODS` fails no assertion but stops every spec that loads `rpc.json`,
+whose methods must all be the client's:
 
-| Mutation                                                     | Tests that failed             |
-| ------------------------------------------------------------ | ----------------------------- |
-| lsp_get_status is not a method the client names              | The vector spec fails to load |
-| Ids start at 0                                               | 102                           |
-| The envelope's version is not checked                        | 54                            |
-| A response with both or neither of result and error is read  | 51                            |
-| The tenant's channels are read from another field            | 50                            |
-| The params are sent as the object, not as a positional array | 38                            |
-| A tenant channel's id of 33 bytes is read                    | 32                            |
-| The status's public key is read at 32 bytes                  | 29                            |
-| A payment's `created_at` is bounded to a u32                 | 28                            |
-| The partial signature is checked at 64 bytes                 | 21                            |
-| The signing time is bounded to a u32                         | 20                            |
-| `created_at` is bounded to a u32                             | 19                            |
-| A payment hash is written without its `0x`                   | 15                            |
-| `encodeMapped` does not check the spelling                   | 15                            |
-| The fee bound is written in decimal                          | 13                            |
-| `get_invoice` does not read the invoice address              | 13                            |
-| A pubkey is read with a `0x` prefix too                      | 12                            |
-| The settle writes the hash in the preimage's place           | 12                            |
-| An empty string is not the empty flag set                    | 11                            |
-| A payment hash of any length is written                      | 11                            |
-| `assertString` accepts anything                              | 11                            |
-| The store root is not read                                   | 11                            |
-| An amount is written without checking its form               | 10                            |
-| The status is read as the result's `type`, not handed over   | 10                            |
-| The hash algorithm is written in the SDK's spelling          | 10                            |
-| `last_updated_at` is read from `created_at`                  | 10                            |
-| The registered count is read from active_tenants             | 10                            |
-| A submission outcome is read without checking its tag        | 9                             |
-| A tenant channel's UDT script is never read                  | 9                             |
-| A tenant channel's UDT script is not checked                 | 9                             |
-| The token is not checked at construction                     | 8                             |
-| The registration signature is checked at 65 bytes            | 8                             |
-| The runtime status is read without checking its name         | 8                             |
-| A preimage of any length is written                          | 8                             |
-| `encodeMapped` writes the SDK's spelling                     | 8                             |
-| The signing time is written in decimal                       | 8                             |
-| The transaction encoder writes the members it read           | 7                             |
-| An invoice's expiry is bounded to a u32                      | 7                             |
-| The settle's answer is not checked to be an object           | 7                             |
-| A tenant channel's online flag is always true                | 7                             |
-| The request id is written bare                               | 7                             |
-| A missing shutdown hash is read as no hash                   | 6                             |
-| A tenant id of any string is accepted                        | 6                             |
-| The getter's channel id is written without checking its form | 6                             |
-| The watchtower signature is checked at 64 bytes              | 6                             |
-| An empty invoice address is read                             | 6                             |
-| An invoice's status is not checked against fiber's           | 6                             |
-| A currency missing from the client's list                    | 6                             |
-| The description is not checked                               | 6                             |
-| An empty hop list is written                                 | 6                             |
-| A state without flags may carry `state_flags`                | 5                             |
-| The remote balance is read from the local one                | 5                             |
-| The shutdown's `null` is not checked                         | 5                             |
-| `dry_run` is omitted when false                              | 5                             |
-| An invoice status missing from the client's list             | 5                             |
-| A channel signature is submitted as the watchtower's         | 5                             |
-| The filter writes `false` for the other flag                 | 5                             |
-| A tenant channel's id is not checked                         | 5                             |
-| A tenant without a channel array reads as no channels        | 5                             |
-| getLspStatus calls another method                            | 5                             |
-| An untyped output's `type` is omitted, not `null`            | 4                             |
-| The abandon's `null` is not checked                          | 4                             |
-| An absent delay is sent as `null`                            | 4                             |
-| The access token may be empty                                | 4                             |
-| The registration signature is written with a `0x` prefix     | 4                             |
-| The preimage is written without its `0x`                     | 4                             |
-| An empty invoice is sent to be paid                          | 4                             |
-| A payment's status is not checked against fiber's            | 4                             |
-| The hops are never written                                   | 4                             |
-| A tenant channel's online flag is not checked                | 4                             |
-| The registration is sent as register_tenant                  | 4                             |
-| A call without params is sent as [null]                      | 4                             |
-| The status's public key is not checked as a point            | 4                             |
-| The registration's answer is handed over unread              | 3                             |
-| The registration params are sent unwritten                   | 3                             |
-| A `null` id is never accepted                                | 3                             |
-| `encodeUintHex` writes a value past its bound                | 3                             |
-| A pubkey is written with a `0x` prefix                       | 3                             |
-| A channel id is not checked before it is written             | 3                             |
-| The announcement nonce is sent as `null` when there is none  | 3                             |
-| The opening context's amounts are read as u64                | 3                             |
-| The shutdown's `force` is sent without checking it           | 3                             |
-| The shutdown's absent close script is sent as `null`         | 3                             |
-| An empty description is dropped                              | 3                             |
-| The currency is not checked before it is written             | 3                             |
-| A payment status fiber does not have                         | 3                             |
-| A channel signature is sent unchecked                        | 3                             |
-| The channel signing status is asked of the watchtower        | 3                             |
-| The hops are written reversed                                | 3                             |
-| Only the tenant's first channel is read                      | 3                             |
-| The tenant's channels are read in reverse                    | 3                             |
-| getLspStatus sends an empty object as params                 | 3                             |
-| Every call is sent with the same id                          | 2                             |
-| An error code only has to be a number                        | 2                             |
-| The Bearer prefix is lowercase                               | 2                             |
-| Any state's flag is accepted in any state                    | 2                             |
-| A flag named twice is accepted                               | 2                             |
-| Flags are split with their padding trimmed                   | 2                             |
-| A `null` next material is sent as `null`                     | 2                             |
-| `public` is omitted when true                                | 2                             |
-| A transaction's byte lists are written unchecked             | 2                             |
-| A missing description is sent as `null`                      | 2                             |
-| `dryRun` is not checked to be a boolean                      | 2                             |
-| A payment's fee is read as a u64                             | 2                             |
-| `cancelInvoice` calls `get_invoice`                          | 2                             |
-| `getPayment` calls `send_payment`                            | 2                             |
-| Any submission result is read as Applied                     | 2                             |
-| The hops are not checked as an array                         | 2                             |
-| An unknown filter is written                                 | 2                             |
-| A request id of any length is written                        | 2                             |
-| The active count is bounded past a u64                       | 2                             |
-| A `null` id is accepted on a result too                      | 1                             |
-| Status 300 is read as success                                | 1                             |
-| Status 199 is read as success                                | 1                             |
-| A status that is not an integer is read as success           | 1                             |
-| `fetch` is called with the client as its receiver            | 1                             |
-| Every call shares one headers object                         | 1                             |
-| Any error of a decoder is reported as an unreadable answer   | 1                             |
-| A body that cannot be read escapes as the runtime's error    | 1                             |
-| An empty url is accepted                                     | 1                             |
-| An error without an id is read as the node's refusal         | 1                             |
-| The token pattern admits DEL                                 | 1                             |
-| The token pattern excludes `!` and `~`                       | 1                             |
-| A missing root signer on the tenant status is read as `null` | 1                             |
-| The opening context's reserves are read as u128              | 1                             |
-| A `since` is read as a u128                                  | 1                             |
-| A `capacity` is read as a u128                               | 1                             |
-| The dep type is not checked before it is written             | 1                             |
-| A header dep of any length is written                        | 1                             |
-| An outpoint index past a u32 is written                      | 1                             |
-| Script args are not checked to be bytes                      | 1                             |
-| A flag missing from a state's list                           | 1                             |
-| A missing `failed_error` is read as no error                 | 1                             |
-| `settleInvoice` does not read the answer                     | 1                             |
-| `newInvoice` reads the answer as an invoice with a status    | 1                             |
-| The signing status params are sent unchecked                 | 1                             |
-| The signing status result is not read                        | 1                             |
-| A hop off the curve is written                               | 1                             |
-| Five hops are refused                                        | 1                             |
-| Six hops are written                                         | 1                             |
-| A missing UDT script is read as null                         | 1                             |
-| The signing time is written after the signature              | 1                             |
-| The registered count is bounded past a u64                   | 1                             |
+| Mutation                                                                | Tests that failed             |
+| ----------------------------------------------------------------------- | ----------------------------- |
+| lsp_get_status is not a method the client names                         | The vector specs fail to load |
+| lsp_revoke_tenant_tokens is not a method the client names               | The vector specs fail to load |
+| Ids start at 0                                                          | 119                           |
+| The batch's nonces are checked at 65 bytes                              | 66                            |
+| The batch's nonces are checked at 67 bytes                              | 66                            |
+| The tenant's channels are read from another field                       | 58                            |
+| The channel features are read from another field                        | 55                            |
+| The channel features are expected at 0x0                                | 48                            |
+| The channel features are expected at 0x2                                | 48                            |
+| The final expiry delta's bound is in seconds                            | 45                            |
+| The listing reader takes the channels from another field                | 42                            |
+| The partial signature is checked at 64 bytes                            | 41                            |
+| The params are sent as the object, not as a positional array            | 40                            |
+| A tenant channel's id of 33 bytes is read                               | 39                            |
+| The nonce batch needs at least two nonces                               | 31                            |
+| A listed channel id of 33 bytes is read                                 | 29                            |
+| The status's public key is read at 32 bytes                             | 29                            |
+| A payment's `created_at` is bounded to a u32                            | 28                            |
+| An amount is written without checking its form                          | 27                            |
+| `created_at` is bounded to a u32                                        | 27                            |
+| The nonces are written bare                                             | 25                            |
+| The Bearer prefix is lowercase                                          | 23                            |
+| The header has no Bearer prefix                                         | 23                            |
+| `encodeUintHex` writes a value past its bound                           | 23                            |
+| The signing time is bounded to a u32                                    | 22                            |
+| The open's nonces are written unencoded                                 | 21                            |
+| The token's characters are not checked                                  | 21                            |
+| A pubkey is written with a `0x` prefix                                  | 20                            |
+| The commitment points are not written                                   | 20                            |
+| The open's nonces are not written                                       | 20                            |
+| The status is read as the result's `type`, not handed over              | 20                            |
+| Absent flags are refused                                                | 19                            |
+| Every node refusal is thrown as RpcUnauthorizedError                    | 19                            |
+| The nonces are written in reverse                                       | 19                            |
+| The next material's nonces are not written                              | 16                            |
+| A payment hash is written without its `0x`                              | 15                            |
+| The open writes only its first nonce                                    | 15                            |
+| The watchtower signature is checked at 64 bytes                         | 15                            |
+| A token set later is not validated                                      | 13                            |
+| The token's expiry is not read                                          | 13                            |
+| The token's expiry is read from the tenant's creation time              | 13                            |
+| The transaction encoder writes the members it read                      | 13                            |
+| `get_invoice` does not read the invoice address                         | 13                            |
+| A refused token clears the previous one                                 | 12                            |
+| The registration signature is checked at 65 bytes                       | 12                            |
+| The settle writes the hash in the preimage's place                      | 12                            |
+| The store root is not read                                              | 12                            |
+| The token epoch is not read                                             | 12                            |
+| The token epoch is read from another field                              | 12                            |
+| The watchtower's signed transaction is written unencoded                | 12                            |
+| A flag missing from a state's list                                      | 11                            |
+| The revocation's tenant id is not checked                               | 11                            |
+| The token is not checked at construction                                | 11                            |
+| The token's expiry is bounded to a u32                                  | 11                            |
+| A submission outcome is read without checking its tag                   | 10                            |
+| A tenant id of any string is accepted                                   | 10                            |
+| An empty string is not the empty flag set                               | 10                            |
+| An invoice's status is not checked against fiber's                      | 10                            |
+| Only the tenant's first channel is read                                 | 10                            |
+| The channel features are not checked                                    | 10                            |
+| The getter's channel id is written without checking its form            | 10                            |
+| The listing is read in reverse                                          | 10                            |
+| The registered count is read from active_tenants                        | 10                            |
+| The request id is written bare                                          | 10                            |
+| `last_updated_at` is read from `created_at`                             | 10                            |
+| assertRpcToken takes a non-string                                       | 10                            |
+| A listed channel id is not checked                                      | 9                             |
+| A tenant channel's UDT script is never read                             | 9                             |
+| An untyped output's `type` is omitted, not `null`                       | 9                             |
+| Fiber's nonce batch bound is 127                                        | 9                             |
+| The fee bound is written in decimal                                     | 9                             |
+| The final expiry delta is not sent                                      | 9                             |
+| The operator's form refuses an answer without the opening context       | 9                             |
+| The unauthorized error carries the call-failed code                     | 9                             |
+| A payment hash of any length is written                                 | 8                             |
+| An absent delay is sent as `null`                                       | 8                             |
+| Empty flags read as one empty flag                                      | 8                             |
+| The final expiry delta is sent as the invoice's expiry                  | 8                             |
+| The revocation's answered tenant id is not checked                      | 8                             |
+| The runtime status is read without checking its name                    | 8                             |
+| The signing time is written in decimal                                  | 8                             |
+| The watchtower's signed transaction is not written                      | 8                             |
+| A payment's status is not checked against fiber's                       | 7                             |
+| A tenant channel's online flag is always true                           | 7                             |
+| An invoice's expiry is bounded to a u32                                 | 7                             |
+| The announcement nonce is sent as `null` when there is none             | 7                             |
+| The channel features are read in any form BigInt takes                  | 7                             |
+| The final expiry delta's bound is one millisecond short of 14 days      | 7                             |
+| The registration signature is written with a `0x` prefix                | 7                             |
+| The settle's answer is not checked to be an object                      | 7                             |
+| The tenant's opening is sent as open_tenant_channel                     | 7                             |
+| The watchtower status is read from the channel's method                 | 7                             |
+| `dry_run` is omitted when false                                         | 7                             |
+| assertRpcToken names the token token whatever its name                  | 7                             |
+| A commitment number is written in decimal                               | 6                             |
+| A commitment point pair is written point first                          | 6                             |
+| A currency missing from the client's list                               | 6                             |
+| A refused token is thrown as a plain RpcError                           | 6                             |
+| A state without flags may carry `state_flags`                           | 6                             |
+| A tenant channel's UDT script is not checked                            | 6                             |
+| An empty hop list is written                                            | 6                             |
+| Fiber's unauthorized code is taken as -32998                            | 6                             |
+| The description is not checked                                          | 6                             |
+| The final expiry delta is bounded to a u64                              | 6                             |
+| The final expiry delta's bound is one millisecond past 14 days          | 6                             |
+| The flags are not split                                                 | 6                             |
+| The hash algorithm is written in the SDK's spelling                     | 6                             |
+| The nonce batch is not checked to be an array                           | 6                             |
+| The shutdown's `null` is not checked                                    | 6                             |
+| The unauthorized refusal is recognized by its message                   | 6                             |
+| The watchtower status is asked with the params unwritten                | 6                             |
+| `encodeMapped` writes the SDK's spelling                                | 6                             |
+| A channel signature is sent unchecked                                   | 5                             |
+| A channel signature is submitted as the watchtower's                    | 5                             |
+| A commitment number is bounded to a u32                                 | 5                             |
+| A commitment point is written with its 0x                               | 5                             |
+| A nonce of any length is written                                        | 5                             |
+| A preimage of any length is written                                     | 5                             |
+| A tenant channel's id is not checked                                    | 5                             |
+| A tenant without a channel array reads as no channels                   | 5                             |
+| Any submission result is read as Applied                                | 5                             |
+| The commitment points are written in reverse                            | 5                             |
+| The filter writes `false` for the other flag                            | 5                             |
+| The registration params are sent unwritten                              | 5                             |
+| The remote balance is read from the local one                           | 5                             |
+| The tenant's opening params go out unencoded                            | 5                             |
+| The unauthorized error keeps RpcError's name                            | 5                             |
+| The watchtower signature is submitted to the channel's method           | 5                             |
+| The watchtower signature is written as a channel signature              | 5                             |
+| The watchtower status is not read                                       | 5                             |
+| The watchtower's signed transaction is written under another name       | 5                             |
+| `public` is omitted when true                                           | 5                             |
+| getLspStatus calls another method                                       | 5                             |
+| A call without params is sent as [null]                                 | 4                             |
+| A channel id is not checked before it is written                        | 4                             |
+| A commitment number is not checked                                      | 4                             |
+| A description of exactly 639 bytes is refused                           | 4                             |
+| A tenant channel's online flag is not checked                           | 4                             |
+| A tenant's answer without its opening context is read                   | 4                             |
+| A token set later is ignored                                            | 4                             |
+| An empty invoice is sent to be paid                                     | 4                             |
+| An invoice status missing from the client's list                        | 4                             |
+| The abandon's `null` is not checked                                     | 4                             |
+| The description's bound is 640 bytes                                    | 4                             |
+| The description's bytes are not checked                                 | 4                             |
+| The envelope's version is not checked                                   | 4                             |
+| The hops are never written                                              | 4                             |
+| The opening context's amounts are read as u64                           | 4                             |
+| The preimage is written without its `0x`                                | 4                             |
+| The registration is sent as register_tenant                             | 4                             |
+| The revocation is sent as revoke_tenant_tokens                          | 4                             |
+| The shutdown's absent close script is sent as `null`                    | 4                             |
+| The states are listed under another method                              | 4                             |
+| The status's public key is not checked as a point                       | 4                             |
+| The tenant's opening result is handed back undecoded                    | 4                             |
+| The tenant's opening result is read in the operator's form              | 4                             |
+| The token pattern excludes `!` and `~`                                  | 4                             |
+| `assertString` accepts anything                                         | 4                             |
+| `encodeMapped` does not check the spelling                              | 4                             |
+| A `null` id is never accepted                                           | 3                             |
+| A `null` next material is sent as `null`                                | 3                             |
+| A commitment point of any length is written                             | 3                             |
+| A hole in the nonce batch is skipped                                    | 3                             |
+| A lone surrogate in the description is written                          | 3                             |
+| A request id of any length is written                                   | 3                             |
+| A response with both or neither of result and error is read             | 3                             |
+| An empty commitment point list is omitted                               | 3                             |
+| An empty commitment point list is refused                               | 3                             |
+| An empty description is dropped                                         | 3                             |
+| An empty nonce batch is written                                         | 3                             |
+| An entry is not checked to be an object                                 | 3                             |
+| Any channel features value within a U8Hex is read                       | 3                             |
+| Every call is sent with the same id                                     | 3                             |
+| The channel signing status is asked of the watchtower                   | 3                             |
+| The currency is not checked before it is written                        | 3                             |
+| The description is measured in UTF-16 units                             | 3                             |
+| The hops are written reversed                                           | 3                             |
+| The next material's nonces are written in reverse                       | 3                             |
+| The nonce batch is bounded at 127                                       | 3                             |
+| The nonce batch is bounded at 129                                       | 3                             |
+| The nonce batch is not bounded                                          | 3                             |
+| The printable range admits the space                                    | 3                             |
+| The registration's answer is handed over unread                         | 3                             |
+| The revocation's tenant id is written with a 0x prefix                  | 3                             |
+| The shutdown is sent as abandon_channel                                 | 3                             |
+| The shutdown's `force` is sent without checking it                      | 3                             |
+| The shutdown's params go out unencoded                                  | 3                             |
+| The state name is not checked to be a string                            | 3                             |
+| The tenant's channels are read in reverse                               | 3                             |
+| The token pattern admits DEL                                            | 3                             |
+| The watchtower submission's result is not read                          | 3                             |
+| getLspStatus sends an empty object as params                            | 3                             |
+| A commitment point entry is not checked to be an object                 | 2                             |
+| A missing description is sent as `null`                                 | 2                             |
+| A payment status fiber does not have                                    | 2                             |
+| A payment's fee is read as a u64                                        | 2                             |
+| A pubkey is read with a `0x` prefix too                                 | 2                             |
+| An absent state reads as an empty one                                   | 2                             |
+| An empty invoice address is read                                        | 2                             |
+| An error code only has to be a number                                   | 2                             |
+| An unknown filter is written                                            | 2                             |
+| Any state's flag is accepted in any state                               | 2                             |
+| Fiber's commitment point bound is 15                                    | 2                             |
+| Flags are split with their padding trimmed                              | 2                             |
+| The active count is bounded past a u64                                  | 2                             |
+| The channel features may be absent                                      | 2                             |
+| The final expiry delta is written after the hash algorithm              | 2                             |
+| The hops are not checked as an array                                    | 2                             |
+| The next material is not checked to be an object                        | 2                             |
+| The revocation params go out unencoded                                  | 2                             |
+| The revocation's answer is handed over unread                           | 2                             |
+| The revocation's tenant id may carry a 0x prefix                        | 2                             |
+| The states are listed without the filter                                | 2                             |
+| The token epoch is bounded past a u64                                   | 2                             |
+| The token's expiry is bounded past a u64                                | 2                             |
+| The tolerant listing refuses channel features other than 0x1            | 2                             |
+| The watchtower's channel id is written without checking its form        | 2                             |
+| The watchtower's signed transaction is not checked to be an object      | 2                             |
+| `cancelInvoice` calls `get_invoice`                                     | 2                             |
+| `dryRun` is not checked to be a boolean                                 | 2                             |
+| `fetch` is called with the client as its receiver                       | 2                             |
+| `getPayment` calls `send_payment`                                       | 2                             |
+| A `null` id is accepted on a result too                                 | 1                             |
+| A body that cannot be read escapes as the runtime's error               | 1                             |
+| A final expiry delta of 1 ms is refused as zero                         | 1                             |
+| A flag named twice is accepted                                          | 1                             |
+| A hole in the commitment points is skipped                              | 1                             |
+| A hop off the curve is written                                          | 1                             |
+| A missing UDT script is read as null                                    | 1                             |
+| A missing `failed_error` is read as no error                            | 1                             |
+| A missing root signer on the tenant status is read as `null`            | 1                             |
+| A missing shutdown hash is read as no hash                              | 1                             |
+| A status that is not an integer is read as success                      | 1                             |
+| A zero final expiry delta is sent                                       | 1                             |
+| An empty url is accepted                                                | 1                             |
+| An error without an id is read as the node's refusal                    | 1                             |
+| Any error of a decoder is reported as an unreadable answer              | 1                             |
+| Every call shares one headers object                                    | 1                             |
+| Five hops are refused                                                   | 1                             |
+| Null flags read as none                                                 | 1                             |
+| Script args are not checked to be bytes                                 | 1                             |
+| Six hops are written                                                    | 1                             |
+| Status 199 is read as success                                           | 1                             |
+| Status 300 is read as success                                           | 1                             |
+| The access token may be empty                                           | 1                             |
+| The channel features are read as a u64                                  | 1                             |
+| The channel features are read past a U8Hex                              | 1                             |
+| The commitment point batch is bounded at 15                             | 1                             |
+| The commitment point batch is bounded at 17                             | 1                             |
+| The commitment points are not checked to be an array                    | 1                             |
+| The opening context's reserves are read as u128                         | 1                             |
+| The operator's form reads the opening context a tenant's answer carries | 1                             |
+| The registered count is bounded past a u64                              | 1                             |
+| The revocation's tenant id may be uppercase                             | 1                             |
+| The shutdown's answer is not read                                       | 1                             |
+| The shutdown's params are written as a bare channel id                  | 1                             |
+| The signing status params are sent unchecked                            | 1                             |
+| The signing status result is not read                                   | 1                             |
+| The signing time is written after the signature                         | 1                             |
+| The states are read by the full reader                                  | 1                             |
+| The token epoch is bounded to a u32                                     | 1                             |
+| `newInvoice` reads the answer as an invoice with a status               | 1                             |
+| `settleInvoice` does not read the answer                                | 1                             |
 
-One mutant changes nothing observable and is left out: dropping the `public: false` the tenant's open writes after the
-spread, since the encoder it spreads already writes it; the member stays for the literal type the wire form states.
+Two mutants are left out because each repeats another row: the printable range admitting DEL is the token pattern admitting
+it, and the token's type left unchecked is `assertRpcToken` taking a non-string.
 
-The watchtower pair, `getWatchtowerSigningStatus` and `submitWatchtowerSignature`, and the tolerant listing,
-`listChannelStates` over `decodeListChannelStatesResult`, were broken the same way (`test/tests/rpc`, still 100% on all
-four metrics):
+The transaction codec the client writes `signed_funding_tx` and `signed_transaction` with, and reads `unsigned_funding_tx`
+with, is held by its own specs, which these mutants fail (`test/tests/wire/transaction.spec.ts` and
+`test/tests/wire/script.spec.ts`); the client's specs write and read whole transactions only:
 
-| Mutation                                                      | Tests that failed |
-| ------------------------------------------------------------- | ----------------- |
-| The listing reader takes the channels from another field      | 42                |
-| A listed channel id of 33 bytes is read                       | 29                |
-| Absent flags are refused                                      | 19                |
-| The listing is read in reverse                                | 10                |
-| A listed channel id is not checked                            | 9                 |
-| Empty flags read as one empty flag                            | 8                 |
-| The flags are not split                                       | 6                 |
-| The watchtower signature is submitted to the channel's method | 5                 |
-| The watchtower signature is written as a channel signature    | 5                 |
-| The watchtower status is read from the channel's method       | 5                 |
-| The watchtower status is asked with the params unwritten      | 4                 |
-| The states are listed under another method                    | 4                 |
-| An absent state reads as an empty one                         | 3                 |
-| The state name is not checked to be a string                  | 3                 |
-| The watchtower status is not read                             | 3                 |
-| An entry is not checked to be an object                       | 3                 |
-| The states are listed without the filter                      | 2                 |
-| Null flags read as none                                       | 1                 |
-| The states are read by the full reader                        | 1                 |
-| The watchtower submission's result is not read                | 1                 |
-
-`setToken`, the token replaced after construction under the same check, was broken the same way (`test/tests/rpc`,
-still 100% on all four metrics):
-
-| Mutation                                | Tests that failed |
-| --------------------------------------- | ----------------- |
-| The header has no Bearer prefix         | 16                |
-| The token's characters are not checked  | 15                |
-| A token set later is not validated      | 10                |
-| A refused token clears the previous one | 9                 |
-| The token's type is not checked         | 6                 |
-| A token set later is ignored            | 4                 |
-| The printable range admits the space    | 3                 |
-| The printable range admits DEL          | 2                 |
-
-`openTenantChannel`, the client method over the tenant's form of `open_channel_with_external_funding`, and the readers of
-both forms' answers, the tenant's refusing one without its opening context and the operator's ignoring it, were broken
-the same way (`test/tests/rpc`, still 100% on all four metrics):
-
-| Mutation                                                                | Tests that failed |
-| ----------------------------------------------------------------------- | ----------------- |
-| The tenant's opening is sent as open_tenant_channel                     | 7                 |
-| The tenant's opening params go out unencoded                            | 5                 |
-| A tenant's answer without its opening context is read                   | 4                 |
-| The operator's form refuses an answer without the opening context       | 4                 |
-| The tenant's opening result is handed back undecoded                    | 4                 |
-| The tenant's opening result is read in the operator's form              | 4                 |
-| The operator's form reads the opening context a tenant's answer carries | 1                 |
-
-`final_expiry_delta` in `encodeNewInvoiceParams`, above zero and at most 14 days, and `assertRpcInvoiceDescription`, fiber's
-639 bytes of well-formed UTF-8, were broken the same way (`test/tests/rpc`, still 100% on all four metrics). The description
-left unchecked is a row of the first table, which carries this sweep's count; the guard's own string check is no row, since
-`encodeWellFormedUtf8` makes the same one with the same message:
-
-| Mutation                                                           | Tests that failed |
-| ------------------------------------------------------------------ | ----------------- |
-| The final expiry delta's bound is in seconds                       | 45                |
-| The final expiry delta is not sent                                 | 9                 |
-| The final expiry delta is sent as the invoice's expiry             | 8                 |
-| The final expiry delta's bound is one millisecond short of 14 days | 7                 |
-| A zero final expiry delta is sent                                  | 6                 |
-| The final expiry delta is bounded to a u64                         | 6                 |
-| The final expiry delta's bound is one millisecond past 14 days     | 6                 |
-| A description of exactly 639 bytes is refused                      | 4                 |
-| The description's bound is 640 bytes                               | 4                 |
-| The description's bytes are not checked                            | 4                 |
-| A lone surrogate in the description is written                     | 3                 |
-| The description is measured in UTF-16 units                        | 3                 |
-| The final expiry delta is written after the hash algorithm         | 2                 |
-| A final expiry delta of 1 ms is refused as zero                    | 1                 |
-
-`shutdownChannel`, the client method over the close's codec, was broken the same way (`test/tests/rpc`, still 100% on
-all four metrics):
-
-| Mutation                                               | Tests that failed |
-| ------------------------------------------------------ | ----------------- |
-| The shutdown is sent as abandon_channel                | 3                 |
-| The shutdown's params go out unencoded                 | 3                 |
-| The shutdown's answer is not read                      | 1                 |
-| The shutdown's params are written as a bare channel id | 1                 |
-
-`assertRpcToken`, the token guard the client and the operator's client share, broken the same way (`test/tests/rpc/fiber-rpc-client.spec.ts`):
-
-| Mutation                                               | Tests that failed |
-| ------------------------------------------------------ | ----------------- |
-| assertRpcToken takes a non-string                      | 10                |
-| assertRpcToken names the token token whatever its name | 7                 |
+| Mutation                                         | Tests that failed |
+| ------------------------------------------------ | ----------------- |
+| An outpoint index past a u32 is written          | 4                 |
+| A `capacity` is read as a u128                   | 1                 |
+| A `since` is read as a u128                      | 1                 |
+| A header dep of any length is written            | 1                 |
+| A transaction's byte lists are written unchecked | 1                 |
+| The dep type is not checked before it is written | 1                 |

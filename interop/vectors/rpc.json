@@ -1,5 +1,5 @@
 {
-  "fiber_ref": "d8dd6d28",
+  "fiber_ref": "b6f722f5",
   "jsonrpsee_version": "0.25.1",
   "channel_state_flags": {
     "AwaitingChannelReady": [
@@ -321,6 +321,10 @@
             "commitment_delay_epoch": null,
             "commitment_fee_rate": null,
             "external_channel_signer": {
+              "v2_nonces": [
+                "0216c230c1e0264ac4d3de0fed5648a713946a52d6e9a5a8c6e08685f1c795543e02ef09c3c5b28e0775f4cabd571449baf71ff30d62a08e79978584b2aa82f92955",
+                "021485cfae7b38ccb4db98792889a110aed9bb37646bb202326d70146ce6bfe90d020e000dd3ed5ed426b9d7ba799cf25126764777844bc6cd934cebdc5a116dcb43"
+              ],
               "funding_pubkey": "02c60f7c65d3f716c51b2f7a3564a836fc26bd271c0a65fdd9682307e3340c96bb",
               "tlc_base_key": "03dd7d80244b9189ad177bae2fe7c2c30595a09fcaf6046e0332af28680cf7c09e",
               "first_commitment_point": "038160436a7473e0ef8ee45c3e2e761228d94699d7b85d698416277eef6df95717",
@@ -356,6 +360,10 @@
             "max_tlc_value_in_flight": null,
             "max_tlc_number_in_flight": null,
             "external_channel_signer": {
+              "v2_nonces": [
+                "0x0216c230c1e0264ac4d3de0fed5648a713946a52d6e9a5a8c6e08685f1c795543e02ef09c3c5b28e0775f4cabd571449baf71ff30d62a08e79978584b2aa82f92955",
+                "0x021485cfae7b38ccb4db98792889a110aed9bb37646bb202326d70146ce6bfe90d020e000dd3ed5ed426b9d7ba799cf25126764777844bc6cd934cebdc5a116dcb43"
+              ],
               "base_public_keys": {
                 "funding_pubkey": "02c60f7c65d3f716c51b2f7a3564a836fc26bd271c0a65fdd9682307e3340c96bb",
                 "tlc_base_key": "03dd7d80244b9189ad177bae2fe7c2c30595a09fcaf6046e0332af28680cf7c09e"
@@ -388,6 +396,10 @@
             "commitment_delay_epoch": "13194189864967",
             "commitment_fee_rate": "2500",
             "external_channel_signer": {
+              "v2_nonces": [
+                "0216c230c1e0264ac4d3de0fed5648a713946a52d6e9a5a8c6e08685f1c795543e02ef09c3c5b28e0775f4cabd571449baf71ff30d62a08e79978584b2aa82f92955",
+                "021485cfae7b38ccb4db98792889a110aed9bb37646bb202326d70146ce6bfe90d020e000dd3ed5ed426b9d7ba799cf25126764777844bc6cd934cebdc5a116dcb43"
+              ],
               "funding_pubkey": "02c60f7c65d3f716c51b2f7a3564a836fc26bd271c0a65fdd9682307e3340c96bb",
               "tlc_base_key": "03dd7d80244b9189ad177bae2fe7c2c30595a09fcaf6046e0332af28680cf7c09e",
               "first_commitment_point": "038160436a7473e0ef8ee45c3e2e761228d94699d7b85d698416277eef6df95717",
@@ -423,6 +435,10 @@
             "max_tlc_value_in_flight": null,
             "max_tlc_number_in_flight": null,
             "external_channel_signer": {
+              "v2_nonces": [
+                "0x0216c230c1e0264ac4d3de0fed5648a713946a52d6e9a5a8c6e08685f1c795543e02ef09c3c5b28e0775f4cabd571449baf71ff30d62a08e79978584b2aa82f92955",
+                "0x021485cfae7b38ccb4db98792889a110aed9bb37646bb202326d70146ce6bfe90d020e000dd3ed5ed426b9d7ba799cf25126764777844bc6cd934cebdc5a116dcb43"
+              ],
               "base_public_keys": {
                 "funding_pubkey": "02c60f7c65d3f716c51b2f7a3564a836fc26bd271c0a65fdd9682307e3340c96bb",
                 "tlc_base_key": "03dd7d80244b9189ad177bae2fe7c2c30595a09fcaf6046e0332af28680cf7c09e"
@@ -455,6 +471,10 @@
             "commitment_delay_epoch": null,
             "commitment_fee_rate": null,
             "external_channel_signer": {
+              "v2_nonces": [
+                "0216c230c1e0264ac4d3de0fed5648a713946a52d6e9a5a8c6e08685f1c795543e02ef09c3c5b28e0775f4cabd571449baf71ff30d62a08e79978584b2aa82f92955",
+                "021485cfae7b38ccb4db98792889a110aed9bb37646bb202326d70146ce6bfe90d020e000dd3ed5ed426b9d7ba799cf25126764777844bc6cd934cebdc5a116dcb43"
+              ],
               "funding_pubkey": "02c60f7c65d3f716c51b2f7a3564a836fc26bd271c0a65fdd9682307e3340c96bb",
               "tlc_base_key": "03dd7d80244b9189ad177bae2fe7c2c30595a09fcaf6046e0332af28680cf7c09e",
               "first_commitment_point": "038160436a7473e0ef8ee45c3e2e761228d94699d7b85d698416277eef6df95717",
@@ -490,6 +510,10 @@
             "max_tlc_value_in_flight": null,
             "max_tlc_number_in_flight": null,
             "external_channel_signer": {
+              "v2_nonces": [
+                "0x0216c230c1e0264ac4d3de0fed5648a713946a52d6e9a5a8c6e08685f1c795543e02ef09c3c5b28e0775f4cabd571449baf71ff30d62a08e79978584b2aa82f92955",
+                "0x021485cfae7b38ccb4db98792889a110aed9bb37646bb202326d70146ce6bfe90d020e000dd3ed5ed426b9d7ba799cf25126764777844bc6cd934cebdc5a116dcb43"
+              ],
               "base_public_keys": {
                 "funding_pubkey": "02c60f7c65d3f716c51b2f7a3564a836fc26bd271c0a65fdd9682307e3340c96bb",
                 "tlc_base_key": "03dd7d80244b9189ad177bae2fe7c2c30595a09fcaf6046e0332af28680cf7c09e"
@@ -537,6 +561,10 @@
             "commitment_delay_epoch": null,
             "commitment_fee_rate": null,
             "external_channel_signer": {
+              "v2_nonces": [
+                "0216c230c1e0264ac4d3de0fed5648a713946a52d6e9a5a8c6e08685f1c795543e02ef09c3c5b28e0775f4cabd571449baf71ff30d62a08e79978584b2aa82f92955",
+                "021485cfae7b38ccb4db98792889a110aed9bb37646bb202326d70146ce6bfe90d020e000dd3ed5ed426b9d7ba799cf25126764777844bc6cd934cebdc5a116dcb43"
+              ],
               "funding_pubkey": "02c60f7c65d3f716c51b2f7a3564a836fc26bd271c0a65fdd9682307e3340c96bb",
               "tlc_base_key": "03dd7d80244b9189ad177bae2fe7c2c30595a09fcaf6046e0332af28680cf7c09e",
               "first_commitment_point": "038160436a7473e0ef8ee45c3e2e761228d94699d7b85d698416277eef6df95717",
@@ -587,6 +615,10 @@
             "max_tlc_value_in_flight": null,
             "max_tlc_number_in_flight": null,
             "external_channel_signer": {
+              "v2_nonces": [
+                "0x0216c230c1e0264ac4d3de0fed5648a713946a52d6e9a5a8c6e08685f1c795543e02ef09c3c5b28e0775f4cabd571449baf71ff30d62a08e79978584b2aa82f92955",
+                "0x021485cfae7b38ccb4db98792889a110aed9bb37646bb202326d70146ce6bfe90d020e000dd3ed5ed426b9d7ba799cf25126764777844bc6cd934cebdc5a116dcb43"
+              ],
               "base_public_keys": {
                 "funding_pubkey": "02c60f7c65d3f716c51b2f7a3564a836fc26bd271c0a65fdd9682307e3340c96bb",
                 "tlc_base_key": "03dd7d80244b9189ad177bae2fe7c2c30595a09fcaf6046e0332af28680cf7c09e"
@@ -1540,6 +1572,7 @@
                 },
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "ChannelReady",
                   "flags": []
@@ -1597,6 +1630,7 @@
                   "hash_type": "type",
                   "args": "8612706980baca14e3d03ea4d77d185e6f7338cd6e98a0ea0cd17a69918f2578"
                 },
+                "channel_features": "1",
                 "state": {
                   "name": "ChannelReady",
                   "flags": []
@@ -1625,6 +1659,7 @@
                 },
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "ShuttingDown",
                   "flags": [
@@ -1658,6 +1693,7 @@
                 "channel_outpoint": "0xa36b91f95053235b306c0da6e528fc65df247af63db1d28211dcddf98acb871500000000",
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "ChannelReady"
                 },
@@ -1709,6 +1745,7 @@
                   "hash_type": "type",
                   "args": "0x8612706980baca14e3d03ea4d77d185e6f7338cd6e98a0ea0cd17a69918f2578"
                 },
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "ChannelReady"
                 },
@@ -1733,6 +1770,7 @@
                 "channel_outpoint": "0x5a33f6ddb5faed7131415560b1c483d82684d24ad910fa0d6d7afc552a365cb400000000",
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "ShuttingDown",
                   "state_flags": "OUR_SHUTDOWN_SENT|THEIR_SHUTDOWN_SENT|AWAITING_PENDING_TLCS"
@@ -1765,6 +1803,7 @@
                 "channel_outpoint": null,
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "NegotiatingFunding",
                   "flags": [
@@ -1796,6 +1835,7 @@
                 },
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "NegotiatingFunding",
                   "flags": [
@@ -1829,6 +1869,7 @@
                 },
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "NegotiatingFunding",
                   "flags": []
@@ -1857,6 +1898,7 @@
                 },
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "CollaboratingFundingTx",
                   "flags": [
@@ -1889,6 +1931,7 @@
                 },
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "SigningCommitment",
                   "flags": [
@@ -1920,6 +1963,7 @@
                 },
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "AwaitingTxSignatures",
                   "flags": [
@@ -1951,6 +1995,7 @@
                 },
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "AwaitingChannelReady",
                   "flags": [
@@ -1983,6 +2028,7 @@
                 },
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "Stale",
                   "flags": []
@@ -2008,6 +2054,7 @@
                 "channel_outpoint": null,
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "Closed",
                   "flags": [
@@ -2035,6 +2082,7 @@
                 "channel_outpoint": null,
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "Closed",
                   "flags": [
@@ -2062,6 +2110,7 @@
                 "channel_outpoint": null,
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "Closed",
                   "flags": [
@@ -2093,6 +2142,7 @@
                 "channel_outpoint": null,
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "NegotiatingFunding",
                   "state_flags": "OUR_INIT_SENT|INIT_SENT"
@@ -2118,6 +2168,7 @@
                 "channel_outpoint": "0x888c9c90d892fe3a6b9ebeb42f5727d07e98adc11755be0c80cfdb70c3f2cf1500000000",
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "NegotiatingFunding",
                   "state_flags": "OUR_INIT_SENT|THEIR_INIT_SENT|INIT_SENT|AWAITING_EXTERNAL_FUNDING"
@@ -2143,6 +2194,7 @@
                 "channel_outpoint": "0xf160243f9587462168ceb5ceccdc9355b81da165732ad6592789bb0c2182e5b700000000",
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "NegotiatingFunding",
                   "state_flags": ""
@@ -2168,6 +2220,7 @@
                 "channel_outpoint": "0xdd5a598d3b7cca7a062b147586a4563f28ff0f0a7301be824e867100554887a100000000",
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "CollaboratingFundingTx",
                   "state_flags": "OUR_TX_COMPLETE_SENT|THEIR_TX_COMPLETE_SENT|COLLABORATION_COMPLETED"
@@ -2193,6 +2246,7 @@
                 "channel_outpoint": "0xa7606376cf0aab419743b669bb63e6eca3c2b8fa05500d64b98cd36f358fcf4b00000000",
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "SigningCommitment",
                   "state_flags": "OUR_COMMITMENT_SIGNED_SENT|COMMITMENT_SIGNED_SENT"
@@ -2218,6 +2272,7 @@
                 "channel_outpoint": "0xb6ec24e06974a10aa4004acfed849c036b1ae4b4a19e5465e8012d9dd4c06f6700000000",
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "AwaitingTxSignatures",
                   "state_flags": "THEIR_TX_SIGNATURES_SENT|TX_SIGNATURES_SENT"
@@ -2243,6 +2298,7 @@
                 "channel_outpoint": "0xf697dcc6e6489e5e9acc9872d1b7f5c3fed9892f8dd36743c79610ee55fac80e00000000",
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "AwaitingChannelReady",
                   "state_flags": "OUR_CHANNEL_READY|THEIR_CHANNEL_READY|CHANNEL_READY"
@@ -2268,6 +2324,7 @@
                 "channel_outpoint": "0x225dde892ef548170845477a01c11723a520563c4855cdc04d372c9135a4df6e00000000",
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "Stale"
                 },
@@ -2292,6 +2349,7 @@
                 "channel_outpoint": null,
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "Closed",
                   "state_flags": "FUNDING_ABORTED"
@@ -2317,6 +2375,7 @@
                 "channel_outpoint": null,
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "Closed",
                   "state_flags": "FUNDING_ABORTED"
@@ -2342,6 +2401,7 @@
                 "channel_outpoint": null,
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "Closed",
                   "state_flags": "ABANDONED"
@@ -2377,6 +2437,7 @@
                 },
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "Closed",
                   "flags": [
@@ -2407,6 +2468,7 @@
                 },
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "Closed",
                   "flags": [
@@ -2438,6 +2500,7 @@
                 },
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "Closed",
                   "flags": [
@@ -2468,6 +2531,7 @@
                 },
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "1",
                 "state": {
                   "name": "ShuttingDown",
                   "flags": [
@@ -2499,6 +2563,7 @@
                 "channel_outpoint": "0x900492e72492a131a4af7d6e8e6d4b5e4a8f65c36d78d1342ca5f06a740454d100000000",
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "Closed",
                   "state_flags": "COOPERATIVE"
@@ -2524,6 +2589,7 @@
                 "channel_outpoint": "0xec14982c5b352864d002ff2cbb8dafd5788cb91ad9dd24831ed537021e90101100000000",
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "Closed",
                   "state_flags": "UNCOOPERATIVE_LOCAL|WAITING_ONCHAIN_SETTLEMENT"
@@ -2549,6 +2615,7 @@
                 "channel_outpoint": "0x8c620e7e3e69adbe0ee4f9d396fba182b93a203c2b7140e91e0debe492db02f200000000",
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "Closed",
                   "state_flags": "UNCOOPERATIVE_REMOTE"
@@ -2574,6 +2641,7 @@
                 "channel_outpoint": "0x5ede68306178cc065cd58d0ef6a8ad54b1cefd21d46a72148e138de40237e03f00000000",
                 "pubkey": "02106fa580a1c56411d6ee7deabcc98aae6f6479858f924487cf58c4c2ca302304",
                 "funding_udt_type_script": null,
+                "channel_features": "0x1",
                 "state": {
                   "state_name": "ShuttingDown",
                   "state_flags": "WAITING_COMMITMENT_CONFIRMATION"
@@ -3501,9 +3569,19 @@
             "request_id": "c316b4de3796c88fc151eaea164ce19b87e390c2a6b9fc30067634ac9a98e2c9",
             "partial_signature": "5dad5607dad2afa617c61c76e13649f9081d471e16d9b9d40b56f424b5cffdf3",
             "next_material": {
-              "next_commitment_point": "02e770ed02541880bb90b6b55779b850e688a0cd159c544a212fb5a5745feda46c",
-              "next_commitment_nonce": "029259296ab132ec5f50415fbf8b40704f3765b58e68cd099dbfaf4c8652cd17160306aff2d9b82cd550de6c22d80c71c40cd2eed9c4a424df0930309106f0fead10",
-              "next_revocation_nonce": "0266534f8d0f530f6309b0b2b2b07eca19d2d23eeda81982769cc7df28869d75e9031f07db6fe7db3834f393aaf14e5e15a40439c23a5eae967b78ac22ffcc5459e0"
+              "v2_nonces": [
+                "0239f962a22438829387ec9d609669b5b8f97a5e36fe312f3efffbfd0a292f499f024977efe462b4c4053d52ada8b7643d23db45a26f97758af0ae31c7cca24e18cd"
+              ],
+              "commitment_points": [
+                {
+                  "commitment_number": 4,
+                  "point": "038251ca31baa8b580abd6521aa8cfcd5a0c9bd9f6856fbf42a7906ff9ee79062e"
+                },
+                {
+                  "commitment_number": 5,
+                  "point": "0227a7199b1d13ae2d72a1ad21855275e73f30c4b522fc7b5643820408c2995a98"
+                }
+              ]
             }
           },
           "json": {
@@ -3511,9 +3589,52 @@
             "request_id": "0xc316b4de3796c88fc151eaea164ce19b87e390c2a6b9fc30067634ac9a98e2c9",
             "partial_signature": "0x5dad5607dad2afa617c61c76e13649f9081d471e16d9b9d40b56f424b5cffdf3",
             "next_material": {
-              "next_commitment_point": "02e770ed02541880bb90b6b55779b850e688a0cd159c544a212fb5a5745feda46c",
-              "next_commitment_nonce": "0x029259296ab132ec5f50415fbf8b40704f3765b58e68cd099dbfaf4c8652cd17160306aff2d9b82cd550de6c22d80c71c40cd2eed9c4a424df0930309106f0fead10",
-              "next_revocation_nonce": "0x0266534f8d0f530f6309b0b2b2b07eca19d2d23eeda81982769cc7df28869d75e9031f07db6fe7db3834f393aaf14e5e15a40439c23a5eae967b78ac22ffcc5459e0"
+              "v2_nonces": [
+                "0x0239f962a22438829387ec9d609669b5b8f97a5e36fe312f3efffbfd0a292f499f024977efe462b4c4053d52ada8b7643d23db45a26f97758af0ae31c7cca24e18cd"
+              ],
+              "commitment_points": [
+                [
+                  "0x4",
+                  "038251ca31baa8b580abd6521aa8cfcd5a0c9bd9f6856fbf42a7906ff9ee79062e"
+                ],
+                [
+                  "0x5",
+                  "0227a7199b1d13ae2d72a1ad21855275e73f30c4b522fc7b5643820408c2995a98"
+                ]
+              ],
+              "next_commitment_point": null,
+              "next_commitment_nonce": null,
+              "next_revocation_nonce": null
+            }
+          }
+        },
+        {
+          "name": "with next material and no commitment point",
+          "values": {
+            "channel_id": "41958bba3ff2755c67fb5d290a10f5b655a836c59124908a3bc5e7561e1f98bb",
+            "request_id": "c316b4de3796c88fc151eaea164ce19b87e390c2a6b9fc30067634ac9a98e2c9",
+            "partial_signature": "5dad5607dad2afa617c61c76e13649f9081d471e16d9b9d40b56f424b5cffdf3",
+            "next_material": {
+              "v2_nonces": [
+                "02672087d74564745c0399e654fb80c4693c9b240abfe5ac49bfbb4ad4fe72eb7e031f7f8116d826361b8e1ed5d2264e990938082405c4c2d62ee643450d6c20ed57",
+                "0273437386922a0deacfbf9c36f4a46044d8431e1a3f6d17df1969a54b662300a00209c53efdf22493d90fe5243962125127fce1ae543c6bce6197bee7c088d97631"
+              ],
+              "commitment_points": []
+            }
+          },
+          "json": {
+            "channel_id": "0x41958bba3ff2755c67fb5d290a10f5b655a836c59124908a3bc5e7561e1f98bb",
+            "request_id": "0xc316b4de3796c88fc151eaea164ce19b87e390c2a6b9fc30067634ac9a98e2c9",
+            "partial_signature": "0x5dad5607dad2afa617c61c76e13649f9081d471e16d9b9d40b56f424b5cffdf3",
+            "next_material": {
+              "v2_nonces": [
+                "0x02672087d74564745c0399e654fb80c4693c9b240abfe5ac49bfbb4ad4fe72eb7e031f7f8116d826361b8e1ed5d2264e990938082405c4c2d62ee643450d6c20ed57",
+                "0x0273437386922a0deacfbf9c36f4a46044d8431e1a3f6d17df1969a54b662300a00209c53efdf22493d90fe5243962125127fce1ae543c6bce6197bee7c088d97631"
+              ],
+              "commitment_points": [],
+              "next_commitment_point": null,
+              "next_commitment_nonce": null,
+              "next_revocation_nonce": null
             }
           }
         },
@@ -3581,11 +3702,11 @@
           }
         },
         {
-          "name": "signature required by a TLC key",
+          "name": "external funding required by a TLC key, with an expiry since",
           "values": {
             "channel_id": "41958bba3ff2755c67fb5d290a10f5b655a836c59124908a3bc5e7561e1f98bb",
-            "status": "SignatureRequired",
-            "request_id": "7df7d1ba7f8c6f93d1cf84cbf9f27eec67f68499e655f9156a354f213a78ded9",
+            "status": "ExternalFundingRequired",
+            "request_id": "1e8923fb17b6e908c8d15154d49bc7557309f5e78bf8beba8e3b919d2fe8dc2e",
             "key_purpose": {
               "name": "Tlc",
               "commitment_number": "5"
@@ -3606,13 +3727,6 @@
                     "index": 5
                   },
                   "dep_type": "code"
-                },
-                {
-                  "out_point": {
-                    "tx_hash": "367bfdc9bb0a028e33aaa22d58e96c860ba2fca4aab551900c262d40da4a8e56",
-                    "index": 0
-                  },
-                  "dep_type": "dep_group"
                 }
               ],
               "header_deps": [],
@@ -3622,13 +3736,6 @@
                   "previous_output": {
                     "tx_hash": "8e93e28781e4ad5110a394c39f952ade4a133ddb02c20d94cad27fc549131214",
                     "index": 0
-                  }
-                },
-                {
-                  "since": "4611686020187978704",
-                  "previous_output": {
-                    "tx_hash": "b2310cf602dc069f3d61b45ce9e39339f7b99ad43d920d299bfbeff46322322c",
-                    "index": 1
                   }
                 }
               ],
@@ -3643,11 +3750,11 @@
                   "type": null
                 },
                 {
-                  "capacity": "11499999118",
+                  "capacity": "7000000000",
                   "lock": {
-                    "code_hash": "9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8",
-                    "hash_type": "type",
-                    "args": "d6d4943aec78b87c0e721d75014d7097a426153b"
+                    "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "hash_type": "data",
+                    "args": ""
                   },
                   "type": null
                 }
@@ -3657,16 +3764,17 @@
                 ""
               ],
               "witnesses": [
-                "10000000100000001000000010000000010100002f68590000000000000000000000002270bd28148408ed9912cd7dfbef2f548d49e0085a379f53bdb1cde9f575433086f000c822e7891814b4d3f1b98d2f91e26ff7eb05d8eb3b81c71dc23d88befd966ff87b031dde26d07bf0680000004056f7c5b53a0b237f9ae917c414f82ba7bcbd0954b7af1540050000000000000000000000ad27b27271a86dcdc9712ab20828cce197201ea480e73cf010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-                "55000000100000005500000055000000410000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                "1000000010000000100000001000000001010000863ba10100000000000000000000002270bd28148408ed9912cd7dfbef2f548d49e0085a379f53bdb1cde9f575433086f000c822e7891814b4d3f1b98d2f91e26ff7eb05d8eb3b81c71dc23d88befd966ff87b031dde26d07bf0680000004056f7c5b53a0b237f9ae917c414f82ba7bcbd0954b7af1540050000000000000000000000ad27b27271a86dcdc9712ab20828cce197201ea480e73cf010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
               ]
-            }
+            },
+            "expires_at_ms": "1760602200000",
+            "required_expiry_since": "4611686020187978704"
           },
           "json": {
             "channel_id": "0x41958bba3ff2755c67fb5d290a10f5b655a836c59124908a3bc5e7561e1f98bb",
             "status": {
-              "type": "SignatureRequired",
-              "request_id": "0x7df7d1ba7f8c6f93d1cf84cbf9f27eec67f68499e655f9156a354f213a78ded9",
+              "type": "ExternalFundingRequired",
+              "request_id": "0x1e8923fb17b6e908c8d15154d49bc7557309f5e78bf8beba8e3b919d2fe8dc2e",
               "content": {
                 "key_purpose": {
                   "type": "Tlc",
@@ -3688,13 +3796,6 @@
                         "index": "0x5"
                       },
                       "dep_type": "code"
-                    },
-                    {
-                      "out_point": {
-                        "tx_hash": "0x367bfdc9bb0a028e33aaa22d58e96c860ba2fca4aab551900c262d40da4a8e56",
-                        "index": "0x0"
-                      },
-                      "dep_type": "dep_group"
                     }
                   ],
                   "header_deps": [],
@@ -3704,13 +3805,6 @@
                       "previous_output": {
                         "tx_hash": "0x8e93e28781e4ad5110a394c39f952ade4a133ddb02c20d94cad27fc549131214",
                         "index": "0x0"
-                      }
-                    },
-                    {
-                      "since": "0x4000000068f07bd0",
-                      "previous_output": {
-                        "tx_hash": "0xb2310cf602dc069f3d61b45ce9e39339f7b99ad43d920d299bfbeff46322322c",
-                        "index": "0x1"
                       }
                     }
                   ],
@@ -3725,11 +3819,11 @@
                       "type": null
                     },
                     {
-                      "capacity": "0x2ad740f8e",
+                      "capacity": "0x1a13b8600",
                       "lock": {
-                        "code_hash": "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8",
-                        "hash_type": "type",
-                        "args": "0xd6d4943aec78b87c0e721d75014d7097a426153b"
+                        "code_hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                        "hash_type": "data",
+                        "args": "0x"
                       },
                       "type": null
                     }
@@ -3739,20 +3833,21 @@
                     "0x"
                   ],
                   "witnesses": [
-                    "0x10000000100000001000000010000000010100002f68590000000000000000000000002270bd28148408ed9912cd7dfbef2f548d49e0085a379f53bdb1cde9f575433086f000c822e7891814b4d3f1b98d2f91e26ff7eb05d8eb3b81c71dc23d88befd966ff87b031dde26d07bf0680000004056f7c5b53a0b237f9ae917c414f82ba7bcbd0954b7af1540050000000000000000000000ad27b27271a86dcdc9712ab20828cce197201ea480e73cf010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-                    "0x55000000100000005500000055000000410000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                    "0x1000000010000000100000001000000001010000863ba10100000000000000000000002270bd28148408ed9912cd7dfbef2f548d49e0085a379f53bdb1cde9f575433086f000c822e7891814b4d3f1b98d2f91e26ff7eb05d8eb3b81c71dc23d88befd966ff87b031dde26d07bf0680000004056f7c5b53a0b237f9ae917c414f82ba7bcbd0954b7af1540050000000000000000000000ad27b27271a86dcdc9712ab20828cce197201ea480e73cf010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
                   ]
                 }
-              }
+              },
+              "expires_at_ms": "0x199ec1197c0",
+              "required_expiry_since": "0x4000000068f07bd0"
             }
           }
         },
         {
-          "name": "signature required by the settlement key",
+          "name": "external funding required by the settlement key, expiring at the largest timestamp",
           "values": {
             "channel_id": "41958bba3ff2755c67fb5d290a10f5b655a836c59124908a3bc5e7561e1f98bb",
-            "status": "SignatureRequired",
-            "request_id": "828e599ec53ed051a5ace38fd24a003ffb9019474df1b804efbabc980fb397bf",
+            "status": "ExternalFundingRequired",
+            "request_id": "f6d3a949708e9eb9da70cbe7e22922025dd037ded4768577196c2caa8a4aab55",
             "key_purpose": {
               "name": "Settlement",
               "commitment_number": null
@@ -3773,13 +3868,6 @@
                     "index": 5
                   },
                   "dep_type": "code"
-                },
-                {
-                  "out_point": {
-                    "tx_hash": "367bfdc9bb0a028e33aaa22d58e96c860ba2fca4aab551900c262d40da4a8e56",
-                    "index": 0
-                  },
-                  "dep_type": "dep_group"
                 }
               ],
               "header_deps": [],
@@ -3790,22 +3878,15 @@
                     "tx_hash": "5b211bfdd5a7e6e7639e9e114cd6b0229517bdc4b59015db949c3528de311299",
                     "index": 0
                   }
-                },
-                {
-                  "since": "0",
-                  "previous_output": {
-                    "tx_hash": "b2310cf602dc069f3d61b45ce9e39339f7b99ad43d920d299bfbeff46322322c",
-                    "index": 2
-                  }
                 }
               ],
               "outputs": [
                 {
                   "capacity": "32549998674",
                   "lock": {
-                    "code_hash": "9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8",
-                    "hash_type": "type",
-                    "args": "d6d4943aec78b87c0e721d75014d7097a426153b"
+                    "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "hash_type": "data",
+                    "args": ""
                   },
                   "type": null
                 }
@@ -3814,16 +3895,17 @@
                 ""
               ],
               "witnesses": [
-                "10000000100000001000000010000000010056f7c5b53a0b237f9ae917c414f82ba7bcbd0954b7af1540050000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000fe000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-                "55000000100000005500000055000000410000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                "10000000100000001000000010000000010056f7c5b53a0b237f9ae917c414f82ba7bcbd0954b7af1540050000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000fe000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
               ]
-            }
+            },
+            "expires_at_ms": "18446744073709551615",
+            "required_expiry_since": null
           },
           "json": {
             "channel_id": "0x41958bba3ff2755c67fb5d290a10f5b655a836c59124908a3bc5e7561e1f98bb",
             "status": {
-              "type": "SignatureRequired",
-              "request_id": "0x828e599ec53ed051a5ace38fd24a003ffb9019474df1b804efbabc980fb397bf",
+              "type": "ExternalFundingRequired",
+              "request_id": "0xf6d3a949708e9eb9da70cbe7e22922025dd037ded4768577196c2caa8a4aab55",
               "content": {
                 "key_purpose": {
                   "type": "Settlement"
@@ -3844,13 +3926,6 @@
                         "index": "0x5"
                       },
                       "dep_type": "code"
-                    },
-                    {
-                      "out_point": {
-                        "tx_hash": "0x367bfdc9bb0a028e33aaa22d58e96c860ba2fca4aab551900c262d40da4a8e56",
-                        "index": "0x0"
-                      },
-                      "dep_type": "dep_group"
                     }
                   ],
                   "header_deps": [],
@@ -3861,22 +3936,15 @@
                         "tx_hash": "0x5b211bfdd5a7e6e7639e9e114cd6b0229517bdc4b59015db949c3528de311299",
                         "index": "0x0"
                       }
-                    },
-                    {
-                      "since": "0x0",
-                      "previous_output": {
-                        "tx_hash": "0xb2310cf602dc069f3d61b45ce9e39339f7b99ad43d920d299bfbeff46322322c",
-                        "index": "0x2"
-                      }
                     }
                   ],
                   "outputs": [
                     {
                       "capacity": "0x794219052",
                       "lock": {
-                        "code_hash": "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8",
-                        "hash_type": "type",
-                        "args": "0xd6d4943aec78b87c0e721d75014d7097a426153b"
+                        "code_hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                        "hash_type": "data",
+                        "args": "0x"
                       },
                       "type": null
                     }
@@ -3885,11 +3953,45 @@
                     "0x"
                   ],
                   "witnesses": [
-                    "0x10000000100000001000000010000000010056f7c5b53a0b237f9ae917c414f82ba7bcbd0954b7af1540050000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000fe000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-                    "0x55000000100000005500000055000000410000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                    "0x10000000100000001000000010000000010056f7c5b53a0b237f9ae917c414f82ba7bcbd0954b7af1540050000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000fe000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
                   ]
                 }
-              }
+              },
+              "expires_at_ms": "0xffffffffffffffff"
+            }
+          }
+        },
+        {
+          "name": "backoff",
+          "values": {
+            "channel_id": "41958bba3ff2755c67fb5d290a10f5b655a836c59124908a3bc5e7561e1f98bb",
+            "status": "Backoff",
+            "retry_after_ms": "1760602200000",
+            "consecutive_expired_requests": "3"
+          },
+          "json": {
+            "channel_id": "0x41958bba3ff2755c67fb5d290a10f5b655a836c59124908a3bc5e7561e1f98bb",
+            "status": {
+              "type": "Backoff",
+              "retry_after_ms": "0x199ec1197c0",
+              "consecutive_expired_requests": "0x3"
+            }
+          }
+        },
+        {
+          "name": "backoff at the largest values",
+          "values": {
+            "channel_id": "41958bba3ff2755c67fb5d290a10f5b655a836c59124908a3bc5e7561e1f98bb",
+            "status": "Backoff",
+            "retry_after_ms": "18446744073709551615",
+            "consecutive_expired_requests": "4294967295"
+          },
+          "json": {
+            "channel_id": "0x41958bba3ff2755c67fb5d290a10f5b655a836c59124908a3bc5e7561e1f98bb",
+            "status": {
+              "type": "Backoff",
+              "retry_after_ms": "0xffffffffffffffff",
+              "consecutive_expired_requests": "0xffffffff"
             }
           }
         }
@@ -3902,12 +4004,104 @@
           "values": {
             "channel_id": "41958bba3ff2755c67fb5d290a10f5b655a836c59124908a3bc5e7561e1f98bb",
             "request_id": "8d53c4b7abb91a47e4fd07954fa7599c4291ba51fa4af5683bfdc0c7f21f974a",
-            "signature": "67258ec219bb5d99de333c952bb05162be5838ed2735e5449bc72ccac4df2360505c07a8499d4fb07193e51a32b98907aba01744576020bd19d07c5ac06697d200"
+            "signature": "67258ec219bb5d99de333c952bb05162be5838ed2735e5449bc72ccac4df2360505c07a8499d4fb07193e51a32b98907aba01744576020bd19d07c5ac06697d200",
+            "signed_transaction": {
+              "version": 0,
+              "cell_deps": [
+                {
+                  "out_point": {
+                    "tx_hash": "202d47719dbcca8c60da1b133bbe23b5b4a1b350d985b0ff611a48a3b5de193c",
+                    "index": 7
+                  },
+                  "dep_type": "code"
+                },
+                {
+                  "out_point": {
+                    "tx_hash": "202d47719dbcca8c60da1b133bbe23b5b4a1b350d985b0ff611a48a3b5de193c",
+                    "index": 5
+                  },
+                  "dep_type": "code"
+                }
+              ],
+              "header_deps": [],
+              "inputs": [
+                {
+                  "since": "0",
+                  "previous_output": {
+                    "tx_hash": "5b211bfdd5a7e6e7639e9e114cd6b0229517bdc4b59015db949c3528de311299",
+                    "index": 0
+                  }
+                }
+              ],
+              "outputs": [
+                {
+                  "capacity": "32549997674",
+                  "lock": {
+                    "code_hash": "9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8",
+                    "hash_type": "type",
+                    "args": "3d9c657d12ffd4db3e1c30080c15e8e8ca25cf51"
+                  },
+                  "type": null
+                }
+              ],
+              "outputs_data": [
+                ""
+              ],
+              "witnesses": [
+                "10000000100000001000000010000000010056f7c5b53a0b237f9ae917c414f82ba7bcbd0954b7af1540050000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000fe000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+              ]
+            }
           },
           "json": {
             "channel_id": "0x41958bba3ff2755c67fb5d290a10f5b655a836c59124908a3bc5e7561e1f98bb",
             "request_id": "0x8d53c4b7abb91a47e4fd07954fa7599c4291ba51fa4af5683bfdc0c7f21f974a",
-            "signature": "0x67258ec219bb5d99de333c952bb05162be5838ed2735e5449bc72ccac4df2360505c07a8499d4fb07193e51a32b98907aba01744576020bd19d07c5ac06697d200"
+            "signature": "0x67258ec219bb5d99de333c952bb05162be5838ed2735e5449bc72ccac4df2360505c07a8499d4fb07193e51a32b98907aba01744576020bd19d07c5ac06697d200",
+            "signed_transaction": {
+              "version": "0x0",
+              "cell_deps": [
+                {
+                  "out_point": {
+                    "tx_hash": "0x202d47719dbcca8c60da1b133bbe23b5b4a1b350d985b0ff611a48a3b5de193c",
+                    "index": "0x7"
+                  },
+                  "dep_type": "code"
+                },
+                {
+                  "out_point": {
+                    "tx_hash": "0x202d47719dbcca8c60da1b133bbe23b5b4a1b350d985b0ff611a48a3b5de193c",
+                    "index": "0x5"
+                  },
+                  "dep_type": "code"
+                }
+              ],
+              "header_deps": [],
+              "inputs": [
+                {
+                  "since": "0x0",
+                  "previous_output": {
+                    "tx_hash": "0x5b211bfdd5a7e6e7639e9e114cd6b0229517bdc4b59015db949c3528de311299",
+                    "index": "0x0"
+                  }
+                }
+              ],
+              "outputs": [
+                {
+                  "capacity": "0x794218c6a",
+                  "lock": {
+                    "code_hash": "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8",
+                    "hash_type": "type",
+                    "args": "0x3d9c657d12ffd4db3e1c30080c15e8e8ca25cf51"
+                  },
+                  "type": null
+                }
+              ],
+              "outputs_data": [
+                "0x"
+              ],
+              "witnesses": [
+                "0x10000000100000001000000010000000010056f7c5b53a0b237f9ae917c414f82ba7bcbd0954b7af1540050000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000fe000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+              ]
+            }
           }
         }
       ],
@@ -3977,7 +4171,8 @@
               "created_at": "1726000000000",
               "runtime_status": "cold"
             },
-            "access_token": "tenant-access-token-cold"
+            "access_token": "tenant-access-token-cold",
+            "expires_at_ms": "1726086400000"
           },
           "json": {
             "tenant": {
@@ -3988,11 +4183,12 @@
               "created_at": "0x191dd9dec00",
               "runtime_status": "cold"
             },
-            "access_token": "tenant-access-token-cold"
+            "access_token": "tenant-access-token-cold",
+            "expires_at_ms": "0x191e2c44800"
           }
         },
         {
-          "name": "active tenant with a ckb and a udt channel",
+          "name": "active tenant with a ckb and a udt channel, its token expiring at the largest timestamp",
           "values": {
             "tenant": {
               "tenant_id": "dce4e62aaaca7309671a17463fc7972b3ac4f1a0532c1eae094346b432553c81",
@@ -4017,7 +4213,8 @@
               "created_at": "1726000000000",
               "runtime_status": "active"
             },
-            "access_token": "tenant-access-token-active"
+            "access_token": "tenant-access-token-active",
+            "expires_at_ms": "18446744073709551615"
           },
           "json": {
             "tenant": {
@@ -4043,7 +4240,45 @@
               "created_at": "0x191dd9dec00",
               "runtime_status": "active"
             },
-            "access_token": "tenant-access-token-active"
+            "access_token": "tenant-access-token-active",
+            "expires_at_ms": "0xffffffffffffffff"
+          }
+        }
+      ]
+    },
+    "lsp_revoke_tenant_tokens": {
+      "params": [
+        {
+          "name": "tenant id",
+          "values": {
+            "tenant_id": "dce4e62aaaca7309671a17463fc7972b3ac4f1a0532c1eae094346b432553c81"
+          },
+          "json": {
+            "tenant_id": "dce4e62aaaca7309671a17463fc7972b3ac4f1a0532c1eae094346b432553c81"
+          }
+        }
+      ],
+      "results": [
+        {
+          "name": "first revocation",
+          "values": {
+            "tenant_id": "dce4e62aaaca7309671a17463fc7972b3ac4f1a0532c1eae094346b432553c81",
+            "token_epoch": "1"
+          },
+          "json": {
+            "tenant_id": "dce4e62aaaca7309671a17463fc7972b3ac4f1a0532c1eae094346b432553c81",
+            "token_epoch": "0x1"
+          }
+        },
+        {
+          "name": "the largest epoch",
+          "values": {
+            "tenant_id": "dce4e62aaaca7309671a17463fc7972b3ac4f1a0532c1eae094346b432553c81",
+            "token_epoch": "18446744073709551615"
+          },
+          "json": {
+            "tenant_id": "dce4e62aaaca7309671a17463fc7972b3ac4f1a0532c1eae094346b432553c81",
+            "token_epoch": "0xffffffffffffffff"
           }
         }
       ]

@@ -1,5 +1,13 @@
 import type { FetchInit, FetchResponseLike, IFetchLike, RegisterTenantParams } from "../../../src/rpc";
-import { FiberRpcClient, RPC_UNAUTHORIZED_CODE, assertRpcToken, RpcError, RpcResponseError, RpcTransportError } from "../../../src/rpc";
+import {
+    FiberRpcClient,
+    RPC_UNAUTHORIZED_CODE,
+    assertRpcToken,
+    RpcError,
+    RpcResponseError,
+    RpcTransportError,
+    RpcUnauthorizedError,
+} from "../../../src/rpc";
 import type { WireField } from "../../../src/wire";
 import { WireError, decodeHexBytes, readObject } from "../../../src/wire";
 import { FetchMock } from "../../mocks/rpc";
@@ -302,13 +310,34 @@ describe("FiberRpcClient", () => {
             expect(decode).not.toHaveBeenCalled();
         });
 
-        it("leaves an auth refusal to be told by its code alone", async () => {
-            const mock = new FetchMock().answer(
-                ok('{"jsonrpc":"2.0","id":1,"error":{"code":-32999,"message":"Unauthorized: Biscuit authorization timed out"}}'),
-            );
-            const error = await rejection(clientOf(mock, TOKEN).call("list_channels", {}, passThrough));
-            expect((error as RpcError).code).toBe(RPC_UNAUTHORIZED_CODE);
-        });
+        it.each(["Unauthorized", "Unauthorized: Biscuit authorization timed out", "token expired", ""])(
+            "throws an auth refusal, told by its code alone, as an RpcUnauthorizedError whatever its message: %p",
+            async (message) => {
+                const mock = new FetchMock().answer(ok(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32999, message } })));
+                const error = await rejection(clientOf(mock, TOKEN).call("list_channels", {}, passThrough));
+                expect(error).toBeInstanceOf(RpcUnauthorizedError);
+                expect(error).toBeInstanceOf(RpcError);
+                expect(error).toMatchObject({
+                    name: "RpcUnauthorizedError",
+                    method: "list_channels",
+                    code: RPC_UNAUTHORIZED_CODE,
+                    message,
+                });
+            },
+        );
+
+        it.each([-32000, -32998, -33000, -32601])(
+            "throws the code %p, which is not the auth refusal, as a plain RpcError",
+            async (code) => {
+                const mock = new FetchMock().answer(
+                    ok(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code, message: "Unauthorized" } })),
+                );
+                const error = await rejection(clientOf(mock, TOKEN).call("list_channels", {}, passThrough));
+                expect(error).toBeInstanceOf(RpcError);
+                expect(error).not.toBeInstanceOf(RpcUnauthorizedError);
+                expect(error).toMatchObject({ name: "RpcError", code });
+            },
+        );
     });
 
     describe("an answer the client cannot read", () => {
@@ -596,10 +625,54 @@ describe("FiberRpcClient", () => {
             expect(error).toMatchObject({ method: "lsp_get_status", path: "response.result.public_node_id" });
         });
 
-        it("surfaces a refused token as an RpcError with the auth code", async () => {
+        it("surfaces a refused token as an RpcUnauthorizedError with the auth code", async () => {
             const error = await rejection(clientOf(refusing(RPC_UNAUTHORIZED_CODE, "Unauthorized"), TOKEN).getLspStatus());
-            expect(error).toBeInstanceOf(RpcError);
+            expect(error).toBeInstanceOf(RpcUnauthorizedError);
             expect(error).toMatchObject({ method: "lsp_get_status", code: RPC_UNAUTHORIZED_CODE, message: "Unauthorized" });
+        });
+    });
+
+    describe("the tenant token revocation", () => {
+        const TENANT_ID = "4d".repeat(32);
+
+        it("revokes a tenant's tokens with the operator's token, reading the new epoch", async () => {
+            const mock = answering({ tenant_id: TENANT_ID, token_epoch: "0x3" });
+            await expect(clientOf(mock, TOKEN).revokeTenantTokens({ tenantId: TENANT_ID })).resolves.toEqual({
+                tenantId: TENANT_ID,
+                tokenEpoch: 3n,
+            });
+            expect(sent(mock)).toEqual({ jsonrpc: "2.0", id: 1, method: "lsp_revoke_tenant_tokens", params: [{ tenant_id: TENANT_ID }] });
+            expect(mock.last.init.headers).toEqual({ "content-type": "application/json", authorization: `Bearer ${TOKEN}` });
+        });
+
+        it("refuses a tenant id it cannot write before sending anything", async () => {
+            const mock = new FetchMock();
+            await expect(clientOf(mock, TOKEN).revokeTenantTokens({ tenantId: `0x${TENANT_ID}` })).rejects.toThrow(TypeError);
+            expect(mock.requests).toHaveLength(0);
+        });
+
+        it("names the field of a result it cannot read", async () => {
+            const error = await rejection(
+                clientOf(answering({ tenant_id: TENANT_ID, token_epoch: 3 }), TOKEN).revokeTenantTokens({ tenantId: TENANT_ID }),
+            );
+            expect(error).toBeInstanceOf(RpcResponseError);
+            expect(error).toMatchObject({ method: "lsp_revoke_tenant_tokens", path: "response.result.token_epoch" });
+        });
+
+        it("surfaces a token without the right to revoke as an RpcUnauthorizedError", async () => {
+            const error = await rejection(
+                clientOf(refusing(RPC_UNAUTHORIZED_CODE, "Unauthorized"), TOKEN).revokeTenantTokens({ tenantId: TENANT_ID }),
+            );
+            expect(error).toBeInstanceOf(RpcUnauthorizedError);
+            expect(error).toMatchObject({ method: "lsp_revoke_tenant_tokens", code: RPC_UNAUTHORIZED_CODE });
+        });
+
+        it("surfaces the node's refusal of an unknown tenant as a plain RpcError", async () => {
+            const error = await rejection(
+                clientOf(refusing(-32000, "tenant not found"), TOKEN).revokeTenantTokens({ tenantId: TENANT_ID }),
+            );
+            expect(error).not.toBeInstanceOf(RpcUnauthorizedError);
+            expect(error).toMatchObject({ method: "lsp_revoke_tenant_tokens", code: -32000, message: "tenant not found" });
         });
     });
 

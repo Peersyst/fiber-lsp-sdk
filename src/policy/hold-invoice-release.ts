@@ -1,5 +1,4 @@
 import { MILLISECONDS_PER_SECOND, UINT64_MAX, assertUnsignedBigInt } from "../common";
-import { POLICY_VIEWS } from "./policy.constants";
 import { HoldInvoiceError } from "./policy.error";
 import type {
     ChannelPins,
@@ -19,7 +18,7 @@ import { boundPaymentHashOf, isTlcOfPaymentRecord } from "./utils";
  */
 export function listHoldInvoiceTlcs(snapshot: Pick<PolicyViewSnapshot, "tlcs">, invoice: HoldInvoicePolicyRecord): PolicyViewTlc[] {
     const key = boundPaymentHashOf(invoice.paymentHash);
-    // Received only: no intent can take this hash. A twin under the full-hash layout is not the invoice's.
+    // Received only: no intent can take this hash. A twin shares the key alone, and is not the invoice's.
     return snapshot.tlcs.filter((tlc) => tlc.boundPaymentHash === key && isTlcOfPaymentRecord(tlc, invoice));
 }
 
@@ -36,9 +35,11 @@ export function judgeHoldInvoiceRelease(
 ): void {
     const { paymentHash } = invoice;
     const held: HeldChannel[] = [];
-    for (const [index, { pins, views }] of channels) {
-        const listed = { remote: listHoldInvoiceTlcs(views.remote, invoice), local: listHoldInvoiceTlcs(views.local, invoice) };
-        const tlcs = POLICY_VIEWS.flatMap((view) => listed[view]);
+    for (const [index, channel] of channels) {
+        // The peer may broadcast any commitment it holds the device's signature of until it revokes it, like fiber's.
+        const commitments = [channel.views.remote, channel.views.local, ...unrevokedPreviousRemote(channel)];
+        const listed = commitments.map((commitment) => listHoldInvoiceTlcs(commitment, invoice));
+        const tlcs = listed.flat();
         // The preimage does not open a TLC under another algorithm.
         if (tlcs.some((tlc) => tlc.hashAlgorithm !== invoice.hashAlgorithm)) {
             throw new HoldInvoiceError(
@@ -47,22 +48,22 @@ export function judgeHoldInvoiceRelease(
             );
         }
         // An offered TLC failing beside a released held one could pass for both being paid.
-        if (tlcs.length > 0 && POLICY_VIEWS.some((view) => views[view].tlcs.some((tlc) => tlc.direction === "offered"))) {
+        if (tlcs.length > 0 && commitments.some((commitment) => commitment.tlcs.some((tlc) => tlc.direction === "offered"))) {
             throw new HoldInvoiceError(
                 "offered_in_flight",
                 `channel index ${index} lists an offered TLC, so the preimage of ${paymentHash} is not released yet`,
             );
         }
-        const [remote, local] = [sumAmounts(listed.remote), sumAmounts(listed.local)];
-        held.push({ index, pins, tlcs, amount: remote < local ? remote : local });
+        const amount = listed.map(sumAmounts).reduce((least, sum) => (sum < least ? sum : least));
+        held.push({ index, pins: channel.pins, tlcs, amount });
     }
 
-    // The node may broadcast either view of each channel, so each channel counts at the view holding less.
+    // Each channel counts at the commitment holding least.
     const amount = held.reduce((sum, channel) => sum + channel.amount, 0n);
     if (amount < BigInt(invoice.amountShannons)) {
         throw new HoldInvoiceError(
             "not_held",
-            `the channels hold ${amount} shannons under ${paymentHash}, each at its view holding less, short of the invoice's ${invoice.amountShannons}`,
+            `the channels hold ${amount} shannons under ${paymentHash}, each at its commitment holding least, short of the invoice's ${invoice.amountShannons}`,
         );
     }
 
@@ -85,10 +86,21 @@ export function judgeHoldInvoiceRelease(
 type HeldChannel = {
     index: number;
     pins: Pick<ChannelPins, "commitmentDelayEpoch">;
-    // Both views'.
+    // Every commitment's.
     tlcs: PolicyViewTlc[];
     amount: bigint;
 };
+
+/**
+ * Lists the remote commitment before the last one when the device holds no complete revocation of it.
+ * @param channel The channel.
+ * @returns It, as a list of none or one.
+ */
+function unrevokedPreviousRemote(channel: HoldInvoiceReleaseChannel): Pick<PolicyViewSnapshot, "tlcs">[] {
+    const previous = channel.previousRemoteCommitment;
+    if (previous === undefined) return [];
+    return channel.revocations.some(({ version }) => version === previous.commitmentNumber) ? [] : [previous];
+}
 
 /**
  * Computes the margin a channel's held TLCs must clear, from the delay the channel pinned.

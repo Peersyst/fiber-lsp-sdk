@@ -1,4 +1,3 @@
-import type { PolicyEngineOptions } from "../../../src/policy";
 import { CHANNEL_ALIAS_KEY_PREFIX, CHANNEL_RECORD_KEY_PREFIX } from "../../../src/policy";
 import type { ChannelSigningTransition } from "../../../src/protocol";
 import { FiberRpcClient, RpcError, RpcResponseError, RpcTransportError } from "../../../src/rpc";
@@ -6,20 +5,16 @@ import type { SdkEvent } from "../../../src/sdk";
 import { ActivityTracker, SdkError, buildChannelSigningStep } from "../../../src/sdk";
 import type { DispatchOutcome, SignerDispatch, SignerRefusal } from "../../../src/signer";
 import { ScriptedNode } from "../../mocks/rpc";
-import { asRecord } from "../../utils/json-shape";
 import { resignPeerHalf } from "../../utils/peer-musig";
 import { signingStatusCall } from "../../utils/rpc-answers";
 import type { SigningChannel } from "../../utils/signing-channel";
 import {
     SIGNING_DEADLINE_MS,
     openSigningChannel,
-    secondSessionStatus,
     signatureSubmissionCall,
     signedEventOf,
-    signingDeviceKeys,
     signingPeerKeys,
     signingRequestIdOf,
-    stageSecondSession,
     withSigningDeadline,
 } from "../../utils/signing-channel";
 import type { SigningCaseVector } from "../../utils/signing-vectors";
@@ -58,12 +53,8 @@ type Harness = {
     rebuiltStep: () => (run: { abandoned: boolean }) => Promise<void>;
 };
 
-async function harness(
-    transition: ChannelSigningTransition,
-    options: PolicyEngineOptions = {},
-    onEmit: (event: SdkEvent) => void = () => undefined,
-): Promise<Harness> {
-    const channel = await openSigningChannel(vectors, caseOf(transition), options);
+async function harness(transition: ChannelSigningTransition, onEmit: (event: SdkEvent) => void = () => undefined): Promise<Harness> {
+    const channel = await openSigningChannel(vectors, caseOf(transition));
     await channel.store.claimChannelAlias(OTHER_ID, OTHER_INDEX);
     const activity = new ActivityTracker(channel.store);
     await activity.watch("channel", CHANNEL_ID);
@@ -422,7 +413,7 @@ describe("buildChannelSigningStep", () => {
         it("counts as told when the host's listener stops the poll on hearing it", async () => {
             const kase = caseOf("SignChannelAnnouncement");
             const run = live();
-            const h = await harness("SignChannelAnnouncement", {}, () => (run.abandoned = true));
+            const h = await harness("SignChannelAnnouncement", () => (run.abandoned = true));
             h.node.result(statusResult(kase.result.status)).result(statusResult(kase.result.status));
             await h.step(run);
             await h.step(live());
@@ -431,7 +422,7 @@ describe("buildChannelSigningStep", () => {
 
         it("counts as told when the host's listener throws on hearing it", async () => {
             const kase = caseOf("SignChannelAnnouncement");
-            const h = await harness("SignChannelAnnouncement", {}, () => {
+            const h = await harness("SignChannelAnnouncement", () => {
                 throw new Error("listener broke");
             });
             h.node.result(statusResult(kase.result.status)).result(statusResult(kase.result.status));
@@ -441,70 +432,29 @@ describe("buildChannelSigningStep", () => {
         });
     });
 
-    describe("a second session on a served slot", () => {
-        const keys = signingDeviceKeys(vectors);
-        const peerFundingKey = signingPeerKeys(vectors).fundingKey;
-
-        async function servedChannel(nonceReuse: "refuse" | "allow"): Promise<Harness> {
-            const h = await harness("SendCommitmentSigned", { nonceReuse });
-            await stageSecondSession(vectors, h.channel);
+    describe("a nonce that already signed another content", () => {
+        // The peer's half signed again under another nonce of its own: the aggregate, and so the content, is another.
+        it("refuses the request, submitting nothing", async () => {
+            const h = await harness("SendCommitmentSigned");
             const first = caseOf("SendCommitmentSigned");
             h.node.result(statusResult(first.result.status)).result(APPLIED);
             await h.step(live());
-            return h;
-        }
-
-        it("emits the second session signed under allow as a warning, after submitting it", async () => {
-            const h = await servedChannel("allow");
-            const second = secondSessionStatus(vectors);
-            h.node.result(statusResult(second.value)).result(APPLIED);
+            const rebound = resignPeerHalf(signingStatusField(first), signingPeerKeys(vectors).fundingKey, 0x72);
+            h.node.result(statusResult(rebound.value));
             await h.step(live());
-            const sent = h.node.calls().at(-1);
-            expect(sent?.method).toBe("submit_channel_signature");
-            expect(asRecord(sent?.params, "params").request_id).toBe(signingRequestIdOf(caseOf("CompleteReceivedCommitment")));
+            expect(h.node.calls().slice(-1)).toEqual([signingStatusCall(CHANNEL_ID)]);
             expect(h.events).toStrictEqual([
-                withSigningDeadline(signedEventOf(vectors, caseOf("SendCommitmentSigned"))),
-                withSigningDeadline(signedEventOf(vectors, caseOf("CompleteReceivedCommitment"), "warning")),
-            ]);
-        });
-
-        it("refuses a third session under allow, submitting nothing", async () => {
-            const h = await servedChannel("allow");
-            h.node.result(statusResult(secondSessionStatus(vectors).value)).result(APPLIED);
-            await h.step(live());
-            const first = caseOf("SendCommitmentSigned");
-            const third = resignPeerHalf(signingStatusField(first), keys, peerFundingKey, 0x72);
-            h.node.result(statusResult(third.value));
-            await h.step(live());
-            expect(h.node.calls().slice(-1)).toEqual([signingStatusCall(CHANNEL_ID)]);
-            expect(h.events.at(-1)).toStrictEqual({
-                type: "SIGNING",
-                channelId: CHANNEL_ID,
-                requestId: signingRequestIdOf(first),
-                transition: "SendCommitmentSigned",
-                deadlineMs: SIGNING_DEADLINE_MS,
-                outcome: "refused",
-                error: {
-                    code: "policy_refusal",
-                    message: "slot COMMITMENT:4 has already served two signing sessions, the most one nonce can",
+                withSigningDeadline(signedEventOf(vectors, first)),
+                {
+                    type: "SIGNING",
+                    channelId: CHANNEL_ID,
+                    requestId: signingRequestIdOf(first),
+                    transition: "SendCommitmentSigned",
+                    deadlineMs: SIGNING_DEADLINE_MS,
+                    outcome: "refused",
+                    error: { code: "policy_refusal", message: `the nonce ${first.expected.public_nonce} already signs another content` },
                 },
-            });
-        });
-
-        it("refuses the second session by default", async () => {
-            const h = await servedChannel("refuse");
-            h.node.result(statusResult(secondSessionStatus(vectors).value));
-            await h.step(live());
-            expect(h.node.calls().slice(-1)).toEqual([signingStatusCall(CHANNEL_ID)]);
-            expect(h.events.at(-1)).toStrictEqual({
-                type: "SIGNING",
-                channelId: CHANNEL_ID,
-                requestId: signingRequestIdOf(caseOf("CompleteReceivedCommitment")),
-                transition: "CompleteReceivedCommitment",
-                deadlineMs: SIGNING_DEADLINE_MS,
-                outcome: "refused",
-                error: { code: "policy_refusal", message: "slot COMMITMENT:4 has already served a different signing session" },
-            });
+            ]);
         });
     });
 
@@ -540,32 +490,6 @@ describe("buildChannelSigningStep", () => {
         it("carries a deadline past the largest safe integer as the nearest number", async () => {
             const [event] = await signedOnce("SendRevokeAndAck", 18_446_744_073_709_551_615n);
             expect(event).toHaveProperty("deadlineMs", 18_446_744_073_709_552_000);
-        });
-
-        describe("a warned second session", () => {
-            async function warned(deadlineMs: bigint | null): Promise<SdkEvent | undefined> {
-                const h = await harness("SendCommitmentSigned", { nonceReuse: "allow" });
-                await stageSecondSession(vectors, h.channel);
-                h.node.result(statusResult(caseOf("SendCommitmentSigned").result.status)).result(APPLIED);
-                await h.step(live());
-                deadlineOverridden(h.channel.dispatch, deadlineMs);
-                h.node.result(statusResult(secondSessionStatus(vectors).value)).result(APPLIED);
-                await h.step(live());
-                return h.events.at(-1);
-            }
-
-            it("carries the deadline", async () => {
-                expect(await warned(1_760_570_400_000n)).toStrictEqual({
-                    ...signedEventOf(vectors, caseOf("CompleteReceivedCommitment"), "warning"),
-                    deadlineMs: 1_760_570_400_000,
-                });
-            });
-
-            it("leaves the field out without one", async () => {
-                const event = await warned(null);
-                expect(event).toStrictEqual(signedEventOf(vectors, caseOf("CompleteReceivedCommitment"), "warning"));
-                expect(event).not.toHaveProperty("deadlineMs");
-            });
         });
 
         describe("a refusal", () => {
@@ -832,24 +756,12 @@ describe("buildChannelSigningStep", () => {
         it("asks for one once the node took the signature and the event went out", async () => {
             const kase = caseOf("SendRevokeAndAck");
             const seenAtEvent: number[] = [];
-            const h: Harness = await harness("SendRevokeAndAck", {}, () => seenAtEvent.push(h.pollNow.mock.calls.length));
+            const h: Harness = await harness("SendRevokeAndAck", () => seenAtEvent.push(h.pollNow.mock.calls.length));
             h.node.onCall("submit_channel_signature", () => expect(h.pollNow).not.toHaveBeenCalled());
             h.node.result(statusResult(kase.result.status)).result(APPLIED);
             await h.step(live());
             expect(seenAtEvent).toEqual([0]);
             expect(h.pollNow).toHaveBeenCalledTimes(1);
-        });
-
-        it("asks for one on a warned second session", async () => {
-            const h = await harness("SendCommitmentSigned", { nonceReuse: "allow" });
-            await stageSecondSession(vectors, h.channel);
-            h.node.result(statusResult(caseOf("SendCommitmentSigned").result.status)).result(APPLIED);
-            await h.step(live());
-            expect(h.pollNow).toHaveBeenCalledTimes(1);
-            h.node.result(statusResult(secondSessionStatus(vectors).value)).result(APPLIED);
-            await h.step(live());
-            expect(h.events[1]).toMatchObject({ type: "SIGNING", outcome: "warning" });
-            expect(h.pollNow).toHaveBeenCalledTimes(2);
         });
 
         it("asks for none when the same request is served again, leaving it to the interval", async () => {
@@ -933,7 +845,7 @@ describe("buildChannelSigningStep", () => {
 
     it("keeps answering when the emitter throws", async () => {
         const kase = caseOf("SendCommitmentSigned");
-        const h = await harness("SendCommitmentSigned", {}, () => {
+        const h = await harness("SendCommitmentSigned", () => {
             throw new Error("the host's listener failed");
         });
         await watching(h, [OTHER_ID, CHANNEL_ID]);

@@ -36,7 +36,7 @@ export function encodeSendPaymentParams(params: SendPaymentParams): SendPaymentP
         invoice: params.invoice,
         max_fee_amount: encodeRpcShannons("maxFeeAmountShannons", params.maxFeeAmountShannons),
         dry_run: params.dryRun,
-        // Fiber refuses an empty list (`fiber/payment.rs:263-266`).
+        // Fiber refuses an empty list (`fiber/payment.rs:264-267`).
         ...(hops.length === 0 ? {} : { trampoline_hops: hops }),
     };
 }
