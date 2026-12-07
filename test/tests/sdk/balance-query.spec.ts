@@ -1,4 +1,6 @@
-import { SignerStore } from "../../../src/policy";
+import { hexToBytes } from "@noble/hashes/utils.js";
+import type { Script } from "../../../src/common";
+import { PolicyEngine, SignerStore } from "../../../src/policy";
 import { FiberRpcClient, RpcError } from "../../../src/rpc";
 import { getSdkBalance } from "../../../src/sdk";
 import { InMemorySignerStorage } from "../../mocks/policy";
@@ -35,6 +37,21 @@ const READY_CHANNEL = {
     tlc_fee_proportional_millionths: "0x3e8",
     shutdown_transaction_hash: null,
     failure_detail: null,
+};
+
+const INDEX = 1_791_367_200;
+const RECORD_KEY = `fiber-lsp-sdk:channel:${INDEX}`;
+
+const USER_LOCK: Script = {
+    codeHash: hexToBytes("537320e708e05f80a3d3a873b32eda052298e274ad93e7b9d5c2fc0ca201d769"),
+    hashType: "type",
+    args: hexToBytes("8d66477ba3b60a96feb27a3f57fe11f6697be87d"),
+};
+
+const PEER_LOCK: Script = {
+    codeHash: hexToBytes("4d62a160ec2d470f499fb511b77777e0af54af776d9d31ee9ecdc71d7378c2ba"),
+    hashType: "type",
+    args: hexToBytes("8f1e030962418183dc890ef5664b1f2a64b0064c"),
 };
 
 // 1000000000 local, nothing offered.
@@ -135,6 +152,40 @@ describe("getSdkBalance", () => {
         const error = await rejection(getSdkBalance(h.rpc, h.store));
         expect(error).toBeInstanceOf(RpcError);
         expect((error as RpcError).message).toBe("internal error");
+    });
+
+    it("reads each listed channel's alias and no record", async () => {
+        const h = await harness(CHANNEL_ID);
+        h.storage.ops.splice(0);
+        h.node.result({ channels: [READY_CHANNEL, OTHER_CHANNEL] });
+        await getSdkBalance(h.rpc, h.store);
+        expect(h.storage.ops).toEqual([`get fiber-lsp-sdk:alias:${CHANNEL_ID}`, `get fiber-lsp-sdk:alias:${OTHER_ID}`]);
+    });
+
+    it("counts a registered channel whose record the store would refuse, never reading it", async () => {
+        const h = await harness(CHANNEL_ID);
+        h.storage.map.set("fiber-lsp-sdk:channel:0", JSON.stringify({ version: 1 }));
+        h.node.result({ channels: [READY_CHANNEL] });
+        await expect(getSdkBalance(h.rpc, h.store)).resolves.toBe("4900000000");
+    });
+
+    it("counts a registered channel whose pinned peer's close script is not a script, never decoding it", async () => {
+        const h = await harness();
+        const policy = new PolicyEngine(h.store);
+        await policy.registerChannel(CHANNEL_ID, INDEX, "72000000000", USER_LOCK);
+        await policy.pinChannelTerms(CHANNEL_ID, {
+            commitmentFeeRate: 1000n,
+            remoteReservedCkbShannons: "10000000000",
+            liquidCapacityShannons: "80500000000",
+            remoteCloseScript: PEER_LOCK,
+            remoteFundingPubkey: hexToBytes("026372d1f1bf5f44d3bf185fe8f69502f36c9a01760029db0a15f6c7dedb4f5638"),
+            remoteTlcBasePubkey: hexToBytes("032559e1b167552782cab5be4294260d51edfc36aef4ca7cc165b3b21b15e98e21"),
+            commitmentDelayEpoch: 0x10000000001n,
+        });
+        const record = JSON.parse(h.storage.map.get(RECORD_KEY) ?? "null") as { pins: Record<string, unknown> };
+        h.storage.map.set(RECORD_KEY, JSON.stringify({ ...record, pins: { ...record.pins, remoteCloseScript: "00" } }));
+        h.node.result({ channels: [READY_CHANNEL] });
+        await expect(getSdkBalance(h.rpc, h.store)).resolves.toBe("4900000000");
     });
 
     it("rejects with the store's error when a registration cannot be read", async () => {

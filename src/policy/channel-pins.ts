@@ -1,7 +1,7 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { OutPoint, Script } from "../common";
 import { moleculeScript } from "../common";
-import { COMMITMENT_LOCK_LAYOUTS } from "../digest";
+import { findCommitmentLockLayout } from "../digest";
 import type {
     ChannelPinConflict,
     ChannelPins,
@@ -154,8 +154,8 @@ function plainConflict(pins: ChannelPins, field: PlainChannelPin, stated: string
  * @returns The conflict, or `null` when the statement matches.
  */
 function reserveConflict(pins: ChannelPins, declared: string | undefined, stated: string | null): ChannelPinConflict | null {
-    const layout = COMMITMENT_LOCK_LAYOUTS.find((candidate) => candidate === declared);
-    if (layout === undefined) throw new TypeError("a reserve is stated without the lock layout that sizes it");
+    const layout = findCommitmentLockLayout(declared);
+    if (layout === null) throw new TypeError("a reserve is stated without the lock layout that sizes it");
     const pinned = pins.localReservedCkbShannons[layout];
     return pinned === stated ? null : { field: "localReservedCkbShannons", pinned, stated };
 }

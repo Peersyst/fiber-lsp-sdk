@@ -132,7 +132,7 @@ which polls again.
 | Event                | Payload                                    | When                                                                                 |
 | -------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------ |
 | `CHANNEL_READY`      | `channelId`                                | A channel the device opened is ready; read by the poller's channel step              |
-| `CHANNEL_CLOSED`     | `channelId`                                | A channel the device watched is closed, under any flag, an aborted opening included  |
+| `CHANNEL_CLOSED`     | `channelId`, `closure`                     | A channel the device watched is closed, under any flag, an aborted opening included  |
 | `PAYMENT_SENT`       | `paymentHashHex`, `feeShannons`, `payment` | A payment the device sent succeeded; read by the poller's payment step               |
 | `PAYMENT_FAILED`     | `paymentHashHex`, `reason`, `payment`      | A payment the device sent failed, or never ran; read by the poller's payment step    |
 | `PAYMENT_PENDING`    | `paymentHashHex`, `payment`                | An invoice of the device has a payment held on it; read by the poller's invoice step |
@@ -142,6 +142,10 @@ which polls again.
 | `SIGNING`            | see below                                  | A signing request was answered or refused by the poller's signing step               |
 | `WATCHTOWER_SIGNING` | see below                                  | A watchtower spend was signed or refused by the poller's watchtower step             |
 | `ERROR`              | `error`                                    | A failed poll step, or the failure of one channel, invoice or payment inside a step  |
+
+`closure` is how fiber's flags of the `Closed` state say the channel closed, `SdkChannelClosure`, or `null` when they
+name none or more than one; a flag the SDK does not know is left out of that count. The close's tx is not in the event:
+`getChannelClosing` reads it ([Closing a channel](#closing-a-channel)).
 
 `payment` is the payment's record in the history once the event moved it ([The payment history](#the-payment-history)).
 On `PAYMENT_EXPIRED` and `PAYMENT_CANCELLED` it is `null` unless a payment of the invoice had arrived.
@@ -213,12 +217,17 @@ underneath as its `cause`; a host's programming error, such as an option out of 
 | `opening_rejected`       | The node's answer to an opening is not what the device asked; the message names the field                                                    | None                                 |
 | `opening_conflict`       | The node's answer contradicts the device's record: a registration or a pin the policy refuses                                                | The policy's error                   |
 | `funding_tx_altered`     | The signed funding tx is not the one the opening froze, or the channel pins no funding cell to compare to                                    | The pin's conflict, or none          |
+| `funding_build_failed`   | The node failed to build the opening's funding tx once the LSP accepted it, such as a lock short of the amount or of a change cell           | The node's `RpcError`                |
+| `opening_not_accepted`   | An opening the node never answered is still unaccepted by the LSP once fiber's 30 s run out, such as a funding below its auto-accept floor   | Fiber's interruption, an `RpcError`  |
+| `opening_key_conflict`   | `openChannel` was asked under a key the device holds an opening for, with another amount, lock or cell deps                                  | None                                 |
+| `opening_in_flight`      | A new opening was asked while another key's opening is signed and not settled; `getChannelOpening` of that key settles it                    | None                                 |
 | `invoice_rejected`       | The node's invoice string is not the invoice the device asked for; the message names the field                                               | The decoder's, or none               |
 | `invoice_unpayable`      | An invoice `transfer` was handed is not one the device pays, or its hash is a twin of another payment's                                      | The decoder's, the policy's, or none |
 | `payment_in_flight`      | A payment under the hash is not reported yet: being sent, being read, watched or open                                                        | The policy's, or none                |
 | `payment_charged`        | A payment under the hash was charged a TLC, so it may have been made, and is never sent again                                                | The policy's error                   |
 | `own_invoice`            | The invoice is one of this device's own hold invoices                                                                                        | The policy's error                   |
 | `close_fee_too_high`     | The device's fee on a close, at the host's rate or the pinned commitment fee rate, is more than the 1 CKB the policy lets a close's fee take | None                                 |
+| `channel_not_ready`      | `estimateChannelClose` named a channel the node does not list ready: absent from its open channels, or in another state                      | None                                 |
 | `unknown_invoice`        | `cancelInvoice` named a hash this device recorded no invoice of                                                                              | The policy's error                   |
 | `invoice_released`       | `cancelInvoice` named an invoice whose preimage the device released                                                                          | The policy's error                   |
 | `insufficient_balance`   | The node refused a payment or its estimate for want of the device's outbound liquidity                                                       | The node's `RpcError`                |
@@ -240,14 +249,16 @@ What is not a condition of the device's comes through as its own error, unwrappe
 client's three errors ([rpc.md](./rpc.md)), on an opening, a submission, a listing, an invoice's creation, a payment's
 read and a close; a payment's send and its estimate are the exception, every failure of the call an `SdkError` by what it
 proves ([How the send ends](#how-the-send-ends)), and so are the two refusals of a registration `LspOperatorClient` names
-([the operator's side](#the-operators-side)); the
+([the operator's side](#the-operators-side)) and, on an opening, fiber's answers to a funding tx it failed to build,
+`funding_build_failed`, and its interruption of an opening the LSP did not accept, `opening_not_accepted`, each with the
+node's `RpcError` as cause ([The pending opening](#the-pending-opening)); the
 policy's own refusal of an invoice record it cannot take; the host's own effects, a storage
 that throws or a record or alias it holds that the store refuses to read, wherever one is read, `channelEvidence`
 included; on an opening, whatever the host's signer throws; and on a submission, a signed tx that does not read as a
-transaction, a `TypeError` naming `signedTx`; and on a close, a record without the pins its fee is checked against, a
-`TypeError` naming the pin ([Closing a channel](#closing-a-channel)). An opening the device refuses drops its pending
-opening first, and when that
-drop fails the refusal keeps its code and its cause, its message ending with "the pending opening could not be dropped"
+transaction, a `TypeError` naming `signedTx`; and on a close or its estimate, a record without the pins its fee is
+checked against, or a ready channel without the layout its reserve is read under, a `TypeError` naming the pin
+([Closing a channel](#closing-a-channel)). An opening the device refuses, whose funding tx the node failed to build or
+that the LSP did not accept drops its pending opening first, and when that drop fails the refusal keeps its code and its cause, its message ending with "the pending opening could not be dropped"
 and the drop's own words ([Opening a channel](#opening-a-channel)).
 
 ## Indexes that a wipe cannot reset
@@ -345,9 +356,9 @@ state name or flag accepted ([rpc.md](./rpc.md)), and settles each watched chann
 order, one at a time:
 
 - `ChannelReady`, unless that is the status last announced: `CHANNEL_READY`, then the pending opening that names the
-  channel dropped, then the status recorded.
-- `Closed`, under any flag or none: `CHANNEL_CLOSED`, then the pending opening that names it dropped, then the channel
-  no longer watched.
+  channel settled ready, then the status recorded.
+- `Closed`, under any flag or none: `CHANNEL_CLOSED` with the closure its flags name, then the pending opening that names
+  it settled closed with that closure, unless it was settled already, then the channel no longer watched.
 - Any other state, one a newer fiber adds included: nothing, and the channel stays watched.
 
 Fiber deletes an opening it aborted unfunded and leaves it out of that listing; it shows it, `Closed` with
@@ -523,12 +534,19 @@ the LSP and answers with the funding tx it froze, and `submit_signed_funding_tx`
 ([rpc.md](./rpc.md)). The facade has three methods over them:
 
 - `prepareChannelOpen(amountShannons, userLock, userLockCellDeps?)` asks the node for a channel to the LSP, checks and
-  pins its answer, and returns `SdkChannelOpening`, `{ channelId, unsignedFundingTx, openingContext }`: the node's answer
-  as just read, which the device does not hold, so writing to it changes nothing the device keeps.
+  pins its answer, and returns `SdkChannelOpening`, `{ channelId, fundingTxHash, unsignedFundingTx, openingContext }`:
+  the node's answer as just read, which the device does not hold, so writing to it changes nothing the device keeps.
+  `fundingTxHash` is the frozen tx's hash, `0x` lowercase hex, the one the pinned funding out point holds: CKB's hash
+  covers no witness, so it is also the hash of the tx once signed, and the one fiber lists as the channel's out point
+  (`get_funding_transaction_outpoint`, `fiber/channel.rs:8535-8540`, `rpc/channel.rs:528`).
 - `submitFundingTx(channelId, signedTx)` hands the node the funding tx the host signed, once it is the one the opening
   froze. It settles once the node took the tx; `CHANNEL_READY` tells when the channel is ready.
-- `openChannel(amountShannons, userLock, signFundingInputs, userLockCellDeps?)` is the two joined, the host's signer in
-  between, and returns the channel id once the node took the signed tx.
+- `openChannel(openingKey, amountShannons, userLock, signFundingInputs, userLockCellDeps?)` is the two joined, the host's
+  signer in between, under a key of the host's, and returns `SdkOpenedChannel`, `{ channelId, fundingTxHash, fundingTx }`,
+  the signed tx a copy, once the node took it. The same key resumes the opening or hands back its result
+  ([The opening under a key](#the-opening-under-a-key)), and `getChannelOpening(openingKey)` tells how it ends.
+- `redeliverChannelOpening(openingKey)` submits again the signed tx kept under the key, never signing and never starting an
+  opening, and returns the same result, or `null` when the key holds no signed opening.
 
 The first two serve a host that signs outside the call (a hardware wallet, a backend, a user who confirms later).
 `amountShannons` is what the user pays in, in decimal shannons, the device's reserve included, as fiber's `local_amount`
@@ -613,21 +631,77 @@ its funding abort, 300 s on. The SDK opens one channel at a time, its own limit,
 opening whose answer never reached the device is recovered only by sending the same request again, which takes the same
 index. So the device records the opening, under `fiber-lsp-sdk:opening`, before it asks ([persistence.md](./persistence.md)):
 
-- **Fresh.** With no pending opening asked with the same amount, lock and cell deps, a fresh index is allocated and the
-  opening written under it with no channel yet, replacing any other; fiber still holds that other one, a signer of its
-  own, until its funding abort.
-- **Resumed.** A pending opening asked with the same three, the cell deps compared in order, is resumed under its index,
+- **Fresh.** With no pending opening to resume, a fresh index is allocated and the opening written under it with no
+  channel yet, replacing any other; fiber still holds that other one, a signer of its own, until its funding abort.
+- **Resumed.** `openChannel` resumes the opening under its key; `prepareChannelOpen` a keyless one asked with the same
+  amount, lock and cell deps, the cell deps compared in order, that the node has not settled. Either is resumed under its index,
   and the request sent again is identical, since the material is a function of the index. When it already names a
   channel, the node is first asked `only_pending`: a channel it shows `Closed` was aborted, so the opening is dropped and
   a fresh one starts; any other answer resumes it, and a listing that fails passes through and keeps it.
-- **Named** right after the check passes and before the registration, so an opening that fails past that point carries
-  the id that lets the next same call find it aborted.
-- **Dropped** when the device refuses the answer, `opening_rejected` or `opening_conflict`, by its index, so an opening
-  another call wrote meanwhile survives; and by the channel step, by its id, once the channel is ready or closed.
-- **Kept** on every failure of the request itself. Fiber answers an open interrupted after 30 seconds with "tenant opening
-  interrupted; retry the same request" (`rpc/channel.rs:317-342`) and a stopped one with "tenant channel opening
-  stopped" (`network.rs:8556-8560`), both keeping the opening on its side; neither can be told from a lost answer or any
-  other error, and a final refusal retried only meets the refusal again.
+- **Named** right after the check passes and before the registration, with the channel id and the frozen tx's hash, so
+  an opening that fails past that point carries the id that lets the next same call find it aborted.
+- **Signed**, through `openChannel` alone: the tx the host signed is kept before it is submitted.
+- **Settled** by the channel step, by its id, once the channel is ready or closed: the first outcome is kept, so a
+  channel ready that later closes stays ready. A settled opening is never resumed; another opening replaces it.
+- **Dropped** when the device refuses the answer, `opening_rejected` or `opening_conflict`, when the node failed to build
+  its funding tx, `funding_build_failed`, or when the LSP did not accept it, `opening_not_accepted` (both below), by its
+  index, so an opening another call wrote meanwhile survives.
+- **Kept** on every other failure of the request itself. Fiber answers an open interrupted after 30 seconds with "tenant
+  opening interrupted; retry the same request" (`rpc/channel.rs:325-338`) and a stopped one with "tenant channel opening
+  stopped" (`network.rs:8556-8560`), both keeping the opening on its side; past the lookup below, neither can be told
+  from a lost answer or any other error, and a final refusal retried only meets the refusal again.
+
+**A funding tx the node failed to build.** Fiber builds the tenant's funding tx once, when the LSP accepts the channel
+(`ChannelAcceptedForExternalFunding`, `fiber/network.rs:2766-2935`), from the user's lock alone at that tip: a lock
+short of the amount, or whose change would not fill a cell, fails CKB's balancer, as can the chain actor. Its five
+answers to the waiting call, each `-32000`, are `SDK_FUNDING_BUILD_FAILED_ERRORS`: the prefix
+`Failed to build unsigned funding tx:` followed by the builder's error or by `empty result` (`:2892-2909`), the
+prefixes `Failed to start external funding tx collaboration:` and `Channel recv error:` followed by theirs (`:2876`,
+`:2918-2921`), and the whole `Timeout waiting for unsigned funding tx` (`:2929-2932`), matched by the code and that
+literal prefix or whole message, the builder's own words left free. Fiber consumed the opening's reply port and never
+builds again, so the signer's channel stays `NegotiatingFunding` with both inits sent, listed by `list_channels`, and an
+identical request finds the opening unbuilt and waits on it (`:3810-3853`, `:3907-3915`) until the RPC's 30 s run out,
+again and again until the external funding timeout aborts the channel. A tenant cannot end it sooner:
+`abandon_channel` is the operator's alone (`rpc/tenant.rs:91-92`, its reason at `:129-134`), and `shutdown_channel`
+refuses a channel still negotiating, forced or not (`fiber/channel.rs:2760-2786`, `:2813-2834`). So the device drops the
+opening: `funding_build_failed`, the node's `RpcError` as cause, and the next call, the same one included, opens under a
+fresh index, a fresh signer fiber negotiates at once beside the dead one. When the balancer refused, no tx exists, so
+none of the user's cells is held for it: the inputs are kept out of later builds only once one balances
+(`ckb/funding/funding_tx.rs:756-759`).
+
+The dead channel stays listed until fiber aborts it, `external_funding_timeout_seconds` on, and then deletes it:
+`listChannels` shows it `opening` with `hasRecord: false`, as any channel the device never registered, since the device
+cannot name it (its id is fiber's of the device's TLC key and the LSP's, which only an answer states). Such a channel
+never holds the host's funds while its store lives: the device registers an opening before it hands out the tx to sign.
+A refused build whose answer reached no one, past the RPC's 30 s, leaves the opening pending: the identical retry waits
+as above until the abort, and the next one after it opens afresh on fiber's side.
+
+**An opening the LSP did not accept.** The LSP accepts a tenant's open at once when its funding past the device's
+reserve, the open's `funding_amount` (`fiber/channel.rs:5121-5125`), reaches its
+`open_channel_auto_accept_min_ckb_funding_amount`, 100 CKB by default (`fiber/network.rs:2231-2239`,
+`fiber/config.rs:36`); below it, it holds the open for an operator to accept and answers nothing (`:2256-2263`). The
+tenant's channel then keeps its temporary id and `NegotiatingFunding(OUR_INIT_SENT)` (`fiber/channel.rs:5159-5161`),
+the call waits until the RPC's 30 s run out, and every identical request waits again, until the external funding
+timeout aborts the channel, when the next one starts the same signer over (`network.rs:3810-3880`). So on fiber's
+interruption (`SDK_OPENING_INTERRUPTED_ERROR`, the prefix `tenant opening interrupted; retry the same request:` and
+`-32000`) of an opening the node never answered, the device asks `only_pending` for the channel under its temporary
+id, `tenantTemporaryChannelId`, fiber's `derive_temp_channel_id_from_tlc_key` of the opening's TLC base key and 33 zero
+bytes (`fiber/channel.rs:5924-5927`, `network.rs:3783-3785`), wanting it `NegotiatingFunding` with exactly the flags
+`OUR_INIT_SENT` and `INIT_SENT` (`SDK_UNACCEPTED_OPENING_STATE`: fiber writes each flag whose bits overlap the state's,
+and `INIT_SENT` is both sides', `fiber-json-types/src/channel.rs:20-27`, `serde_utils.rs:475-483`). Fiber lists that
+state from the channel's record of its opening until the channel's actor has handled a message, and from the state it
+stores at the end of each one after (`rpc/channel.rs:605-621`, `fiber/channel.rs:5297-5298`): the first is the
+`MaintainChannelTlcs` tick, `CHECK_CHANNELS_INTERVAL` after the actor starts, 60 s in a release build and 3 s in a debug
+one (`fiber/channel.rs:5368-5370`, `network.rs:249-254`). An accept moves the channel's state to its final id before
+the network actor moves the open record (`fiber/channel.rs:639-649`, `network.rs:2802`), and in between the record
+alone lists the accepted opening so under the temporary id. So a listing that shows it unaccepted is asked again
+`SDK_OPENING_ACCEPT_RECHECK_MS` later, 2 s on the host's timer, longer than that one message; shown so again, the LSP
+did not accept it: the device drops the opening, `opening_not_accepted` with the interruption as cause, and the next
+call opens under a fresh index. Any other answer to either lookup leaves the opening pending and lets the interruption
+through: an accepted opening goes by its final id or by another state, and a lookup that fails tells nothing. An
+opening already named was answered, so it is never looked up. Until the abort, the unaccepted channel is listed under
+its temporary id among the pending ones and, once its state is stored, in every listing, which `listChannels` shows
+`opening` with no record, its funding past the reserve on the device's side and nothing on the LSP's.
 
 An opening given up for good is not the device's to cancel: fiber aborts one left unfunded once its external funding
 timeout passes (`external_funding_timeout_seconds`, 300 by default), the channel step announces `CHANNEL_CLOSED` for it
@@ -639,14 +713,56 @@ if it was watched, and the next same call opens afresh under a new index.
 | The index's allocation                      | `clock_before_floor`                                              | Untouched                                               |
 | `only_pending`, resuming a named one        | The rpc client's                                                  | Kept                                                    |
 | The opening, its answer unreadable included | The rpc client's                                                  | Kept                                                    |
+| The node's failed build of the funding tx   | `funding_build_failed`                                            | Dropped                                                 |
+| The LSP's silence past fiber's 30 s         | `opening_not_accepted`                                            | Dropped                                                 |
 | The check                                   | `opening_rejected`                                                | Dropped                                                 |
 | A registration or pin the policy refuses    | `opening_conflict`                                                | Dropped                                                 |
 | The storage                                 | Its own                                                           | Kept as last written                                    |
 | The host's signer, in `openChannel`         | Its own                                                           | Kept, named; the channel registered, watched and listed |
-| The submission                              | Below                                                             | Kept, until the channel step sees ready or closed       |
+| The submission                              | Below                                                             | Kept, signed, until the channel step settles it         |
 
 A drop that fails leaves the refusal its code and its cause, its message saying the opening could not be dropped and why;
 the next same call drops the leftover again, or finds it aborted.
+
+### The opening under a key
+
+`openingKey` is the host's name for one opening, a string of 1 to 128 characters the record keeps, such as the id of the
+deposit that asks it. It lets a host that lost a call's outcome, to a restart or a lost answer, ask again without opening
+a second channel. Under the key the device holds:
+
+- **Nothing**, or another key's opening, or a keyless one: a fresh opening under a fresh index, replacing it, unless that
+  opening is signed and not settled: then `opening_in_flight`, nothing written or sent, since replacing it would drop the
+  only record of a funding tx the node may still confirm. `prepareChannelOpen` is refused the same way.
+- **The same key, asked with another amount, lock or cell deps**: `opening_key_conflict`, nothing written or sent.
+- **An opening not yet signed**: resumed as above, the signer asked again.
+- **One signed and not settled**: the kept tx is submitted again, the signer not called, and the result handed back.
+  Fiber's answer to a tx it already took counts as delivered ([The submission](#the-submission)).
+- **One settled after it was signed**: the result handed back with nothing sent, ready or closed alike;
+  `getChannelOpening` tells which.
+- **One settled closed before it was signed**, an opening fiber aborted while the host held its tx: dropped, and a fresh
+  one starts under the same key. One settled ready with no signed tx kept is `opening_conflict`, nothing sent.
+
+The device runs its openings one at a time: two calls under the same key at once make one opening, the second delivering
+the tx the first kept, and calls under different keys wait their turn.
+
+`getChannelOpening(openingKey)` reads `SdkChannelOpeningStatus`, `{ channelId, fundingTxHash, state, closure, signed }`, or
+`null` when the device holds no opening under the key. The state is one of `SDK_CHANNEL_OPENING_STATES`:
+
+| State       | When                                                                                                            |
+| ----------- | --------------------------------------------------------------------------------------------------------------- |
+| `preparing` | The node has not answered yet; `channelId` and `fundingTxHash` are `null`                                       |
+| `signing`   | The node answered and the host has not signed                                                                   |
+| `submitted` | Signed, and the node lists the channel still opening, or stale                                                  |
+| `ready`     | The node lists it ready, or closing, which only a ready channel reaches                                         |
+| `aborted`   | Closed `aborted` or `abandoned`, or signed and listed nowhere twice, how fiber forgets an opening it gave up on |
+| `closed`    | Closed after it was funded and before it was read ready, cooperatively or by force; `closure` says which        |
+
+`signed` says whether the device keeps the host's signed tx, which the node may hold from then on. Until the opening is
+settled it is looked up in the node's listing, with its closed channels and then among the pending ones, as the channel
+step does, and settled there once ready or closed. A signed opening listed nowhere is listed again 2 s later
+(`SDK_OPENING_ABORT_RECHECK_MS`), and settled `aborted` only if that listing shows it nowhere too, so a channel between
+fiber's two listings is never taken for gone; an unsigned one listed nowhere reads `signing`. A settled opening is read
+from the record alone. A failed listing passes through as itself.
 
 ### The host's signer
 
@@ -670,6 +786,19 @@ A signer built on ccc has one conversion that fails silently: `Transaction` spel
 it `depGroup`, and ccc's codec writes any other string as byte 0, a `code` dep, with no error, so a signer that passes the
 SDK's spelling through signs another transaction.
 
+### The device's reserve
+
+`computeSdkChannelReserves(userLock)` is a pure function, needing no instance: the device's reserve on a channel that lock
+would fund, `SdkChannelReserves`, `{ legacy, fullPaymentHash }` in decimal shannons. Each is fiber's `reserved_capacity`
+over the lock (`fiber/channel.rs:5971-6009`): the capacity a cell of that lock occupies, its args counted at no fewer
+than the commitment lock's, 57 bytes under `legacy` and 58 under `fullPaymentHash` (`fiber-types/src/channel.rs:1559-1565`),
+plus the 1 CKB kept for the close's fee; on a lock of 20 bytes of args, 99 and 100 CKB. They are the two values the
+registration pins ([policy.md](./policy.md)), and the node's first commitment picks one, which no answer before it
+states. At this SDK's pin fiber opens every new channel under `fullPaymentHash` (`create_outbound_channel_with_external_funding`
+through `required_new_channel_features`, `fiber/network.rs:7640`, `:7922-7934`), the larger of the two and the one an
+opening is quoted with; the check of the answer still takes either ([The check of the answer](#the-check-of-the-answer)).
+The lock is checked as a script, a `TypeError` naming `userLock`; nothing is read, written or sent.
+
 ### The submission
 
 `submitFundingTx(channelId, signedTx)` checks, in order: the channel id's form, 32 bytes of `0x` lowercase hex, a
@@ -679,8 +808,9 @@ transaction, each a `TypeError` naming `signedTx`, with the hash's own refusal a
 `funding_tx_altered`; and the tx's hash against the pinned out point, through the same `pinFundingCell`, so the frozen
 hash writes nothing and another is `funding_tx_altered`, the pin's conflict naming both cells as its cause. The tx is
 copied in the step it is hashed, so the node receives what was compared. Then `submit_signed_funding_tx`, whose errors
-pass through unwrapped, fiber's "Repeated processing message: Signed funding tx has already been submitted" to a second
-submission included. `openChannel` submits through the same path, over the frozen tx joined to the signer's witnesses.
+pass through unwrapped but one: fiber's whole "Repeated processing message: Signed funding tx has already been submitted",
+under `-32000` (`SDK_FUNDING_RESUBMITTED_ERROR`), settles the call, since the pin held the tx to the one the node already
+took. `openChannel` submits through the same path, over the frozen tx joined to the signer's witnesses.
 
 `submitFundingTx` takes the whole signed tx, where the signer resolves witnesses alone, because the device keeps only the
 tx's hash: after a restart it could not rebuild the tx from a list of witnesses, and the hash is what the tx handed in is
@@ -690,10 +820,10 @@ compared with.
 
 `listChannels()` asks `list_channels` with `include_closed` and returns one `SdkChannelInfo` per channel, in the node's
 order: `channelId`, `state`, the four balances in decimal shannons as the rpc client reads them
-(`localBalanceShannons`, `remoteBalanceShannons`, `offeredTlcBalanceShannons`, `receivedTlcBalanceShannons`), and
-`hasRecord`, whether this device registered the channel, read from its store. A channel without a record is one the node
-holds for the tenant that the device never filed, such as an opening whose answer was lost before it reached the
-device. The state is one of five, `SDK_CHANNEL_STATES`:
+(`localBalanceShannons`, `remoteBalanceShannons`, `offeredTlcBalanceShannons`, `receivedTlcBalanceShannons`),
+`hasRecord`, whether this device registered the channel, read from its store, and five fields each `null` until it is
+known (below). A channel without a record is one the node holds for the tenant that the device never filed, such as an
+opening whose answer was lost before it reached the device. The state is one of five, `SDK_CHANNEL_STATES`:
 
 | State     | Fiber's states                                                                                                      |
 | --------- | ------------------------------------------------------------------------------------------------------------------- |
@@ -708,6 +838,38 @@ the client does not know is refused by its listing ([rpc.md](./rpc.md)) rather t
 not listed, since fiber deleted it: `CHANNEL_CLOSED` is what reported it. The node's errors and the store's pass through
 unwrapped, and nothing is written.
 
+### What the record and the node add
+
+| Field                      | Source                                                                                                                                                                                                             | `null`                                                                                       |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| `localReservedCkbShannons` | The record's reserve under its pinned `lockLayout`: fiber's `reserved_capacity` of the user's lock ([The device's reserve](#the-devices-reserve)), which the opening context states as `local_reserved_ckb_amount` | No record, or no commitment signed yet: the device's first signed commitment pins the layout |
+| `fundingTxHash`            | The record's `fundingOutPoint`, the frozen tx's hash the opening pinned, `0x` hex: fiber's `channel_outpoint` tx hash                                                                                              | No record, or no funding cell pinned                                                         |
+| `remoteCloseScript`        | The record's `remoteCloseScript` term, the opening context's `remote_shutdown_script` (`fiber-json-types/src/channel.rs:271`), decoded afresh on every listing                                                     | No record, or no terms pinned                                                                |
+| `closeTxHash`              | The node's `shutdown_transaction_hash` (`rpc/channel.rs:567`), `0x` hex, set as the close confirms (`fiber/channel.rs:11842`): on a force close, the commitment's                                                  | Until fiber saw a close confirmed                                                            |
+| `closure`                  | The flags of the node's `Closed` state, below                                                                                                                                                                      | Any state but `Closed`, or flags that name no single closure                                 |
+
+The first three are the device's own pins, read from its record only behind a name the store resolves; a name whose
+record is gone, which only a broken store leaves, shows `hasRecord` with the three `null`. The pins are what the device
+checked the opening against, so they never depend on what a later listing says. The last two are the node's, shown with or
+without a record, as `state` is. A pinned peer's script that does not decode is the decoder's `TypeError`, and a record
+the store refuses to read its own error.
+
+The closure is one of four, `SDK_CHANNEL_CLOSURES`:
+
+| Closure       | Fiber's flags                                                                                                                                                             |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cooperative` | `COOPERATIVE`, the close both sides signed (`fiber/channel.rs:11839`)                                                                                                     |
+| `force`       | `UNCOOPERATIVE_LOCAL` or `UNCOOPERATIVE_REMOTE`, either side's commitment on chain, with `WAITING_ONCHAIN_SETTLEMENT` beside it until its outputs settle (`:11826-11836`) |
+| `abandoned`   | `ABANDONED`, an opening abandoned (`:4322`)                                                                                                                               |
+| `aborted`     | `FUNDING_ABORTED`, an opening fiber aborted unfunded (`:1079`, `:4350`)                                                                                                   |
+
+Fiber writes one closure per close, so flags that name none (`WAITING_ONCHAIN_SETTLEMENT` alone, or no flag) or two (a
+pair fiber never writes) show `null` rather than a guess; the map is keyed by every `Closed` flag the rpc client knows,
+so one added there fails to compile until it is mapped. The internal `ONCHAIN_SETTLEMENT_CONFIRMED` never reaches the
+JSON, whose flags are the six (`fiber-json-types/src/channel.rs:78-88`, `serde_utils.rs:475-483`). Fiber deletes an
+abandoned or aborted opening's state as its actor stops (`fiber/network.rs:8577-8589`), so `listChannels` shows those
+two closures only until then, and after it the channel is absent.
+
 ### The balance
 
 `getBalance()` reads the same listing and returns what this device can spend, in decimal shannons: the sum, over the
@@ -715,7 +877,9 @@ unwrapped, and nothing is written.
 whose offered TLCs reach its local balance counting as zero rather than against the others. Only a ready channel can
 send, and only one this device registered can it sign for; fiber keeps an offered TLC inside the local balance until it
 is fulfilled, so it is taken out. The sum is a `bigint` until it is written, so no amount is rounded. It is a pure read:
-nothing is written, watched or emitted, and the listing's errors pass through unwrapped.
+nothing is written, watched or emitted, it reads each listed channel's alias and no record
+(`listSdkChannelRegistrations`), so a record the store would refuse costs it nothing, and the listing's errors and the
+alias's pass through unwrapped.
 
 ## A channel's evidence
 
@@ -1175,9 +1339,11 @@ first; `SdkPaymentListOptions` are `{ limit?, offset? }`, 20 and 0 by default, e
 
 `closeChannel(channelId, options?)` asks the node to close a channel cooperatively. The options, `SdkCloseOptions`, are
 `{ feeRate? }`: the device's own fee rate on the close, a `bigint` of shannons per kilobyte, as `commitmentFeeRate` is
-elsewhere, the channel's commitment fee rate when absent. It settles with nothing once the node took the request; the
-signature the close needs is the signing step's, and `CHANNEL_CLOSED`, from the watch the opening set, tells when the
-channel closed. Every close pays the device's side to the user's lock, the close script the registration pinned.
+elsewhere, the channel's commitment fee rate when absent. It settles with nothing once the node took the request, or
+lists the channel closing or closed after a request that failed; the signature the close needs is the signing step's,
+and `CHANNEL_CLOSED`, from the watch the opening set, tells when the channel closed. Every close pays the device's side
+to the user's lock, the close script the registration pinned. `getChannelClosing(channelId)` reads where it stands
+([Reading the close](#reading-the-close)).
 
 ### The order
 
@@ -1185,7 +1351,8 @@ channel closed. Every close pays the device's side to the user's lock, the close
    `null`, a list, a string or a bigint), and `feeRate`, read once so the rate checked is the one sent, a `bigint` up to
    a u64; a `TypeError` for the first two and a `RangeError` for the rate, a number or a string included, each naming the
    field.
-2. The channel's record, through `readSdkChannelRecord`: `unknown_channel` for one this device never registered.
+2. The channel's record and its index, through `resolveSdkChannelRecord`: `unknown_channel` for one this device never
+   registered.
 3. The fee. Both close scripts are read back from their pins through `common`'s `decodeMoleculeScript`, and the rate is
    the host's or, without one, the pinned `commitmentFeeRate`, which is fiber's own default (`fiber/channel.rs:2838-2844`).
    The device's fee is digest's `calculateShutdownTxFee` over them, fiber's: `floor(rate * size / 1000)`, the size that
@@ -1196,25 +1363,32 @@ channel closed. Every close pays the device's side to the user's lock, the close
    would ask for a signature the device never gives, and a close never times out (below). On testnet over two 20-byte
    locks the close is 528 bytes: 528 shannons at fiber's default of 1000, and 189,393,941 the highest rate let through.
    A rate below the commitment's is let through, 0 included, for fiber to refuse.
-4. `shutdown_channel` with the channel id, `close_script` the device's pinned close script, and `fee_rate` only when the
+4. The clock, read before anything is sent, so a clock `readSdkClock` refuses sends nothing.
+5. `shutdown_channel` with the channel id, `close_script` the device's pinned close script, and `fee_rate` only when the
    host gave one; `force` is never sent (`forceCloseChannel`, below, sends it alone). Fiber's own default script is the same one, the open's; sent, the request names
    the script the policy holds the close to.
-5. A tick at once (`pollNow`), once the node took it, whose signing step signs the close when fiber has it ready.
+6. On a failure of the request, the node's listing with its closed channels: a channel it lists `ShuttingDown` or
+   `Closed` is a close already the node's, so the call goes on; anything else, a failed listing included, lets the
+   request's own failure through.
+7. The close request, under `fiber-lsp-sdk:closing:<index>` ([persistence.md](./persistence.md)): the channel's name
+   and the clock's reading, the first request's kept when the close is asked again.
+8. A tick at once (`pollNow`), whose signing step signs the close when fiber has it ready.
 
 ### How the close ends
 
-| Exit                                                                | Error                                                | A tick    |
-| ------------------------------------------------------------------- | ---------------------------------------------------- | --------- |
-| An argument                                                         | `TypeError` or `RangeError`, by its name             | None      |
-| A channel never registered                                          | `unknown_channel`                                    | None      |
-| A record missing a pin the close needs, or one that does not decode | `TypeError`, naming the pin                          | None      |
-| The fee past 1 CKB                                                  | `close_fee_too_high`                                 | None      |
-| A fee no u64 holds                                                  | digest's `RangeError`, naming `fee`                  | None      |
-| A failed read of the storage                                        | Its own, passed through; nothing sent                | None      |
-| A refusal of the node's                                             | The `RpcError`, unwrapped                            | None      |
-| Fiber's lost actor reply                                            | The `RpcError`, unwrapped                            | None      |
-| A transport failure, or an answer the client cannot read            | `RpcTransportError` or `RpcResponseError`, unwrapped | None      |
-| Success                                                             | None                                                 | Asked for |
+| Exit                                                                    | Error                                    | A tick    |
+| ----------------------------------------------------------------------- | ---------------------------------------- | --------- |
+| An argument                                                             | `TypeError` or `RangeError`, by its name | None      |
+| A channel never registered                                              | `unknown_channel`                        | None      |
+| A record missing a pin the close needs, or one that does not decode     | `TypeError`, naming the pin              | None      |
+| The fee past 1 CKB                                                      | `close_fee_too_high`                     | None      |
+| A fee no u64 holds                                                      | digest's `RangeError`, naming `fee`      | None      |
+| A failed read of the storage                                            | Its own, passed through; nothing sent    | None      |
+| A clock before the epoch or not an integer                              | `RangeError`; nothing sent               | None      |
+| A failure of the request, the channel listed neither closing nor closed | The request's, unwrapped                 | None      |
+| A failure of the request, the channel listed closing or closed          | None                                     | Asked for |
+| A failed write or read of the close request                             | Its own, after the node took the close   | None      |
+| Success                                                                 | None                                     | Asked for |
 
 The pins the close needs are the peer's close script, and the commitment fee rate when the host gives no rate. Only a store
 that failed during the opening leaves a registered channel without them, so their absence is a broken store, as in
@@ -1223,12 +1397,58 @@ decode is the decoder's refusal, named after its pin. A fee no u64 holds takes a
 longer than a lock's; at a u64's whole rate the two 20-byte locks above still make a fee a u64 holds, which is
 `close_fee_too_high`.
 
-The close writes nothing on any exit: it reads the channel's alias and its record, and the channel's watch is the one the
-opening set, kept until the channel step lists the channel `Closed`. A refusal of the node's ran no close. An unknown
-outcome, fiber's lost actor reply ("Messaging failed because channel is closed") included, may have, and the opening's
-watch reports it: the next tick signs the close if fiber built it, and `CHANNEL_CLOSED` follows. A `closeChannel` on a
-channel whose close is confirmed, no longer watched, meets fiber's not found and announces nothing. No failure asks for a
-tick.
+The close writes the request alone, once the node took the close; the channel's watch is the one the opening set, kept
+until the channel step lists the channel `Closed`. A failure of the request tells nothing on its own: fiber's lost actor
+reply ("Messaging failed because channel is closed"), a transport failure, or its refusal of a second shutdown while the
+channel closes ("Trying to send shutdown message while in invalid state ShuttingDown") may come of a close that runs, and
+its not found of a close that is confirmed. So the listing decides: a channel closing or closed settles the call, and the
+next tick signs the close if fiber built it; a channel still ready lets the failure through, with nothing written and no
+tick, as for a pending TLC or a fee rate below the commitment's. A `closeChannel` on a channel whose close is confirmed,
+no longer watched, settles and announces nothing.
+
+### Reading the close
+
+`getChannelClosing(channelId)` reads `SdkChannelClosingStatus`, `{ state, requestedAtMs, closure, closeTxHash,
+localSettledShannons }`, from the node's listing and the close request, whoever started the close:
+
+| State       | When                                                                                          |
+| ----------- | --------------------------------------------------------------------------------------------- |
+| `requested` | The node took the device's request and lists the channel otherwise, or not at all             |
+| `closing`   | The node lists it `ShuttingDown`                                                              |
+| `closed`    | The node lists it `Closed`; `closure` and, once fiber saw it confirmed, `closeTxHash` say how |
+
+`null` means the node lists the channel neither closing nor closed and the device never asked its close.
+`requestedAtMs` is the request's time, `null` for a close the device did not ask, such as the peer's.
+`localSettledShannons` is the device's balance plus its pinned reserve, what its side held before the close's fee, or
+`null` while the reserve is unknown. A channel is matched by the index its name resolves to, so any name the node gave
+it reads the same close, and one this device never registered by the node's name alone. The channel id is checked first,
+and a failed listing or a request it cannot read passes through.
+
+### Estimating the close
+
+`estimateChannelClose(channelId)` returns `SdkChannelCloseEstimate`, `{ feeShannons, returnedShannons }`: what the close
+`closeChannel(channelId)` asks for, with no options, costs the device and pays its lock. It sends nothing, asks no tick and
+writes nothing. In order:
+
+1. The channel's record, through `readSdkChannelRecord`, the id's form first: a `TypeError`, then `unknown_channel`.
+2. The fee, through `checkSdkCloseFee`, the check `closeChannel` runs, at the pinned commitment fee rate, fiber's default:
+   the same pins, the same `TypeError` for one missing, the same `close_fee_too_high` past 1 CKB. It is fiber's own fee on
+   the close the device starts, `check_shutdown_fee_rate`'s and `build_shutdown_tx`'s (`fiber/channel.rs:7730-7784`,
+   `:11355-11362`): `floor(rate * size / 1000)` over the mock close of both scripts.
+3. `list_channels` with no filter, the node's channels not closed, the channel found under the name its record holds:
+   absent, or in any state but `ChannelReady`, the only one fiber closes cooperatively from (`:2813-2834`), it is
+   `channel_not_ready`, naming the state.
+4. The reserve under the pinned layout. A ready channel has it, since the device signed its first commitment, so its
+   absence is a broken store, a `TypeError` naming `lockLayout`; read only after the state, since a channel still opening
+   may not have it yet.
+5. `returnedShannons`: the local balance less the offered TLCs, at least zero, plus the reserve, less the fee. Fiber's
+   close pays the device `to_local_amount + local_reserved_ckb_amount` less its fee (`build_shutdown_tx`, `:11438-11446`)
+   once every TLC settled; an offered TLC stays in the local balance until it is fulfilled (`:8376-8407`) and a received
+   one joins it only then, so with TLCs in flight the figure is the least the close pays, and with none it is exact.
+
+On testnet over two 20-byte locks, a local balance of 620 CKB and the full payment hash layout's 100 CKB reserve return
+71,999,999,472 shannons, the fee 528. It quotes a close the device starts: one the peer starts costs the device nothing
+([The close the peer starts](#the-close-the-peer-starts)). The node's errors and the store's pass through unwrapped.
 
 ### Forcing the close
 
@@ -1311,8 +1531,10 @@ the device's channels, after which the device calls the node for nothing about i
 `src/index.ts` exports the facade, `FiberLspSdk`, with its options, network and event types, `SdkError` with its codes,
 the event type list, the network names and the default poll interval, the nonce reuse mode, the watchtower option
 (`SdkWatchtowerOptions`), `deriveTenantId`, the registration's two forms (`SdkTenantRegistrationRequest`, `SdkTenantRegistration`), the opening's
-forms (`SdkChannelOpening`, `SdkSignFundingInputs`, and the rpc client's `TenantChannelOpeningContext` the opening hands
-back), the listing's (`SdkChannelInfo`, `SdkChannelState`, `SDK_CHANNEL_STATES`), the evidence
+forms (`SdkChannelOpening`, `SdkSignFundingInputs`, `SdkOpenedChannel`, and the rpc client's `TenantChannelOpeningContext`
+the opening hands back), the opening's and the close's state (`SdkChannelOpeningStatus` with `SdkChannelOpeningState` and
+`SDK_CHANNEL_OPENING_STATES`, `SdkChannelClosingStatus` with `SdkChannelClosingState` and `SDK_CHANNEL_CLOSING_STATES`), `computeSdkChannelReserves` with `SdkChannelReserves`, the listing's (`SdkChannelInfo`, `SdkChannelState`,
+`SDK_CHANNEL_STATES`, `SdkChannelClosure`, `SDK_CHANNEL_CLOSURES`), the evidence
 (`SdkChannelEvidence`), the invoice's (`SdkInvoice`, `SdkInvoiceOptions`, which `createInvoice` takes and returns through
 the class), the payment's (`SdkPayment`, `SdkTransferOptions`, which `transfer` takes and returns, `SdkFeeEstimate`,
 which `estimateTransferFee` returns, the history's (`SdkPaymentRecord` with `SdkPaymentDirection`,
@@ -1321,7 +1543,7 @@ and the payment events return, and `SdkPaymentListOptions`, which `listPayments`
 the facade reads stay unpublished), `computeSdkInvoiceExpiryMs`, `readSdkPayableInvoice` with
 `SdkPayableInvoiceDetails`, the close's
 (`SdkCloseOptions`,
-which `closeChannel` takes), and what `SIGNING` and `WATCHTOWER_SIGNING` name (`SigningEventOutcome`,
+which `closeChannel` takes, and `SdkChannelCloseEstimate`, which `estimateChannelClose` returns), and what `SIGNING` and `WATCHTOWER_SIGNING` name (`SigningEventOutcome`,
 `ChannelSigningTransition`, `WatchtowerKeyPurpose`, `SignerRefusal`); the operator's side ([The operator's
 side](#the-operators-side)): `LspOperatorClient` with `LspOperatorClientOptions`, `LspRegisteredTenant` and the rpc
 client's `LspNodeStatus` that `getStatus` returns, the registration's
@@ -1358,54 +1580,56 @@ through the facade alone, or, for the operator's two calls, through `LspOperator
 
 ## Where it lives
 
-| File                                     | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/sdk/fiber-lsp-sdk.ts`               | `FiberLspSdk`: the options checked, the wiring, `connect`, `disconnect`, the events, the registration, the token, the opening's three methods, the listing, the balance, the evidence, `createInvoice`, `cancelInvoice`, `transfer`, `estimateTransferFee`, `getPayment`, `listPayments`, `closeChannel`, `forceCloseChannel`, `setWatchtowerApproval`                                                                                                                                                                                                                                                                                        |
-| `src/sdk/lsp-operator-client.ts`         | `LspOperatorClient`: the operator's client of the node, the options and the registration checked, `lsp_register_tenant`, the answered tenant held to the key's, its two refusals classified, `lsp_get_status`, the token in a private field                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `src/sdk/channel-opening.ts`             | `prepareSdkChannelOpen`, `submitSdkFundingTx` and `openSdkChannel`: the arguments, the request, the resume, the check's verdict, the pins, the refusals and the drop, the submission's checks                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `src/sdk/utils/opening-check.utils.ts`   | `checkTenantOpening`: the node's answer held to what was asked, each failure `opening_rejected`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `src/sdk/pending-opening.ts`             | `PendingOpeningStore`: the pending opening's record, read, matched, written, named and dropped; `assertUserLockCellDeps`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `src/sdk/channel-step.ts`                | `buildChannelStep`: the watched channels settled from both listings, `CHANNEL_READY`, `CHANNEL_CLOSED`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `src/sdk/channel-listing.ts`             | `listSdkChannels`: the node's channels as a wallet shows them, the five states, `hasRecord`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `src/sdk/balance-query.ts`               | `getSdkBalance`: the ready channels this device registered, each local balance less its offered TLCs and floored at zero, summed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `src/sdk/invoice-creation.ts`            | `createSdkInvoice`: the arguments, the index, the record, `new_invoice`, the clock, the check and the watch                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `src/sdk/utils/invoice-check.utils.ts`   | `checkTenantInvoice`: the node's string held to what was asked, each failure `invoice_rejected`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `src/sdk/invoice-cancelling.ts`          | `cancelSdkInvoice`: the hash checked, the mark, `cancel_invoice`, fiber's already-cancelled answer as done, `unknown_invoice`, `invoice_released`, `pollNow`; `cancelInvoiceOnNode`, which the invoice step repeats                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `src/sdk/invoice-step.ts`                | `buildInvoiceStep`: each status answered, the index held to the hash, the release and its margin, the settlement, the cancel repeated, `pollNow`, the receive's record before each event, `PAYMENT_PENDING`, `PAYMENT_RECEIVED`, `PAYMENT_EXPIRED`, `PAYMENT_CANCELLED`                                                                                                                                                                                                                                                                                                                                                                       |
-| `src/sdk/payment-sending.ts`             | `transferSdkPayment`: the hashes being sent, a completed record refused, the watch, the intent and its refusals, the pending record, `send_payment` with the hops, each way the send ends, `pollNow`; `prepareSdkTransfer`, the arguments, the invoice, the default fee, the budget and the hops, which the estimate shares; `classifySdkPaymentFailure`, a failed `send_payment` as its code                                                                                                                                                                                                                                                 |
-| `src/sdk/utils/payment-check.utils.ts`   | `checkPayableInvoice`: an invoice held to what the device pays, each failure `invoice_unpayable`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `src/sdk/fee-estimating.ts`              | `estimateSdkTransferFee`: `transfer`'s preparation, the dry run under its budget and its failures classified                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `src/sdk/payment-query.ts`               | `getSdkPayment`: the hash checked, the history's record copied; `listSdkPayments`: the page's options, the records copied; `readSdkPayment`, the payment step's `get_payment`, fiber's not found as `null`                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `src/sdk/payment-history.ts`             | `PaymentHistory`: a record per hash and the index newest first, read, paged and written record first                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `src/sdk/utils/payment-history.utils.ts` | The record's and the index's guards, the index's order, the pending send, the arrived receive, the settlement's transitions, the host's copy                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `src/sdk/payment-step.ts`                | `buildPaymentStep`: the hashes being sent skipped and the ones read held, each status answered, fiber's not found, the watch checked again, the close and the record before `PAYMENT_SENT` and `PAYMENT_FAILED`, a watch without a record, the forget                                                                                                                                                                                                                                                                                                                                                                                         |
-| `src/sdk/channel-closing.ts`             | `closeSdkChannel`: the arguments, the record, the device's fee over both pinned close scripts and `close_fee_too_high`, `shutdown_channel` with the device's script, `pollNow` once the node took it; `forceCloseSdkChannel`, `shutdown_channel` with `force` alone, no record read                                                                                                                                                                                                                                                                                                                                                           |
-| `src/sdk/utils/node-answer.utils.ts`     | Fiber's answers recognized by their code and whole message (`isFiberRefusal`), or around a hash in its `Hash256` form (`isFiberRefusalUnderHash`, `formatFiberHash256`), or by a text whose `{}` are decimal numbers (`isFiberRefusalByTemplate`); the refusal of an answer about another hash (`assertSdkAnsweredHash`)                                                                                                                                                                                                                                                                                                                      |
-| `src/sdk/utils/clock.utils.ts`           | `readSdkClock`: the host's clock read once, without a receiver, and checked                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `src/sdk/utils/invoice-expiry.utils.ts`  | `computeSdkInvoiceExpiryMs`: when an invoice runs out, as fiber's `is_expired` counts it, which the invoice step and the payment's check share                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `src/sdk/channel-evidence.ts`            | `readSdkChannelRecord`, a registered channel's record or `unknown_channel`, which the submission reads too; `readSdkChannelEvidence`: the record projected onto its evidence                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `src/sdk/sdk.types.ts`                   | The options, the network, the events, the error codes, the registration's forms, the operator's client's options and result, the opening's and the listing's, the pending opening, the evidence, the invoice's, the payment's, its estimate, its state and the payable invoice, the prepared transfer, the close's options, the activity record, the device's channels record, the context with the device's channels and its two sets of hashes                                                                                                                                                                                              |
-| `src/sdk/sdk.constants.ts`               | The network presets, the poll interval, the allocation floor, the storage keys, the event, error and state lists, the opening's output index and defaults, the watchtower step's unwatched answer, the invoice's expiry, final delta and timestamp tolerance, the release's slack, fiber's already-paid answer; the default fee rate and its denominator, fiber's not found, session-exists and lost-reply answers, the payment's two reasons and the two refusals' words; fiber's payment refusals by code, its trampoline fee rate and denominator, the payment statuses, the networks' invoice currencies, the registration's two refusals |
-| `src/sdk/sdk.error.ts`                   | `SdkError`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `src/sdk/allocator.ts`                   | `IndexAllocator`: the channel and invoice indexes from the clock, the last one persisted                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `src/sdk/activity.ts`                    | `ActivityTracker`: the persisted list of what is watched, `watchIfAbsent`, and the status each event was emitted for                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `src/sdk/device-channels.ts`             | `DeviceChannelList`: the persisted list of the channels the device opened, added at the opening, dropped by the watchtower step                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `src/sdk/poller.ts`                      | `ActivityPoller`: the tick, its steps and their runs and deadline, the interval, `start`, `stop`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `src/sdk/signing-step.ts`                | `buildChannelSigningStep`: the watched channels polled, the status read, the dispatch, the submission, `SIGNING`, a refusal told once per request and code                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `src/sdk/watchtower-step.ts`             | `buildWatchtowerSigningStep`: the device's channels polled, the unwatched answer and the drop, the dispatch, the submission, the mark, `WATCHTOWER_SIGNING`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `src/sdk/utils/poll-step.utils.ts`       | What the steps share under their run: each channel, invoice or payment in turn (`answerEachPolled`), the guarded event, the `poll_failed` report, the refusal of another channel's status                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `src/sdk/utils/request-id.utils.ts`      | `encodeSdkRequestId`, a request id as both signing events carry it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `src/sdk/utils/runtime-timer.utils.ts`   | The timer over the runtime's `setTimeout` and `clearTimeout`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `src/sdk/utils/network.utils.ts`         | The network option resolved to its five values                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `src/sdk/utils/activity-record.utils.ts` | The activity record's guard, ids and statuses per kind                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `src/sdk/utils/failure.utils.ts`         | An `SdkError`'s message from what failed and its cause; the guarded emit and the `poll_failed` report                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `src/policy/signer-store.ts`             | `getRecord` and `updateRecord`, the store's records of another module's format, used by the allocator, the activity and the pending opening                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `src/common/utils/assert.utils.ts`       | `assertTimerDelayMs`, `assertScriptTemplate`, `assertCompressedPoint`, `assertFunction`, `assertCellDep`, `assertCellDeps` and `assertPositiveDecimalShannons`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `src/common/utils/copy.utils.ts`         | The copies of a script, a template, an out point, a cell dep and a transaction, which the network and the opening take                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `src/common/utils/molecule.utils.ts`     | `decodeMoleculeScript`, a molecule `Script` read back strictly, the exact inverse of `moleculeScript`, which the close reads both pinned close scripts with and the pending opening its stored user lock                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `src/common/utils/validate.utils.ts`     | `isCompressedPoint`, shared with the invoice codec; `isPositiveDecimalShannons`, shared with the policy's invoice record                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `src/common/timer-slot.ts`               | `TimerSlot`: the one armed callback the poller holds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `src/common/listener-set.ts`             | `ListenerSet`: the events' fan-out                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| File                                     | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `src/sdk/fiber-lsp-sdk.ts`               | `FiberLspSdk`: the options checked, the wiring, `connect`, `disconnect`, the events, the registration, the token, the opening's three methods, the listing, the balance, the evidence, `createInvoice`, `cancelInvoice`, `transfer`, `estimateTransferFee`, `getPayment`, `listPayments`, `closeChannel`, `estimateChannelClose`, `forceCloseChannel`, `setWatchtowerApproval`                                                                                                                                                                                                                                                                         |
+| `src/sdk/lsp-operator-client.ts`         | `LspOperatorClient`: the operator's client of the node, the options and the registration checked, `lsp_register_tenant`, the answered tenant held to the key's, its two refusals classified, `lsp_get_status`, the token in a private field                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `src/sdk/channel-opening.ts`             | `prepareSdkChannelOpen`, `submitSdkFundingTx` and `openSdkChannel`: the arguments, the request, the resume under the key or the arguments, the key's conflict and its kept result, the check's verdict, the frozen tx's hash, the pins, the refusals and the drop, the signed tx kept, the submission's checks and fiber's repeat as delivered; `computeSdkChannelReserves`, the device's reserve over a lock under each layout                                                                                                                                                                                                                        |
+| `src/sdk/utils/opening-check.utils.ts`   | `checkTenantOpening`: the node's answer held to what was asked, each failure `opening_rejected`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `src/sdk/pending-opening.ts`             | `PendingOpeningStore`: the pending opening's record in both versions, read, matched, read by key, written, named, signed, settled and dropped; `assertSdkOpeningKey`, `assertUserLockCellDeps`, `isPendingOpeningAskedWith`, `pendingOpeningSignedTx`                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `src/sdk/channel-opening-status.ts`      | `readSdkChannelOpening`: the opening under a key, its state from the record or both listings, settled once ready or closed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `src/sdk/channel-step.ts`                | `buildChannelStep`: the watched channels settled from both listings, `CHANNEL_READY`, `CHANNEL_CLOSED` with its closure, the pending opening's outcome                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `src/sdk/channel-listing.ts`             | `listSdkChannels`: the node's channels as a wallet shows them, the five states, `hasRecord`, the record's reserve, funding tx and peer's close script, the node's close and how it closed; `pinnedSdkLocalReserve`, the reserve under the pinned layout                                                                                                                                                                                                                                                                                                                                                                                                |
+| `src/sdk/balance-query.ts`               | `getSdkBalance`: the ready channels this device registered, each local balance less its offered TLCs and floored at zero, summed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `src/sdk/invoice-creation.ts`            | `createSdkInvoice`: the arguments, the index, the record, `new_invoice`, the clock, the check and the watch                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `src/sdk/utils/invoice-check.utils.ts`   | `checkTenantInvoice`: the node's string held to what was asked, each failure `invoice_rejected`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `src/sdk/invoice-cancelling.ts`          | `cancelSdkInvoice`: the hash checked, the mark, `cancel_invoice`, fiber's already-cancelled answer as done, `unknown_invoice`, `invoice_released`, `pollNow`; `cancelInvoiceOnNode`, which the invoice step repeats                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `src/sdk/invoice-step.ts`                | `buildInvoiceStep`: each status answered, the index held to the hash, the release and its margin, the settlement, the cancel repeated, `pollNow`, the receive's record before each event, `PAYMENT_PENDING`, `PAYMENT_RECEIVED`, `PAYMENT_EXPIRED`, `PAYMENT_CANCELLED`                                                                                                                                                                                                                                                                                                                                                                                |
+| `src/sdk/payment-sending.ts`             | `transferSdkPayment`: the hashes being sent, a completed record refused, the watch, the intent and its refusals, the pending record, `send_payment` with the hops, each way the send ends, `pollNow`; `prepareSdkTransfer`, the arguments, the invoice, the default fee, the budget and the hops, which the estimate shares; `classifySdkPaymentFailure`, a failed `send_payment` as its code                                                                                                                                                                                                                                                          |
+| `src/sdk/utils/payment-check.utils.ts`   | `checkPayableInvoice`: an invoice held to what the device pays, each failure `invoice_unpayable`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `src/sdk/fee-estimating.ts`              | `estimateSdkTransferFee`: `transfer`'s preparation, the dry run under its budget and its failures classified                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `src/sdk/payment-query.ts`               | `getSdkPayment`: the hash checked, the history's record copied; `listSdkPayments`: the page's options, the records copied; `readSdkPayment`, the payment step's `get_payment`, fiber's not found as `null`                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `src/sdk/payment-history.ts`             | `PaymentHistory`: a record per hash and the index newest first, read, paged and written record first                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `src/sdk/utils/payment-history.utils.ts` | The record's and the index's guards, the index's order, the pending send, the arrived receive, the settlement's transitions, the host's copy                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `src/sdk/payment-step.ts`                | `buildPaymentStep`: the hashes being sent skipped and the ones read held, each status answered, fiber's not found, the watch checked again, the close and the record before `PAYMENT_SENT` and `PAYMENT_FAILED`, a watch without a record, the forget                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `src/sdk/channel-closing.ts`             | `closeSdkChannel`: the arguments, the record and its index, the device's fee over both pinned close scripts and `close_fee_too_high` (`checkSdkCloseFee`, which the estimate shares), the clock, `shutdown_channel` with the device's script, a failure settled by a listing that shows the close, the request recorded, `pollNow`; `readSdkChannelClosing`, the close's state from the listing and the request; `forceCloseSdkChannel`, `shutdown_channel` with `force` alone, no record read                                                                                                                                                         |
+| `src/sdk/channel-close-estimating.ts`    | `estimateSdkChannelClose`: the record, the close's fee through `checkSdkCloseFee`, the node's open channel held ready, the pinned reserve, what the close returns                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `src/sdk/utils/node-answer.utils.ts`     | Fiber's answers recognized by their code and whole message (`isFiberRefusal`), or around a hash in its `Hash256` form (`isFiberRefusalUnderHash`, `formatFiberHash256`), or by a text whose `{}` are decimal numbers (`isFiberRefusalByTemplate`), or each by its whole message or the literal before fiber's free text (`isAnyFiberRefusal`); the refusal of an answer about another hash (`assertSdkAnsweredHash`)                                                                                                                                                                                                                                   |
+| `src/sdk/utils/clock.utils.ts`           | `readSdkClock`: the host's clock read once, without a receiver, and checked                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `src/sdk/utils/invoice-expiry.utils.ts`  | `computeSdkInvoiceExpiryMs`: when an invoice runs out, as fiber's `is_expired` counts it, which the invoice step and the payment's check share                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `src/sdk/channel-evidence.ts`            | `resolveSdkChannelRecord` and `readSdkChannelRecord`, a registered channel's record, with its index for the first, or `unknown_channel`, which the submission reads too; `readSdkChannelEvidence`: the record projected onto its evidence                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `src/sdk/sdk.types.ts`                   | The options, the network, the events, the error codes, the registration's forms, the operator's client's options and result, the opening's and the listing's with its closure, the reserves, the pending opening, the evidence, the invoice's, the payment's, its estimate, its state and the payable invoice, the prepared transfer, the close's options, fee and estimate, the activity record, the device's channels record, the context with the device's channels and its two sets of hashes                                                                                                                                                      |
+| `src/sdk/sdk.constants.ts`               | The network presets, the poll interval, the allocation floor, the storage keys, the event, error, state and closure lists, the opening's output index and defaults, the watchtower step's unwatched answer, the invoice's expiry, final delta and timestamp tolerance, the release's slack, fiber's already-paid answer; the default fee rate and its denominator, fiber's not found, session-exists and lost-reply answers, the payment's two reasons and the two refusals' words; fiber's payment refusals by code, its trampoline fee rate and denominator, the payment statuses, the networks' invoice currencies, the registration's two refusals |
+| `src/sdk/sdk.error.ts`                   | `SdkError`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `src/sdk/allocator.ts`                   | `IndexAllocator`: the channel and invoice indexes from the clock, the last one persisted                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `src/sdk/activity.ts`                    | `ActivityTracker`: the persisted list of what is watched, `watchIfAbsent`, and the status each event was emitted for                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `src/sdk/device-channels.ts`             | `DeviceChannelList`: the persisted list of the channels the device opened, added at the opening, dropped by the watchtower step                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `src/sdk/poller.ts`                      | `ActivityPoller`: the tick, its steps and their runs and deadline, the interval, `start`, `stop`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `src/sdk/signing-step.ts`                | `buildChannelSigningStep`: the watched channels polled, the status read, the dispatch, the submission, `SIGNING`, a refusal told once per request and code                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `src/sdk/watchtower-step.ts`             | `buildWatchtowerSigningStep`: the device's channels polled, the unwatched answer and the drop, the dispatch, the submission, the mark, `WATCHTOWER_SIGNING`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `src/sdk/utils/poll-step.utils.ts`       | What the steps share under their run: each channel, invoice or payment in turn (`answerEachPolled`), the guarded event, the `poll_failed` report, the refusal of another channel's status                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `src/sdk/utils/request-id.utils.ts`      | `encodeSdkRequestId`, a request id as both signing events carry it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `src/sdk/utils/runtime-timer.utils.ts`   | The timer over the runtime's `setTimeout` and `clearTimeout`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `src/sdk/utils/network.utils.ts`         | The network option resolved to its five values                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `src/sdk/utils/activity-record.utils.ts` | The activity record's guard, ids and statuses per kind                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `src/sdk/utils/failure.utils.ts`         | An `SdkError`'s message from what failed and its cause; the guarded emit and the `poll_failed` report                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `src/policy/signer-store.ts`             | `getRecord` and `updateRecord`, the store's records of another module's format, used by the allocator, the activity and the pending opening                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `src/common/utils/assert.utils.ts`       | `assertTimerDelayMs`, `assertScriptTemplate`, `assertCompressedPoint`, `assertFunction`, `assertCellDep`, `assertCellDeps` and `assertPositiveDecimalShannons`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `src/common/utils/copy.utils.ts`         | The copies of a script, a template, an out point, a cell dep and a transaction, which the network and the opening take                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `src/common/utils/molecule.utils.ts`     | `decodeMoleculeScript`, a molecule `Script` read back strictly, the exact inverse of `moleculeScript`, which the close reads both pinned close scripts with and the pending opening its stored user lock                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `src/common/utils/validate.utils.ts`     | `isCompressedPoint`, shared with the invoice codec; `isPositiveDecimalShannons`, shared with the policy's invoice record                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `src/common/timer-slot.ts`               | `TimerSlot`: the one armed callback the poller holds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `src/common/listener-set.ts`             | `ListenerSet`: the events' fan-out                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 ## What the tests guarantee
 
@@ -1440,7 +1664,8 @@ in-memory storage and a `fetch` double. Beyond a happy path per feature:
   channel as `unknown_channel`; the one-call opening through the host's signer, which is handed a copy of the frozen tx and whose witnesses
   are the only thing of its answer that reaches the node; the cell deps passed from both entry
   points, and cell deps that are not a list and a missing signer refused with nothing written or sent; the listing with
-  `hasRecord`; the balance over it, counting only the ready channels this device registered; and the channel step polled before the signing steps, announcing the opened channel ready and dropping
+  `hasRecord`, the registered opening's funding tx hash and peer's script, and the unregistered closed channel's close
+  hash and closure; the balance over it, counting only the ready channels this device registered; and the channel step polled before the signing steps, announcing the opened channel ready and dropping
   its pending opening.
 - **The invoice through the facade**: a hold invoice of the seed's preimage hash under the network's currency, checked,
   recorded and watched; the string held to the facade's own LSP key and network; an amount of zero refused with
@@ -1579,8 +1804,9 @@ emitting again; a throwing listener; and the run abandoned during the read, the 
 acting on nothing further. `utils/payment-check.utils.spec.ts` pins the check over an invoice re-signed field by field: what
 it hands back, any node's invoice with its payee alone, a development chain's currency, the expiry a millisecond either
 side, at the timestamp under an expiry of zero, none without one, one refusal per field, six strings the decoder refuses,
-and an invoice wrong everywhere naming each field in order. `utils/node-answer.utils.spec.ts` pins the recognizers, the
-`Hash256` form and the refusal of another hash's answer; `utils/clock.utils.spec.ts` the clock read once and unbound;
+and an invoice wrong everywhere naming each field in order. `utils/node-answer.utils.spec.ts` pins the recognizers (a prefix
+answer whatever follows it, and refused cut short, elsewhere in the text, past a whole answer, under another code or as
+an unknown outcome), the `Hash256` form and the refusal of another hash's answer; `utils/clock.utils.spec.ts` the clock read once and unbound;
 `utils/invoice-expiry.utils.spec.ts` the expiry in milliseconds, at the timestamp under zero, none without one, and the
 first expiry read, as fiber reads it. `activity.spec.ts` pins `watchIfAbsent`: an entry added and told, one already there
 left with its status and nothing written, the kinds apart, one of two concurrent callers adding it, a malformed id refused
@@ -1958,14 +2184,25 @@ The tenant's surface (the registration, the token, the evidence, the network's e
 
 `channel-opening.spec.ts` pins the three operations over a scripted node, an in-memory storage and the real policy and
 dispatch. The preparation: the request with the device's material, the user's lock as both scripts and fiber's default
-delay and fee rate, and an answer at another delay or fee rate refused with nothing registered; the node's id, tx and
-context handed back; the opening recorded under a fresh index before the node is asked, then named, registered, pinned,
+delay and fee rate, and an answer at another delay or fee rate refused with nothing registered; the node's id, the frozen
+tx's hash (the one the pinned out point and the submission's answer hold), the tx and the context handed back; the opening recorded under a fresh index before the node is asked, then named, registered, pinned,
 watched and listed as the device's, in that order, before the tx is handed out, and the channel served by the signing
 step from then on and not before; a watchtower tick started at each of 41 microtask offsets into the pin's last writes
 leaves the channel listed. The
 pending opening: resumed under its index with the identical request after a lost answer, an answer the client cannot
 read, one without its opening context and fiber's interruption; kept through fiber's refusals (an opening stopped, a different opening, a channel already
-there, a channel already open); a named one resumed while the node lists it opening, lists nothing pending or another
+there, a channel already open); dropped as `funding_build_failed` on each of fiber's answers to a funding tx it failed
+to build (the devnet's two balancer refusals among them), the node's error as cause and nothing registered, the next
+call under a fresh index, from the one-call opening before the signer is handed anything, and leaving an opening another
+call wrote; kept for fiber's interruption and for answers that only look like a failed build (the prefix cut short or
+in other case, past the whole timeout, under another code); dropped as `opening_not_accepted` when the interruption
+leaves it listed unaccepted under its temporary id in both lookups, in fiber's order of the flags or another, the
+second asked only once the timer's 2 s have passed, the next call under a fresh index and the one-call opening's signer
+handed nothing; kept with the interruption through when the second lookup shows the accept's window closed (the
+temporary id gone, the final id's channel listed instead) or fails, when the first lists it accepted (both inits, its
+tx built), with `OUR_INIT_SENT` alone or a flag more, in another state or aborted, another channel unaccepted or
+nothing, with no wait scheduled, and when the first lookup fails in transport, is refused or cannot be read; no lookup
+for a named opening, a stopped one, or the interruption under another code or cut short; a named one resumed while the node lists it opening, lists nothing pending or another
 channel aborted, and dropped once its own is aborted, opening under a fresh index, dropped even when no fresh index can
 be allocated, and leaving an opening another call wrote; another amount or lock opening under a fresh index without a listing; kept
 when the pending channels cannot be listed; dropped on a failed check, pinning nothing; kept, named, when pinning fails
@@ -1974,12 +2211,15 @@ watched, when the channel cannot be listed, the same call then listing it once; 
 dropped once aborted and reopened without a conflict. The cell deps sent as fiber writes them and recorded, resumed with the same, and sent from
 the one-call opening too; the caller's lock and cell deps copied. Each conflict (other terms, another funding cell, a
 channel registered under another index, a resumed index holding another amount or serving another channel) is
-`opening_conflict` with the policy's refusal as cause; a drop the store refuses keeps `opening_rejected` and
-`opening_conflict`, cause included, telling the failure in the message; a corrupt channel record or alias comes through
+`opening_conflict` with the policy's refusal as cause; a drop the store refuses keeps `opening_rejected`,
+`opening_conflict`, `funding_build_failed` and `opening_not_accepted`, cause included, telling the failure in the message; a corrupt channel record or alias comes through
 as itself with the opening kept, named. Each argument is refused with nothing written or sent (the amount absent, a
 number, a bigint, empty, negative, fractional or hex, below the least reserve and at a u64's whole capacity as the
 policy's `RangeError`; the lock absent, null, with a short code hash, an unknown hash type, or args absent or in hex),
-and the edges are asked (the least reserve, one below a u64). The submission: the tx submitted when its raw part is the
+and the edges are asked (the least reserve, one below a u64). The reserves: the two the opening registers, 99 and 100 CKB
+over a 20-byte lock; a lock of no args, of the legacy lock's 57 bytes, of the full payment hash lock's 58 and of 59, each
+at its edge; the args alone counted, whatever the code hash and hash type; each field of the lock refused by name, absent
+or of another form. The submission: the tx submitted when its raw part is the
 frozen one, writing nothing; a refusal naming both funding cells; `unknown_channel`; no funding cell pinned, or an out
 point without its capacity, as `funding_tx_altered`; a pin failure short of a conflict as itself; its own copy submitted
 however the caller writes to its object during the checks; the node's refusal and a lost answer through unwrapped, the
@@ -2003,12 +2243,15 @@ in order as the ones before it are put right.
 
 `pending-opening.spec.ts` pins the record's key and JSON literally, the lock as molecule hex and the cell deps in their
 record form; a read of nothing, of a cleared opening, of another instance's write and of a named one, extra fields
-tolerated; every corrupt field refused on a read (the version, the opening, the index, the amount, the lock, each cell
-dep's field, the channel id), the cell deps' index bounds accepted, a record that is not JSON refused, and a format that
+tolerated; a record of the first version read with no key, hash, tx or outcome, resumed by the same arguments and put in
+the current version by the first update or clear; every corrupt field refused on a read (the version, the opening, the
+index, the amount, the lock, each cell dep's field, the channel id, the key, the funding tx hash, the signed tx, the
+outcome, and a hash, tx or outcome before the channel), a record that is a list, a number or `null` refused, the cell deps' index bounds accepted, a record that is not JSON refused, and a format that
 refuses to write what it would refuse to read; the write replacing any other opening, over a cleared one, written before
 it resolves on an asynchronous storage, returning an opening the store does not hold, each argument refused by name, an
 empty list of cell deps kept as given; the match on the amount, the lock and the cell deps, none with none and an empty
-list with an empty list, and no match on fewer, more or reordered ones; the naming of the channel under its index alone,
+list with an empty list, and no match on fewer, more or reordered ones, nor on a keyed or settled opening; the read by key;
+the signed tx kept once and read back; the first outcome kept; the naming of the channel and its hash under its index alone,
 writing nothing when it is already named; and both drops, by the channel and by the index, leaving any other opening and
 writing nothing when there is none.
 
@@ -2030,15 +2273,43 @@ during its own event or while settling emits, records and reads no further, the 
 `channel-listing.spec.ts` pins the five states, every fiber state mapped as the table says, the listing asked with
 `include_closed`, each channel's own balances in the node's order and the largest u128 whole, `hasRecord` telling the
 registered channels from the others, an empty listing, and the node's error, an unknown state and a store failure
-rejected as themselves.
+rejected as themselves. The record's fields: the reserve, the funding tx's hash and the peer's close script of a
+registered channel beside another's `null`, the record read only behind a resolved name and nothing written; the reserve
+under each pinned layout and none before one is pinned; the out point's hash whatever its index; each of the funding cell
+and the terms absent as `null`, and a name whose record is gone as `null` for all three; the script a copy the next
+listing reads afresh, one that does not decode refused by the decoder, a record the store refuses and a failed read
+passed through. The node's: every `Closed` flag mapped, alone and in the pairs fiber writes
+and those it never does; the close's hash with and without a record, in whatever state it comes, and one of another
+length refused by the rpc client.
+
+`channel-close-estimating.spec.ts` pins the estimate over a scripted node, an in-memory storage and the real policy: the
+fee over both pinned scripts at the pinned rate and the balance and reserve less it, one default listing and the alias
+and the record read, nothing written; the fee `checkSdkCloseFee`'s at fiber's default, one past it rounded down, the
+first whole 1000 shannons and the highest let through, a rate past that refused as `closeChannel` refuses it with nothing
+listed, and the size over the network's cell deps and the peer's script; the reserve under the pinned layout, an offered
+TLC taken out, a received one left out, offered TLCs at or past the balance and no balance as none, a u128 balance whole,
+and the channel found under the name its record holds. Each refusal: the channel id's six forms before the store is read,
+`unknown_channel`, each pin missing (the peer's script and the rate with nothing listed, the layout after the listing),
+each pinned script that does not decode, a failed read of the alias or the record; `channel_not_ready` for a channel not
+listed and for each of the eight other states, a channel still opening refused before its reserve is read; and the node's
+refusal, a transport failure and an unreadable answer through unwrapped.
 
 `channel-opening.flow.spec.ts` runs the facade over the tenant node double ([signing.md](./signing.md), "The opening over
 the double"): the one-call opening up to `CHANNEL_READY`, signing the open's two commitments, and the force close
 announced after, the node's funding tx submitted under the witnesses the signer resolves and nothing else of its own, and
-a signer handed a copy whose changes never reach the node; a preparation and a submission, the listing showing the channel opening, ready, closing and closed; the
+a signer handed a copy whose changes never reach the node, the listing then showing the force close with the commitment's
+hash; a preparation and a submission, its frozen tx's hash handed back, the listing showing the channel opening with no
+reserve yet, ready with the record's reserve, funding tx and peer's script, closing, and closed cooperatively under the
+hash the node lists; the
 peer's commitment signed while the funding tx waits for the host, the device's after the submission; an opening fiber
 aborts after the device signed the peer's commitment announced closed, dropped and gone from the listing; a lost answer
-resumed under the same index with the identical request, the listing showing the channel without a record meanwhile; an
+resumed under the same index with the identical request, the listing showing the channel without a record, and so without
+the record's fields, meanwhile; an opening whose funding tx the node failed to build dropped as `funding_build_failed`,
+the signer handed nothing, the refused signer's channel listed negotiating with no record and its identical request
+held, the same call opening at once under a fresh index beside it, and the refused channel gone once fiber aborts it,
+announced to no one; an opening below the LSP's auto-accept floor dropped as `opening_not_accepted`, the signer handed
+nothing, listed under its temporary id with no record, the same call opening afresh once the floor is met,
+and the unaccepted one aborted with fiber's detail; an
 opening the host declined kept, announced closed once fiber aborts it, then reopened under a fresh index; one aborted
 while the device was away found through `only_pending` and reopened; the node's tampered answers (another delay, either
 reserve, another channel id, output 0 under another lock) refused as `opening_rejected` naming the field; a signed tx
@@ -2501,7 +2772,9 @@ each through unwrapped, the record read, nothing written and no tick asked. The 
 of the record passed through as itself, nothing sent, written or asked.
 
 `fiber-lsp-sdk.spec.ts` closes a channel the facade opened, paying the user's lock at fiber's default rate and asking a
-tick, and sizes the fee over the facade's own network: testnet's two cell deps refuse a rate one cell dep lets through.
+tick, and sizes the fee over the facade's own network: testnet's two cell deps refuse a rate one cell dep lets through. It
+estimates the close over the same network, 528 shannons on testnet and 491 with one cell dep, asking the node's open
+channels, and refuses a channel still opening as `channel_not_ready`.
 `channel-opening.spec.ts` pins the peer's close script among the terms, and refuses as `opening_conflict` a resumed
 opening whose answer states another script for the peer than the one pinned; `utils/opening-check.utils.spec.ts` returns
 the script in the terms, a copy of its own.
@@ -2515,21 +2788,24 @@ for a tenant: the actor's lookup, the state and an outbound add not yet committe
 rate below the commitment's, a close script the device's share cannot fill and a fee its balance cannot pay, a force close
 with a script or a rate, both shutdowns exchanged with the peer's automatic answer at a rate of 0, the close asked for
 once no TLC is left, and a channel whose close is confirmed no longer found; and moves the peer's own shutdown
-(`peerShutdown`), with another script or rate when asked. Over it: a close at the commitment fee rate, signed on the tick
-the call asks for, the device's output its balance less 528 shannons and the peer's whole, and `CHANNEL_CLOSED` on the next
-tick, the channel no longer watched; a close at the host's rate; a rate whose fee the policy would not sign refused as
+(`peerShutdown`), with another script or rate when asked. Over it: a close at the commitment fee rate, estimated first at
+the output the node then builds, signed on the tick the call asks for, the device's output its balance less 528 shannons
+and the peer's whole, `CHANNEL_CLOSED` on the next tick, the channel no longer watched, and the listing showing it closed
+cooperatively under the close tx's own hash; a close at the host's rate; a rate whose fee the policy would not sign refused as
 `close_fee_too_high` with nothing called, then the highest it lets through signed, the device's output what it funded less
 1 CKB; fiber's refusal while the outbound TLC is not committed, through unwrapped, the watch the opening set kept; a close
-accepted once the TLC is committed, the channel `closing` until the payee's fulfil, a second `closeChannel` meanwhile
-meeting fiber's invalid state, the fulfil's rounds signed, then the close signed and announced; a rate below the
+accepted once the TLC is committed, estimated with the TLC taken out at the output the close builds after the fulfil, the
+channel `closing` until the payee's fulfil, the estimate then `channel_not_ready` and a second `closeChannel` meeting
+fiber's invalid state, the fulfil's rounds signed, then the close signed and announced; a rate below the
 commitment's, fiber's refusal through unwrapped, nothing written and the channel still ready; the close the peer starts,
 the peer paying its fee alone, at the commitment fee rate and at a rate of its own; a peer that changes its close script,
 refused on every tick, told once, the channel left `closing` and `closeChannel` meeting fiber's invalid state, the watch kept; a close
 after the confirmed one meeting fiber's not found, nothing written and no second `CHANNEL_CLOSED`; and a close whose
 answer is lost, nothing written and no tick asked, left to the opening's watch, whose next ticks sign it and announce it.
 The force close the facade asks for signs nothing: `CHANNEL_CLOSED` follows once the commitment is confirmed and the
-watchtower step settles after it, with the approval given before or set after the device was built, while a channel this
-device holds no record of is closed by the node and tells no `CHANNEL_CLOSED`.
+watchtower step settles after it, the listing showing a force close under the commitment's hash, with the approval given
+before or set after the device was built, while a channel this device holds no record of is closed by the node, listed
+with the node's fields alone, and tells no `CHANNEL_CLOSED`.
 Under "the tenant node's shutdown_channel", what the SDK never sends is posted to the double raw (`postShutdown`): a close
 script one byte of args past the cell the device's share fills, the first rate whose fee that share cannot pay and a force
 close with a rate or with a script, each refused with fiber's text and the channel still ready, and a bare force close,
@@ -2846,3 +3122,57 @@ in every event, broken the same way (`test/tests/sdk`, its flow specs included, 
 | An event is announced although the record did not move | 1                 |
 | PAYMENT_RECEIVED with no record is announced anyway    | 1                 |
 | An expiry and a cancel share a reason                  | 1                 |
+
+The opening under a key and the close the device keeps a record of were broken the same way (`npx jest --coverage
+test/tests/sdk`, its flow specs included, still 100% on all four metrics): `openChannel` under the host's key (a key held
+with other arguments, the kept signed tx delivered again without the signer, a settled result handed back with nothing
+sent, an opening closed before it was signed started over, one ready with no signed tx refused, `opening_in_flight`, one
+opening at a time), `redeliverChannelOpening`, the drop on `funding_build_failed` and on `opening_not_accepted` with its
+lookup under the temporary id and its recheck, fiber's answers matched by prefix, the record's second version and the
+first one read, `getChannelOpening` with its settling and the abort's recheck, the close request kept once, the failed
+request the listing settles, `getChannelClosing`, `estimateChannelClose` with `channel_not_ready`, the listing's reserve
+and closure, and the channel step's outcome and `CHANNEL_CLOSED`'s closure:
+
+| Mutation                                                  | Tests that failed |
+| --------------------------------------------------------- | ----------------- |
+| The reserve is read under legacy whatever the layout      | 58                |
+| A prefix answer matches any message                       | 36                |
+| Any failure is taken for the interruption                 | 22                |
+| The estimate leaves out the reserve                       | 20                |
+| A failed close request is settled always                  | 18                |
+| An interrupted opening is never looked up                 | 18                |
+| CHANNEL_CLOSED carries no closure                         | 14                |
+| A first-version record is refused                         | 12                |
+| A channel not ready is estimated                          | 11                |
+| The signed tx is not kept before the submission           | 11                |
+| A failed build keeps the pending opening                  | 10                |
+| Any key reads the opening                                 | 10                |
+| The read's outcome is not settled                         | 8                 |
+| A ready channel does not settle its opening               | 7                 |
+| A shutting down channel is not taken as closing           | 6                 |
+| A signed opening under the key is asked of the node again | 6                 |
+| The unaccepted opening is not listed a second time        | 6                 |
+| Redelivery answers null for a signed opening              | 5                 |
+| The estimate keeps the offered TLCs                       | 5                 |
+| A settled signed opening is submitted again               | 4                 |
+| A signed opening listed nowhere once is aborted           | 4                 |
+| A signed unsettled opening is not submitted again         | 4                 |
+| Two closures read as the first                            | 4                 |
+| A key conflict is reported as opening_conflict            | 3                 |
+| A key held with other arguments resumes its opening       | 3                 |
+| A settled opening still counts as in flight               | 3                 |
+| A keyless call resumes a keyed opening                    | 2                 |
+| A later close request replaces the first                  | 2                 |
+| A later outcome replaces the first                        | 2                 |
+| A requested close reads null                              | 2                 |
+| A signed unsettled opening is replaced                    | 2                 |
+| Openings run concurrently, not one at a time              | 2                 |
+| The unaccepted state's flags are not counted              | 2                 |
+| A closing channel's opening reads as still opening        | 1                 |
+| A ready opening with no signed tx starts over             | 1                 |
+| A second signed tx replaces the kept one                  | 1                 |
+| An abandoned opening reads closed                         | 1                 |
+| An opening closed before it was signed is not dropped     | 1                 |
+| An unsigned opening listed nowhere is aborted             | 1                 |
+| The settled amount leaves out the reserve                 | 1                 |
+| The temporary id is not compared                          | 1                 |

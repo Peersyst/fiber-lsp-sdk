@@ -20,6 +20,7 @@ overwrite or read as its own.
 | `fiber-lsp-sdk:activity`            | What the facade's poller still asks the node about, JSON                         |
 | `fiber-lsp-sdk:opening`             | The channel opening the node may still hold for this tenant, JSON                |
 | `fiber-lsp-sdk:device-channels`     | The channels the device opened that the node may still ask about, JSON           |
+| `fiber-lsp-sdk:closing:<index>`     | The close of a channel the node took from this device, JSON                      |
 
 The prefixes are fixed and disjoint, so a channel id and a payment hash can be the same string without colliding.
 `<boundHash>` is the bound payment hash: the first 20 bytes of the payment hash, all a commitment binds under the
@@ -27,10 +28,10 @@ The prefixes are fixed and disjoint, so a channel id and a payment hash can be t
 12 find no invoice to pay for ([policy.md](./policy.md)). The record holds the whole hash, which is what a TLC under the
 `fullPaymentHash` layout is held to, and a record whose hash does not start with its key's reads as corruption.
 
-The last four are the facade's ([sdk.md](./sdk.md)): the allocator keeps, per kind, the last index it handed out, the
+The last five are the facade's ([sdk.md](./sdk.md)): the allocator keeps, per kind, the last index it handed out, the
 activity record lists the channels, payments and invoices the poller watches with the last status an event was emitted
-for, the pending opening is what a retried channel opening resumes, and the device's channels are the ones the
-watchtower step polls. They are kept through the same store, by `getRecord` and `updateRecord` over a format the facade
+for, the pending opening is what a retried channel opening resumes and how it ended, the device's channels are the ones
+the watchtower step polls, and a close request tells that the node took the device's close of a channel. They are kept through the same store, by `getRecord` and `updateRecord` over a format the facade
 supplies, so they get the same parsing, the same corruption rule and the same per-key lanes as the policy's records
 without the policy module knowing what they hold. Those two methods refuse every key outside the namespace and every key the policy keeps
 its own records under, so no format of another module can read or write past the policy's guards.
@@ -220,20 +221,31 @@ the payment step is reading (`reading`), is held in memory alone and never writt
 watched entry, with the intent the policy keeps, is what the next tick resumes from ([sdk.md](./sdk.md)).
 
 The pending opening is one key, not one per channel, because the SDK opens one channel at a time. Its record is
-`{ version, opening }`, and `opening` is `null` once dropped, since the storage has no delete, or:
+`{ version, opening }`, version 2, and `opening` is `null` once dropped, since the storage has no delete, or:
 
-| Field              | What                                                                                                            |
-| ------------------ | --------------------------------------------------------------------------------------------------------------- |
-| `channelIndex`     | The index allocated to the opening, which its signer material derives from                                      |
-| `fundedShannons`   | The amount asked, reserve included, decimal shannons                                                            |
-| `userLock`         | The lock asked, as its molecule bytes in hex, so a retry compares it by equality                                |
-| `userLockCellDeps` | The lock's cell deps asked, as given, each `{ txHash, index, depType }` with the hash bare hex; absent for none |
-| `channelId`        | The channel the node answered, `null` until its answer passes the checks                                        |
+| Field              | What                                                                                                                          |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| `channelIndex`     | The index allocated to the opening, which its signer material derives from                                                    |
+| `fundedShannons`   | The amount asked, reserve included, decimal shannons                                                                          |
+| `userLock`         | The lock asked, as its molecule bytes in hex, so a retry compares it by equality                                              |
+| `userLockCellDeps` | The lock's cell deps asked, as given, each `{ txHash, index, depType }` with the hash bare hex; absent for none               |
+| `key`              | The host's key for an `openChannel`, 1 to 128 characters; `null` for an opening `prepareChannelOpen` asked                    |
+| `channelId`        | The channel the node answered, `null` until its answer passes the checks                                                      |
+| `fundingTxHash`    | The hash of the funding tx the answer froze, `0x` hex, set with `channelId`; `null` with it, or on a keyless one of version 1 |
+| `signedFundingTx`  | The funding tx the host signed through `openChannel`, in CKB's JSON shape, `null` before the signature                        |
+| `outcome`          | `{ state: "ready" }` or `{ state: "closed", closure }` once the node lists the channel so, else `null`                        |
 
 A field off its form reads as corruption, as everywhere else: an index past the derivation's, an amount that is not
-decimal shannons, a lock that is not a molecule script, a cell dep off CKB's forms, an id that is not 32 bytes of `0x`
-hex. When the facade writes, names and drops it is [sdk.md](./sdk.md)'s; the record holds at most one opening, so it
-does not grow either.
+decimal shannons, a lock that is not a molecule script, a cell dep off CKB's forms, an id or hash that is not 32 bytes of
+`0x` hex, a key out of bounds, a tx CKB's JSON would not read, an outcome of another state or closure, or a hash, tx or
+outcome on an opening that names no channel. A record of version 1, which has neither `key` nor the three fields after
+`channelId`, reads as an opening with `null` in each, its channel named without a hash, and the next write puts it in
+version 2 so; only a keyless opening may name its channel without the hash, and a signed tx needs the hash. When the facade writes,
+names, settles and drops it is [sdk.md](./sdk.md)'s; the record holds at most one opening, so it does not grow either.
+
+A close request is `{ version, channelId, requestedAtMs }`, under the channel's index so no rename of the channel moves it:
+the channel's name when the node took the close, and the device's clock then. The first request's stays, however often
+the close is asked again. One is written per channel whose close the device asked, about 120 bytes each.
 
 The device's channels are `{ version, channelIds }`, the ids in the order the channels were opened, each 32 bytes of
 `0x`-prefixed lowercase hex and none twice; a record off that form reads as corruption. The opening adds a channel once

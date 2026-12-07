@@ -1,6 +1,12 @@
-import type { CellDep, Script } from "../../../src/common";
+import type { CellDep, Script, Transaction } from "../../../src/common";
 import { SignerStore } from "../../../src/policy";
-import { PENDING_OPENING_RECORD_KEY, PendingOpeningStore } from "../../../src/sdk";
+import {
+    PENDING_OPENING_RECORD_KEY,
+    PendingOpeningStore,
+    assertSdkOpeningKey,
+    isPendingOpeningAskedWith,
+    pendingOpeningSignedTx,
+} from "../../../src/sdk";
 import { AsyncInMemorySignerStorage, InMemorySignerStorage } from "../../mocks/policy";
 import { rejection } from "../../utils/rejection";
 import { withField } from "../../utils/with-field";
@@ -15,9 +21,58 @@ const OTHER_CHANNEL_ID = `0x${"2e".repeat(32)}`;
 const LOCK: Script = { codeHash: new Uint8Array(32).fill(0x9b), hashType: "type", args: new Uint8Array(20).fill(0x11) };
 // The molecule table of LOCK: total size, three offsets, the code hash, the hash type byte, then the args' length and bytes.
 const LOCK_HEX = `49000000100000003000000031000000${"9b".repeat(32)}0114000000${"11".repeat(20)}`;
-const STORED = { version: 1, opening: { channelIndex: INDEX, fundedShannons: FUNDED, userLock: LOCK_HEX, channelId: null } };
-const STORED_WITH_ID = { version: 1, opening: { channelIndex: INDEX, fundedShannons: FUNDED, userLock: LOCK_HEX, channelId: CHANNEL_ID } };
-const CLEARED = { version: 1, opening: null };
+const FUNDING_TX_HASH = `0x${"3c".repeat(32)}`;
+const OTHER_FUNDING_TX_HASH = `0x${"4d".repeat(32)}`;
+const OPENING_KEY = "deposit-7";
+const STORED = {
+    version: 2,
+    opening: {
+        channelIndex: INDEX,
+        fundedShannons: FUNDED,
+        userLock: LOCK_HEX,
+        key: null,
+        channelId: null,
+        fundingTxHash: null,
+        signedFundingTx: null,
+        outcome: null,
+    },
+};
+const STORED_WITH_ID = {
+    version: 2,
+    opening: {
+        channelIndex: INDEX,
+        fundedShannons: FUNDED,
+        userLock: LOCK_HEX,
+        key: null,
+        channelId: CHANNEL_ID,
+        fundingTxHash: FUNDING_TX_HASH,
+        signedFundingTx: null,
+        outcome: null,
+    },
+};
+const CLEARED = { version: 2, opening: null };
+const SIGNED_TX: Transaction = {
+    version: 0,
+    cellDeps: [],
+    headerDeps: [],
+    inputs: [{ previousOutput: { txHash: new Uint8Array(32).fill(0x5e), index: 1 }, since: 0n }],
+    outputs: [{ capacityShannons: 100n, lock: LOCK, type: null }],
+    outputsData: [new Uint8Array(0)],
+    witnesses: [new Uint8Array([1, 2])],
+};
+const SIGNED_TX_WIRE = {
+    version: "0x0",
+    cell_deps: [],
+    header_deps: [],
+    inputs: [{ since: "0x0", previous_output: { tx_hash: `0x${"5e".repeat(32)}`, index: "0x1" } }],
+    outputs: [
+        { capacity: "0x64", lock: { code_hash: `0x${"9b".repeat(32)}`, hash_type: "type", args: `0x${"11".repeat(20)}` }, type: null },
+    ],
+    outputs_data: ["0x"],
+    witnesses: ["0x0102"],
+};
+const STORED_SIGNED = withField(withField(STORED_WITH_ID, "opening.key", OPENING_KEY), "opening.signedFundingTx", SIGNED_TX_WIRE);
+const V1_STORED = { version: 1, opening: { channelIndex: INDEX, fundedShannons: FUNDED, userLock: LOCK_HEX, channelId: CHANNEL_ID } };
 const CELL_DEPS: CellDep[] = [
     { outPoint: { txHash: new Uint8Array(32).fill(0xd8), index: 0 }, depType: "dep_group" },
     { outPoint: { txHash: new Uint8Array(32).fill(0x25), index: 2 }, depType: "code" },
@@ -26,10 +81,7 @@ const CELL_DEPS_STORED = [
     { txHash: "d8".repeat(32), index: 0, depType: "dep_group" },
     { txHash: "25".repeat(32), index: 2, depType: "code" },
 ];
-const STORED_WITH_DEPS = {
-    version: 1,
-    opening: { channelIndex: INDEX, fundedShannons: FUNDED, userLock: LOCK_HEX, userLockCellDeps: CELL_DEPS_STORED, channelId: CHANNEL_ID },
-};
+const STORED_WITH_DEPS = withField(STORED_WITH_ID, "opening.userLockCellDeps", CELL_DEPS_STORED);
 const CORRUPT = `stored value at ${KEY} is not a pending opening record`;
 
 function harness(stored?: unknown, storage: InMemorySignerStorage | AsyncInMemorySignerStorage = new InMemorySignerStorage()) {
@@ -82,8 +134,8 @@ describe("PendingOpeningStore", () => {
     describe("a corrupt record", () => {
         it.each<[string, string, unknown]>([
             ["an absent version", "version", undefined],
-            ["another version", "version", 2],
-            ["the version as a string", "version", "1"],
+            ["another version", "version", 3],
+            ["the version as a string", "version", "2"],
             ["an absent opening", "opening", undefined],
             ["an opening that is not an object", "opening", "pending"],
             ["an opening that is an array", "opening", []],
@@ -114,8 +166,48 @@ describe("PendingOpeningStore", () => {
             ["a channel id in uppercase hex", "opening.channelId", `0x${"1F".repeat(32)}`],
             ["a channel id one byte short", "opening.channelId", `0x${"1f".repeat(31)}`],
             ["a channel id one byte long", "opening.channelId", `0x${"1f".repeat(33)}`],
+            ["an absent key", "opening.key", undefined],
+            ["an empty key", "opening.key", ""],
+            ["a key past 128 characters", "opening.key", "k".repeat(129)],
+            ["a key that is not a string", "opening.key", 7],
+            ["an absent funding tx hash", "opening.fundingTxHash", undefined],
+            ["a funding tx hash without the 0x prefix", "opening.fundingTxHash", "3c".repeat(32)],
+            ["a funding tx hash one byte short", "opening.fundingTxHash", `0x${"3c".repeat(31)}`],
+            ["an absent signed tx", "opening.signedFundingTx", undefined],
+            ["a signed tx that is not one", "opening.signedFundingTx", { ...SIGNED_TX_WIRE, witnesses: "0x0102" }],
+            ["an absent outcome", "opening.outcome", undefined],
+            ["an outcome of another state", "opening.outcome", { state: "opening" }],
+            ["a closed outcome of an unknown closure", "opening.outcome", { state: "closed", closure: "forced" }],
+            ["a closed outcome without its closure", "opening.outcome", { state: "closed" }],
+            ["an outcome that is not an object", "opening.outcome", "ready"],
         ])("refuses %s on a read", async (_, path, value) => {
             const h = harness(withField(STORED_WITH_ID, path, value));
+            await expect(h.openings.read()).rejects.toThrow(new TypeError(CORRUPT));
+        });
+
+        it("refuses a keyed opening that names its channel without the funding tx hash", async () => {
+            const h = harness(withField(withField(STORED_WITH_ID, "opening.key", OPENING_KEY), "opening.fundingTxHash", null));
+            await expect(h.openings.read()).rejects.toThrow(new TypeError(CORRUPT));
+        });
+
+        it("refuses a signed tx kept without the funding tx hash", async () => {
+            const h = harness(
+                withField(withField(STORED_WITH_ID, "opening.fundingTxHash", null), "opening.signedFundingTx", SIGNED_TX_WIRE),
+            );
+            await expect(h.openings.read()).rejects.toThrow(new TypeError(CORRUPT));
+        });
+
+        it("reads a keyless opening that names its channel without the funding tx hash, as the first version wrote it", async () => {
+            const stored = withField(STORED_WITH_ID, "opening.fundingTxHash", null);
+            await expect(harness(stored).openings.read()).resolves.toStrictEqual((stored as typeof STORED_WITH_ID).opening);
+        });
+
+        it.each<[string, string, unknown]>([
+            ["a funding tx hash before the channel id", "opening.fundingTxHash", FUNDING_TX_HASH],
+            ["a signed tx before the channel id", "opening.signedFundingTx", SIGNED_TX_WIRE],
+            ["an outcome before the channel id", "opening.outcome", { state: "ready" }],
+        ])("refuses %s on a read", async (_, path, value) => {
+            const h = harness(withField(STORED, path, value));
             await expect(h.openings.read()).rejects.toThrow(new TypeError(CORRUPT));
         });
 
@@ -150,6 +242,16 @@ describe("PendingOpeningStore", () => {
             await expect(harness(stored).openings.read()).resolves.toStrictEqual(stored.opening);
         });
 
+        it.each<[string, string]>([
+            ["a list", "[]"],
+            ["a number", "7"],
+            ["null", "null"],
+        ])("refuses a record that is %s", async (_, raw) => {
+            const storage = new InMemorySignerStorage();
+            storage.map.set(KEY, raw);
+            await expect(harness(undefined, storage).openings.read()).rejects.toThrow(new TypeError(CORRUPT));
+        });
+
         it("refuses a record that is not JSON", async () => {
             const storage = new InMemorySignerStorage();
             storage.map.set(KEY, "{");
@@ -173,8 +275,10 @@ describe("PendingOpeningStore", () => {
         it.each<[string, (openings: PendingOpeningStore) => Promise<unknown>]>([
             ["a match", (openings) => openings.readMatching(FUNDED, LOCK)],
             ["a write", (openings) => openings.write(INDEX, FUNDED, LOCK)],
-            ["a channel id", (openings) => openings.setChannelId(INDEX, CHANNEL_ID)],
-            ["a clear", (openings) => openings.clear(CHANNEL_ID)],
+            ["a keyed read", (openings) => openings.readKeyed(OPENING_KEY)],
+            ["a channel id", (openings) => openings.setChannelId(INDEX, CHANNEL_ID, FUNDING_TX_HASH)],
+            ["a signed tx", (openings) => openings.setSignedFundingTx(CHANNEL_ID, SIGNED_TX)],
+            ["an outcome", (openings) => openings.settle(CHANNEL_ID, { state: "ready" })],
             ["a clear by index", (openings) => openings.clearIndex(INDEX)],
         ])("refuses it on %s, writing nothing", async (_, operation) => {
             const h = harness(withField(STORED, "opening.channelIndex", -1));
@@ -188,7 +292,8 @@ describe("PendingOpeningStore", () => {
             const h = harness();
             await expect(h.openings.write(INDEX, FUNDED, LOCK)).resolves.toStrictEqual(STORED.opening);
             expect(h.storage.map.get(KEY)).toBe(
-                `{"version":1,"opening":{"channelIndex":${INDEX},"fundedShannons":"${FUNDED}","userLock":"${LOCK_HEX}","channelId":null}}`,
+                `{"version":2,"opening":{"channelIndex":${INDEX},"fundedShannons":"${FUNDED}","userLock":"${LOCK_HEX}",` +
+                    `"key":null,"channelId":null,"fundingTxHash":null,"signedFundingTx":null,"outcome":null}}`,
             );
             expect([...h.storage.map.keys()]).toEqual([KEY]);
         });
@@ -196,38 +301,64 @@ describe("PendingOpeningStore", () => {
         it("persists the cell deps of the lock in their record form, and returns them unheld by the store", async () => {
             const h = harness();
             const opening = await h.openings.write(INDEX, FUNDED, LOCK, CELL_DEPS);
-            expect(opening).toStrictEqual({ ...STORED_WITH_DEPS.opening, channelId: null });
+            expect(opening).toStrictEqual({ ...STORED_WITH_DEPS.opening, channelId: null, fundingTxHash: null });
             expect(h.storage.map.get(KEY)).toBe(
-                `{"version":1,"opening":{"channelIndex":${INDEX},"fundedShannons":"${FUNDED}","userLock":"${LOCK_HEX}",` +
+                `{"version":2,"opening":{"channelIndex":${INDEX},"fundedShannons":"${FUNDED}","userLock":"${LOCK_HEX}",` +
                     `"userLockCellDeps":[{"txHash":"${"d8".repeat(32)}","index":0,"depType":"dep_group"},` +
-                    `{"txHash":"${"25".repeat(32)}","index":2,"depType":"code"}],"channelId":null}}`,
+                    `{"txHash":"${"25".repeat(32)}","index":2,"depType":"code"}],` +
+                    `"key":null,"channelId":null,"fundingTxHash":null,"signedFundingTx":null,"outcome":null}}`,
             );
             const returned = opening.userLockCellDeps?.[0];
             if (returned === undefined) throw new Error("no cell dep returned");
             returned.index = 9;
-            await expect(h.openings.read()).resolves.toStrictEqual({ ...STORED_WITH_DEPS.opening, channelId: null });
+            await expect(h.openings.read()).resolves.toStrictEqual({ ...STORED_WITH_DEPS.opening, channelId: null, fundingTxHash: null });
         });
 
         it("records an empty list of cell deps as given, the caller deciding what it means", async () => {
             const h = harness();
             const recorded = { ...STORED.opening, userLockCellDeps: [] };
             await expect(h.openings.write(INDEX, FUNDED, LOCK, [])).resolves.toStrictEqual(recorded);
-            expect(storedAt(h.storage, KEY)).toStrictEqual({ version: 1, opening: recorded });
+            expect(storedAt(h.storage, KEY)).toStrictEqual({ version: 2, opening: recorded });
             await expect(h.openings.read()).resolves.toStrictEqual(recorded);
         });
 
-        it("replaces another opening, its channel id included", async () => {
-            const h = harness(STORED_WITH_ID);
+        it("replaces another opening, its key, channel, signed tx and outcome included", async () => {
+            const h = harness(withField(STORED_SIGNED, "opening.outcome", { state: "ready" }));
             await h.openings.write(OTHER_INDEX, "20000000000", { ...LOCK, hashType: "data1" });
             expect(storedAt(h.storage, KEY)).toStrictEqual({
-                version: 1,
+                version: 2,
                 opening: {
                     channelIndex: OTHER_INDEX,
                     fundedShannons: "20000000000",
                     userLock: LOCK_HEX.replace(`${"9b".repeat(32)}01`, `${"9b".repeat(32)}02`),
+                    key: null,
                     channelId: null,
+                    fundingTxHash: null,
+                    signedFundingTx: null,
+                    outcome: null,
                 },
             });
+        });
+
+        it("records the host's key", async () => {
+            const h = harness();
+            await expect(h.openings.write(INDEX, FUNDED, LOCK, undefined, OPENING_KEY)).resolves.toStrictEqual({
+                ...STORED.opening,
+                key: OPENING_KEY,
+            });
+            expect(storedAt(h.storage, KEY)).toStrictEqual(withField(STORED, "opening.key", OPENING_KEY));
+        });
+
+        it.each<[string, unknown]>([
+            ["an empty key", ""],
+            ["a key past 128 characters", "k".repeat(129)],
+            ["a key that is not a string", 7],
+        ])("refuses %s, writing nothing", async (_, key) => {
+            const h = harness();
+            await expect(h.openings.write(INDEX, FUNDED, LOCK, undefined, key as string)).rejects.toThrow(
+                new TypeError("openingKey must be a string of 1 to 128 characters"),
+            );
+            expect(h.storage.ops).toEqual([]);
         });
 
         it("writes over a cleared opening", async () => {
@@ -401,6 +532,14 @@ describe("PendingOpeningStore", () => {
             expect(h.storage.ops).toEqual([]);
         });
 
+        it.each<[string, unknown]>([
+            ["an opening under a key", withField(STORED_WITH_ID, "opening.key", OPENING_KEY)],
+            ["an opening the node made ready", withField(STORED_WITH_ID, "opening.outcome", { state: "ready" })],
+            ["an opening the node closed", withField(STORED_WITH_ID, "opening.outcome", { state: "closed", closure: "aborted" })],
+        ])("reads null for %s, however it was asked", async (_, stored) => {
+            await expect(harness(stored).openings.readMatching(FUNDED, LOCK)).resolves.toBeNull();
+        });
+
         it("reads null when nothing is pending", async () => {
             await expect(harness().openings.readMatching(FUNDED, LOCK)).resolves.toBeNull();
             await expect(harness(CLEARED).openings.readMatching(FUNDED, LOCK)).resolves.toBeNull();
@@ -414,35 +553,64 @@ describe("PendingOpeningStore", () => {
         });
     });
 
+    describe("readKeyed", () => {
+        it("reads the opening under the key, whatever it was asked with and however it ended", async () => {
+            const stored = withField(STORED_SIGNED, "opening.outcome", { state: "closed", closure: "force" });
+            const h = harness(stored);
+            await expect(h.openings.readKeyed(OPENING_KEY)).resolves.toStrictEqual(stored.opening);
+            expect(writes(h.storage)).toEqual([]);
+        });
+
+        it.each<[string, unknown]>([
+            ["nothing was ever written", undefined],
+            ["the opening was cleared", CLEARED],
+            ["the opening has no key", STORED_WITH_ID],
+            ["the opening is under another key", withField(STORED_WITH_ID, "opening.key", "deposit-8")],
+        ])("reads null when %s", async (_, stored) => {
+            await expect(harness(stored).openings.readKeyed(OPENING_KEY)).resolves.toBeNull();
+        });
+
+        it("refuses a key that is not one, reading nothing", async () => {
+            const h = harness(STORED_SIGNED);
+            await expect(h.openings.readKeyed("")).rejects.toThrow(new TypeError("openingKey must be a string of 1 to 128 characters"));
+            expect(h.storage.ops).toEqual([]);
+        });
+    });
+
     describe("setChannelId", () => {
-        it("names the channel of the opening under the index", async () => {
+        it("names the channel and funding tx of the opening under the index", async () => {
             const h = harness(STORED);
-            await expect(h.openings.setChannelId(INDEX, CHANNEL_ID)).resolves.toBeUndefined();
+            await expect(h.openings.setChannelId(INDEX, CHANNEL_ID, FUNDING_TX_HASH)).resolves.toBeUndefined();
             expect(storedAt(h.storage, KEY)).toStrictEqual(STORED_WITH_ID);
         });
 
-        it("renames the channel of the opening under the index", async () => {
+        it.each<[string, string, string]>([
+            ["the channel", OTHER_CHANNEL_ID, FUNDING_TX_HASH],
+            ["the funding tx", CHANNEL_ID, OTHER_FUNDING_TX_HASH],
+        ])("renames %s of the opening under the index", async (_, channelId, fundingTxHash) => {
             const h = harness(STORED_WITH_ID);
-            await expect(h.openings.setChannelId(INDEX, OTHER_CHANNEL_ID)).resolves.toBeUndefined();
-            expect(storedAt(h.storage, KEY)).toStrictEqual(withField(STORED_WITH_ID, "opening.channelId", OTHER_CHANNEL_ID));
+            await expect(h.openings.setChannelId(INDEX, channelId, fundingTxHash)).resolves.toBeUndefined();
+            expect(storedAt(h.storage, KEY)).toStrictEqual(
+                withField(withField(STORED_WITH_ID, "opening.channelId", channelId), "opening.fundingTxHash", fundingTxHash),
+            );
         });
 
-        it("writes nothing when the opening already names the channel", async () => {
+        it("writes nothing when the opening already names the channel and its funding tx", async () => {
             const h = harness(STORED_WITH_ID);
-            await expect(h.openings.setChannelId(INDEX, CHANNEL_ID)).resolves.toBeUndefined();
+            await expect(h.openings.setChannelId(INDEX, CHANNEL_ID, FUNDING_TX_HASH)).resolves.toBeUndefined();
             expect(writes(h.storage)).toEqual([]);
         });
 
         it("leaves an opening under another index alone", async () => {
             const h = harness(STORED);
-            await expect(h.openings.setChannelId(OTHER_INDEX, CHANNEL_ID)).resolves.toBeUndefined();
+            await expect(h.openings.setChannelId(OTHER_INDEX, CHANNEL_ID, FUNDING_TX_HASH)).resolves.toBeUndefined();
             expect(writes(h.storage)).toEqual([]);
             expect(storedAt(h.storage, KEY)).toStrictEqual(STORED);
         });
 
         it("leaves an opening under another index alone, even one that names the same channel", async () => {
             const h = harness(STORED_WITH_ID);
-            await expect(h.openings.setChannelId(OTHER_INDEX, CHANNEL_ID)).resolves.toBeUndefined();
+            await expect(h.openings.setChannelId(OTHER_INDEX, CHANNEL_ID, FUNDING_TX_HASH)).resolves.toBeUndefined();
             expect(writes(h.storage)).toEqual([]);
         });
 
@@ -451,72 +619,252 @@ describe("PendingOpeningStore", () => {
             ["the opening was cleared", CLEARED],
         ])("does nothing when %s", async (_, stored) => {
             const h = harness(stored);
-            await expect(h.openings.setChannelId(INDEX, CHANNEL_ID)).resolves.toBeUndefined();
+            await expect(h.openings.setChannelId(INDEX, CHANNEL_ID, FUNDING_TX_HASH)).resolves.toBeUndefined();
             expect(writes(h.storage)).toEqual([]);
         });
 
-        it.each<[string, number, string, Error]>([
+        it.each<[string, number, string, string, Error]>([
             [
                 "a negative index",
                 -1,
                 CHANNEL_ID,
+                FUNDING_TX_HASH,
                 new RangeError(`channelIndex must be an integer between 0 and ${Number.MAX_SAFE_INTEGER}, got -1`),
             ],
             [
                 "a channel id without the 0x prefix",
                 INDEX,
                 "1f".repeat(32),
+                FUNDING_TX_HASH,
                 new TypeError("channel id must be 32 bytes of 0x-prefixed lowercase hex"),
             ],
             [
                 "a channel id one byte short",
                 INDEX,
                 `0x${"1f".repeat(31)}`,
+                FUNDING_TX_HASH,
                 new TypeError("channel id must be 32 bytes of 0x-prefixed lowercase hex"),
             ],
-        ])("refuses %s, reading nothing", async (_, index, channelId, error) => {
+            [
+                "a funding tx hash without the 0x prefix",
+                INDEX,
+                CHANNEL_ID,
+                "3c".repeat(32),
+                new TypeError("fundingTxHash must be 32 bytes of 0x-prefixed lowercase hex"),
+            ],
+        ])("refuses %s, reading nothing", async (_, index, channelId, fundingTxHash, error) => {
             const h = harness(STORED);
-            await expect(h.openings.setChannelId(index, channelId)).rejects.toThrow(error);
+            await expect(h.openings.setChannelId(index, channelId, fundingTxHash)).rejects.toThrow(error);
             expect(h.storage.ops).toEqual([]);
         });
     });
 
-    describe("clear", () => {
-        it("drops the opening that names the channel", async () => {
-            const h = harness(STORED_WITH_ID);
-            await expect(h.openings.clear(CHANNEL_ID)).resolves.toBeUndefined();
-            expect(h.storage.map.get(KEY)).toBe('{"version":1,"opening":null}');
-            await expect(h.openings.read()).resolves.toBeNull();
+    describe("setSignedFundingTx", () => {
+        it("keeps the signed tx of the opening that names the channel, in CKB's JSON shape", async () => {
+            const h = harness(withField(STORED_WITH_ID, "opening.key", OPENING_KEY));
+            await expect(h.openings.setSignedFundingTx(CHANNEL_ID, SIGNED_TX)).resolves.toBeUndefined();
+            expect(storedAt(h.storage, KEY)).toStrictEqual(STORED_SIGNED);
+            const opening = await h.openings.read();
+            if (opening === null) throw new Error("no opening");
+            expect(pendingOpeningSignedTx(opening)).toStrictEqual(SIGNED_TX);
+        });
+
+        it("keeps the first signed tx, writing nothing for a second", async () => {
+            const h = harness(STORED_SIGNED);
+            await h.openings.setSignedFundingTx(CHANNEL_ID, { ...SIGNED_TX, witnesses: [new Uint8Array([9])] });
+            expect(writes(h.storage)).toEqual([]);
+            expect(storedAt(h.storage, KEY)).toStrictEqual(STORED_SIGNED);
         });
 
         it.each<[string, unknown]>([
             ["names another channel", STORED_WITH_ID],
             ["names no channel yet", STORED],
+            ["was cleared", CLEARED],
         ])("leaves an opening that %s alone", async (_, stored) => {
             const h = harness(stored);
-            await expect(h.openings.clear(OTHER_CHANNEL_ID)).resolves.toBeUndefined();
-            expect(writes(h.storage)).toEqual([]);
-            expect(storedAt(h.storage, KEY)).toStrictEqual(stored);
-        });
-
-        it.each<[string, unknown]>([
-            ["nothing was ever written", undefined],
-            ["the opening was cleared", CLEARED],
-        ])("does nothing when %s", async (_, stored) => {
-            const h = harness(stored);
-            await expect(h.openings.clear(CHANNEL_ID)).resolves.toBeUndefined();
+            await h.openings.setSignedFundingTx(stored === STORED_WITH_ID ? OTHER_CHANNEL_ID : CHANNEL_ID, SIGNED_TX);
             expect(writes(h.storage)).toEqual([]);
         });
 
-        it.each<[string, unknown]>([
-            ["no channel id", undefined],
-            ["a channel id without the 0x prefix", "1f".repeat(32)],
-        ])("refuses %s, reading nothing", async (_, channelId) => {
+        it("refuses a tx that is not one, reading nothing", async () => {
             const h = harness(STORED_WITH_ID);
-            await expect(h.openings.clear(channelId as string)).rejects.toThrow(
+            await expect(h.openings.setSignedFundingTx(CHANNEL_ID, { ...SIGNED_TX, version: -1 })).rejects.toThrow(RangeError);
+            expect(h.storage.ops).toEqual([]);
+        });
+
+        it("refuses a channel id that is not one, reading nothing", async () => {
+            const h = harness(STORED_WITH_ID);
+            await expect(h.openings.setSignedFundingTx("1f".repeat(32), SIGNED_TX)).rejects.toThrow(
                 new TypeError("channel id must be 32 bytes of 0x-prefixed lowercase hex"),
             );
             expect(h.storage.ops).toEqual([]);
+        });
+
+        it("reads no signed tx before the host signed", () => {
+            expect(pendingOpeningSignedTx({ ...STORED_WITH_ID.opening } as never)).toBeNull();
+        });
+    });
+
+    describe("readInFlight", () => {
+        it("reads the opening whose signed tx is kept and whose outcome is unknown", async () => {
+            await expect(harness(STORED_SIGNED).openings.readInFlight()).resolves.toMatchObject({
+                key: OPENING_KEY,
+                channelId: CHANNEL_ID,
+            });
+        });
+
+        it.each<[string, unknown]>([
+            ["nothing was written", undefined],
+            ["the opening was cleared", CLEARED],
+            ["the host has not signed", STORED_WITH_ID],
+            ["the opening settled ready", withField(STORED_SIGNED, "opening.outcome", { state: "ready" })],
+            ["the opening settled closed", withField(STORED_SIGNED, "opening.outcome", { state: "closed", closure: "aborted" })],
+        ])("reads none when %s", async (_, stored) => {
+            await expect(harness(stored).openings.readInFlight()).resolves.toBeNull();
+        });
+    });
+
+    describe("exclusive", () => {
+        it("runs a task only once the one before it settled, a failure included", async () => {
+            const { openings } = harness();
+            const order: string[] = [];
+            let release = (): void => undefined;
+            const first = openings.exclusive(async () => {
+                await new Promise<void>((resolve) => {
+                    release = resolve;
+                });
+                order.push("first");
+                throw new Error("first failed");
+            });
+            const second = openings.exclusive(async () => {
+                order.push("second");
+                return 2;
+            });
+            await Promise.resolve();
+            expect(order).toEqual([]);
+            release();
+            await expect(first).rejects.toThrow("first failed");
+            await expect(second).resolves.toBe(2);
+            expect(order).toEqual(["first", "second"]);
+        });
+    });
+
+    describe("settle", () => {
+        it.each<[string, { state: "ready" } | { state: "closed"; closure: "aborted" | null }]>([
+            ["ready", { state: "ready" }],
+            ["closed, aborted", { state: "closed", closure: "aborted" }],
+            ["closed with no closure named", { state: "closed", closure: null }],
+        ])("records the outcome %s of the opening that names the channel, keeping the rest", async (_, outcome) => {
+            const h = harness(STORED_SIGNED);
+            await expect(h.openings.settle(CHANNEL_ID, outcome)).resolves.toBeUndefined();
+            expect(storedAt(h.storage, KEY)).toStrictEqual(withField(STORED_SIGNED, "opening.outcome", outcome));
+        });
+
+        it("keeps the first outcome: a channel ready that later closes stays ready", async () => {
+            const h = harness(withField(STORED_SIGNED, "opening.outcome", { state: "ready" }));
+            await h.openings.settle(CHANNEL_ID, { state: "closed", closure: "cooperative" });
+            expect(writes(h.storage)).toEqual([]);
+        });
+
+        it.each<[string, unknown]>([
+            ["names another channel", STORED_WITH_ID],
+            ["names no channel yet", STORED],
+            ["was cleared", CLEARED],
+        ])("leaves an opening that %s alone", async (_, stored) => {
+            const h = harness(stored);
+            await h.openings.settle(stored === STORED_WITH_ID ? OTHER_CHANNEL_ID : CHANNEL_ID, { state: "ready" });
+            expect(writes(h.storage)).toEqual([]);
+        });
+
+        it("refuses a channel id that is not one, reading nothing", async () => {
+            const h = harness(STORED_WITH_ID);
+            await expect(h.openings.settle("1f".repeat(32), { state: "ready" })).rejects.toThrow(
+                new TypeError("channel id must be 32 bytes of 0x-prefixed lowercase hex"),
+            );
+            expect(h.storage.ops).toEqual([]);
+        });
+    });
+
+    describe("a record of the first version", () => {
+        it("reads as an opening with no key, funding tx, signed tx or outcome", async () => {
+            await expect(harness(V1_STORED).openings.read()).resolves.toStrictEqual({
+                ...V1_STORED.opening,
+                key: null,
+                fundingTxHash: null,
+                signedFundingTx: null,
+                outcome: null,
+            });
+        });
+
+        it("reads a cleared one as none", async () => {
+            await expect(harness({ version: 1, opening: null }).openings.read()).resolves.toBeNull();
+        });
+
+        it("is resumed by a call asked with the same arguments, writing nothing", async () => {
+            const h = harness(V1_STORED);
+            await expect(h.openings.readMatching(FUNDED, LOCK)).resolves.toMatchObject({ channelIndex: INDEX, channelId: CHANNEL_ID });
+            expect(writes(h.storage)).toEqual([]);
+        });
+
+        it("is rewritten in the current version by the first update", async () => {
+            const h = harness(V1_STORED);
+            await h.openings.setChannelId(INDEX, CHANNEL_ID, FUNDING_TX_HASH);
+            expect(storedAt(h.storage, KEY)).toStrictEqual(STORED_WITH_ID);
+        });
+
+        it("is cleared in the current version", async () => {
+            const h = harness(V1_STORED);
+            await h.openings.clearIndex(INDEX);
+            expect(storedAt(h.storage, KEY)).toStrictEqual(CLEARED);
+        });
+
+        it.each<[string, { state: "ready" } | { state: "closed"; closure: "aborted" }]>([
+            ["ready", { state: "ready" }],
+            ["closed, aborted", { state: "closed", closure: "aborted" }],
+        ])("is settled %s in the current version, its funding tx hash still unknown", async (_, outcome) => {
+            const h = harness(V1_STORED);
+            await h.openings.settle(CHANNEL_ID, outcome);
+            expect(storedAt(h.storage, KEY)).toStrictEqual(
+                withField(withField(STORED_WITH_ID, "opening.fundingTxHash", null), "opening.outcome", outcome),
+            );
+        });
+
+        it("names no key, so a keyed read finds nothing", async () => {
+            await expect(harness(V1_STORED).openings.readKeyed(OPENING_KEY)).resolves.toBeNull();
+        });
+
+        it.each<[string, string, unknown]>([
+            ["a negative channel index", "opening.channelIndex", -1],
+            ["an absent channel id", "opening.channelId", undefined],
+            ["an empty lock", "opening.userLock", ""],
+        ])("refuses %s on a read", async (_, path, value) => {
+            await expect(harness(withField(V1_STORED, path, value)).openings.read()).rejects.toThrow(new TypeError(CORRUPT));
+        });
+    });
+
+    describe("the helpers", () => {
+        it.each<[string, unknown]>([
+            ["one character", "k"],
+            ["128 characters", "k".repeat(128)],
+        ])("takes a key of %s", (_, key) => {
+            expect(() => assertSdkOpeningKey(key)).not.toThrow();
+        });
+
+        it.each<[string, unknown]>([
+            ["empty", ""],
+            ["past 128 characters", "k".repeat(129)],
+            ["not a string", 7],
+            ["absent", undefined],
+        ])("refuses a key that is %s", (_, key) => {
+            expect(() => assertSdkOpeningKey(key)).toThrow(new TypeError("openingKey must be a string of 1 to 128 characters"));
+        });
+
+        it("tells the arguments an opening was asked with", () => {
+            const opening = STORED_WITH_DEPS.opening as never;
+            expect(isPendingOpeningAskedWith(opening, FUNDED, LOCK, CELL_DEPS)).toBe(true);
+            expect(isPendingOpeningAskedWith(opening, FUNDED, LOCK)).toBe(false);
+            expect(isPendingOpeningAskedWith(opening, "10000000001", LOCK, CELL_DEPS)).toBe(false);
+            expect(isPendingOpeningAskedWith(opening, FUNDED, { ...LOCK, hashType: "data" }, CELL_DEPS)).toBe(false);
         });
     });
 

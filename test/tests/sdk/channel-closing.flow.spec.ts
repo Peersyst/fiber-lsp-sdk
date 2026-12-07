@@ -1,20 +1,22 @@
-import { hexToBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { Script } from "../../../src/common";
+import { computeTxHash } from "../../../src/digest";
 import type { UnsignedInvoice } from "../../../src/invoice";
 import { encodeInvoice } from "../../../src/invoice";
 import { SignerStore } from "../../../src/policy";
-import { RpcError, RpcTransportError } from "../../../src/rpc";
-import type { SdkChannelInfo, SdkEvent, SdkWatchtowerOptions } from "../../../src/sdk";
+import { RpcError } from "../../../src/rpc";
+import type { SdkChannelClosure, SdkChannelInfo, SdkEvent, SdkWatchtowerOptions } from "../../../src/sdk";
 import { ActivityTracker, FiberLspSdk, SdkError } from "../../../src/sdk";
 import { TimerMock } from "../../mocks/common";
 import { InMemorySignerStorage } from "../../mocks/policy";
 import { flush } from "../../utils/flush";
+import { asArray, asRecord } from "../../utils/json-shape";
 import { signInvoice } from "../../utils/invoice-signing";
 import { forgetSecondSession } from "../../utils/nonce-cap-bypass";
 import { rejection } from "../../utils/rejection";
 import { loadSigningVectors, toCkbCellDep, watchtowerApprovalOf } from "../../utils/signing-vectors";
 import { writes } from "../../utils/stored-records";
-import { FUNDED, LSP_PUBKEY, TENANT_NODE_URL, tenantNode, tick } from "../../utils/tenant-flow";
+import { FUNDED, LSP_PUBKEY, TENANT_NODE_URL, post, tenantNode, tick } from "../../utils/tenant-flow";
 import type { InMemoryTenantNode, TenantNodeForceClose } from "../../utils/tenant-node";
 
 const vectors = loadSigningVectors();
@@ -37,6 +39,7 @@ const FORCE_CLOSE: TenantNodeForceClose = {
 const NOW_MS = 1_791_367_200_000;
 
 const OPENING_INDEX = 1_791_367_200;
+const CLOSING_KEY = `fiber-lsp-sdk:closing:${OPENING_INDEX}`;
 
 const OPENING_CHANNEL_ID = "0x5df11183f0223c41ea85677270eeaf085d3d2fa00f4a35b1b870b7af25b0287f";
 
@@ -96,7 +99,8 @@ const LSP_INVOICE: UnsignedInvoice = {
 
 const LSP_INVOICE_STRING = encodeInvoice(signInvoice(LSP_INVOICE, LSP_SECRET_KEY));
 
-// The opened channel as `listChannels` shows it.
+const FROZEN_TX_HASH = "abe2085121bd6a8d485025206ed2f32edd7c44f1297e59fb06ba5448e6b22d5f";
+
 const LISTED: Omit<SdkChannelInfo, "state"> = {
     channelId: OPENING_CHANNEL_ID,
     localBalanceShannons: "62000000000",
@@ -104,6 +108,19 @@ const LISTED: Omit<SdkChannelInfo, "state"> = {
     offeredTlcBalanceShannons: "0",
     receivedTlcBalanceShannons: "0",
     hasRecord: true,
+    localReservedCkbShannons: "10000000000",
+    fundingTxHash: `0x${FROZEN_TX_HASH}`,
+    closeTxHash: null,
+    remoteCloseScript: PEER_LOCK,
+    closure: null,
+};
+
+const UNRECORDED: Omit<SdkChannelInfo, "state"> = {
+    ...LISTED,
+    hasRecord: false,
+    localReservedCkbShannons: null,
+    fundingTxHash: null,
+    remoteCloseScript: null,
 };
 
 // The tick that signs the close: the channel step's listing, the request signed, then the watchtower's status of the channel, which
@@ -142,7 +159,7 @@ async function opened(watchtower?: SdkWatchtowerOptions): Promise<ClosingFlow> {
     h.sdk.connect();
     await flush();
     // The double compares the funding tx's raw data alone, which the host's witnesses leave as it is.
-    await h.sdk.openChannel(FUNDED, USER_LOCK, (unsigned) => Promise.resolve(unsigned.witnesses));
+    await h.sdk.openChannel("opening-1", FUNDED, USER_LOCK, (unsigned) => Promise.resolve(unsigned.witnesses));
     await tick(h, 3);
     expect(eventsOf(h)).toEqual(["SIGNING SendCommitmentSigned signed", "SIGNING CompleteReceivedCommitment warning", "CHANNEL_READY"]);
     h.events.length = 0;
@@ -211,6 +228,21 @@ async function postShutdown(h: ClosingFlow, params: Record<string, unknown>): Pr
     return JSON.parse(await response.text());
 }
 
+async function nodeCloseTxHash(h: { node: InMemoryTenantNode }): Promise<string> {
+    const answer = asRecord(
+        await post(h.node, { jsonrpc: "2.0", id: 1, method: "list_channels", params: [{ include_closed: true }] }),
+        "answer",
+    );
+    const [listed] = asArray(asRecord(answer.result, "result").channels, "channels");
+    const hash = asRecord(listed, "channels[0]").shutdown_transaction_hash;
+    if (typeof hash !== "string") throw new Error("the node lists no close of the channel");
+    return hash;
+}
+
+async function closedAs(h: { node: InMemoryTenantNode }, closure: SdkChannelClosure, shown = LISTED): Promise<SdkChannelInfo> {
+    return { ...shown, state: "closed", closeTxHash: await nodeCloseTxHash(h), closure };
+}
+
 async function watchedChannels(h: ClosingFlow): Promise<string[]> {
     return Object.keys((await new ActivityTracker(new SignerStore(h.storage)).read()).channels);
 }
@@ -218,6 +250,7 @@ async function watchedChannels(h: ClosingFlow): Promise<string[]> {
 describe("the cooperative close over the tenant node", () => {
     it("closes at the commitment fee rate: the tick the call asks for signs the close, the next announces CHANNEL_CLOSED", async () => {
         const h = await opened();
+        expect(await h.sdk.estimateChannelClose(OPENING_CHANNEL_ID)).toEqual({ feeShannons: "528", returnedShannons: "71999999472" });
         const from = h.node.calls.length;
         await askClose(h);
         // The device's pinned close script, and no fee rate: fiber's default is the commitment's.
@@ -233,7 +266,11 @@ describe("the cooperative close over the tenant node", () => {
             { capacityShannons: 28_500_000_000n, lock: PEER_LOCK },
             { capacityShannons: 71_999_999_472n, lock: USER_LOCK },
         ]);
-        expect(await h.sdk.listChannels()).toEqual([{ ...LISTED, state: "closed" }]);
+        const closingTx = h.node.closingTx;
+        if (closingTx === null) throw new Error("the node asked for no close");
+        expect(await h.sdk.listChannels()).toEqual([
+            { ...LISTED, state: "closed", closeTxHash: `0x${bytesToHex(computeTxHash(closingTx))}`, closure: "cooperative" },
+        ]);
         expect(await watchedChannels(h)).toEqual([]);
         // Nothing left to poll: the device calls the node for nothing, so the LSP may evict it.
         expect(JSON.parse(h.storage.map.get("fiber-lsp-sdk:device-channels") ?? "null")).toEqual({ version: 1, channelIds: [] });
@@ -296,7 +333,7 @@ describe("the cooperative close over the tenant node", () => {
             code: -32000,
             message: "Invalid state: Unable to process shutdown command, as there are pending outbound tlcs",
         });
-        expect(methods(h, from)).toEqual(["shutdown_channel"]);
+        expect(methods(h, from)).toEqual(["shutdown_channel", "list_channels"]);
         expect(await watchedChannels(h)).toEqual([OPENING_CHANNEL_ID]);
         expect(await h.sdk.listChannels()).toEqual([{ ...LISTED, state: "ready", offeredTlcBalanceShannons: "1000000000" }]);
     });
@@ -312,21 +349,30 @@ describe("the cooperative close over the tenant node", () => {
             "CompleteReceivedCommitment Commitment@3 Applied",
             "SendRevokeAndAck Revocation@2 Applied",
         ]);
+        // The offered TLC taken out of the balance: what the close pays once the payee fulfils it.
+        expect(await h.sdk.estimateChannelClose(OPENING_CHANNEL_ID)).toEqual({ feeShannons: "528", returnedShannons: "70999999472" });
         await askClose(h);
         await tick(h);
         // Both shutdowns are exchanged; fiber asks for the close only once no TLC is left.
         expect(requests(h)).toHaveLength(4);
         expect(await h.sdk.listChannels()).toEqual([{ ...LISTED, state: "closing", offeredTlcBalanceShannons: "1000000000" }]);
+        expect(await rejection(h.sdk.estimateChannelClose(OPENING_CHANNEL_ID))).toEqual(
+            new SdkError(
+                "channel_not_ready",
+                `the node lists channel ${OPENING_CHANNEL_ID} as ShuttingDown: a cooperative close needs it ready`,
+            ),
+        );
+        // Asked again while the node closes it: fiber refuses the second shutdown, and the listing shows the close is the node's.
         const again = h.node.calls.length;
-        const error = await rejection(h.sdk.closeChannel(OPENING_CHANNEL_ID));
-        expect(error).toBeInstanceOf(RpcError);
-        expect(error).toMatchObject({
-            method: "shutdown_channel",
-            code: -32000,
-            message:
-                "Invalid state: Trying to send shutdown message while in invalid state ShuttingDown(ShuttingDownFlags(OUR_SHUTDOWN_SENT | THEIR_SHUTDOWN_SENT))",
+        await expect(h.sdk.closeChannel(OPENING_CHANNEL_ID)).resolves.toBeUndefined();
+        expect(methods(h, again).slice(0, 2)).toEqual(["shutdown_channel", "list_channels"]);
+        expect(await h.sdk.getChannelClosing(OPENING_CHANNEL_ID)).toEqual({
+            state: "closing",
+            requestedAtMs: NOW_MS,
+            closure: null,
+            closeTxHash: null,
+            localSettledShannons: "72000000000",
         });
-        expect(methods(h, again)).toEqual(["shutdown_channel"]);
         h.node.fulfil(PAYMENT_HASH.slice(2), PREIMAGE);
         await tick(h, 5);
         expect(requests(h).slice(4)).toEqual([
@@ -357,7 +403,11 @@ describe("the cooperative close over the tenant node", () => {
             "CHANNEL_CLOSED opening",
         ]);
         expect(await h.sdk.listChannels()).toEqual([
-            { ...LISTED, state: "closed", localBalanceShannons: "61000000000", remoteBalanceShannons: "19500000000" },
+            {
+                ...(await closedAs(h, "cooperative")),
+                localBalanceShannons: "61000000000",
+                remoteBalanceShannons: "19500000000",
+            },
         ]);
     });
 
@@ -375,10 +425,10 @@ describe("the cooperative close over the tenant node", () => {
         expect(methods(h, from)).toEqual(["list_channels", ...CLOSE_TICK, ...CLOSED_TICK]);
         expect(requests(h)).toEqual(["SendClosingSigned Commitment@2 Applied"]);
         expect(eventsOf(h)).toEqual(["SIGNING SendClosingSigned signed", "CHANNEL_CLOSED opening"]);
-        expect(await h.sdk.listChannels()).toEqual([{ ...LISTED, state: "closed" }]);
+        expect(await h.sdk.listChannels()).toEqual([await closedAs(h, "cooperative")]);
     });
 
-    it("refuses the close of a peer that changes its close script, the channel staying closing, where closeChannel gets fiber's invalid state", async () => {
+    it("refuses the close of a peer that changes its close script, the channel staying closing, where closeChannel settles on the listing", async () => {
         const h = await opened();
         h.node.peerShutdown({ closeScript: OTHER_PEER_LOCK });
         await tick(h, 2);
@@ -393,19 +443,12 @@ describe("the cooperative close over the tenant node", () => {
         });
         expect(await h.sdk.listChannels()).toEqual([{ ...LISTED, state: "closing" }]);
         const from = h.node.calls.length;
-        const error = await rejection(h.sdk.closeChannel(OPENING_CHANNEL_ID));
-        expect(error).toBeInstanceOf(RpcError);
-        expect(error).toMatchObject({
-            method: "shutdown_channel",
-            code: -32000,
-            message:
-                "Invalid state: Trying to send shutdown message while in invalid state ShuttingDown(ShuttingDownFlags(OUR_SHUTDOWN_SENT | THEIR_SHUTDOWN_SENT | DROPPING_PENDING))",
-        });
-        expect(methods(h, from)).toEqual(["shutdown_channel"]);
+        await expect(h.sdk.closeChannel(OPENING_CHANNEL_ID)).resolves.toBeUndefined();
+        expect(methods(h, from).slice(0, 2)).toEqual(["shutdown_channel", "list_channels"]);
         expect(await watchedChannels(h)).toEqual([OPENING_CHANNEL_ID]);
     });
 
-    it("throws fiber's channel not found for a close past the confirmed one, writing nothing and announcing no second CHANNEL_CLOSED", async () => {
+    it("settles a close asked past the confirmed one on the listing, writing nothing and announcing no second CHANNEL_CLOSED", async () => {
         const h = await opened();
         await askClose(h);
         await tick(h);
@@ -413,36 +456,24 @@ describe("the cooperative close over the tenant node", () => {
         expect(await watchedChannels(h)).toEqual([]);
         const from = h.node.calls.length;
         h.storage.ops.splice(0);
-        const error = await rejection(h.sdk.closeChannel(OPENING_CHANNEL_ID));
-        expect(error).toBeInstanceOf(RpcError);
-        expect(error).toMatchObject({
-            method: "shutdown_channel",
-            code: -32000,
-            message: `Channel not found error: Hash256(${OPENING_CHANNEL_ID})`,
-        });
+        await expect(h.sdk.closeChannel(OPENING_CHANNEL_ID)).resolves.toBeUndefined();
         await flush();
-        expect(methods(h, from)).toEqual(["shutdown_channel"]);
+        expect(methods(h, from).slice(0, 2)).toEqual(["shutdown_channel", "list_channels"]);
         expect(writes(h.storage)).toEqual([]);
         await tick(h, 2);
         expect(eventsOf(h)).toEqual(["SIGNING SendClosingSigned signed", "CHANNEL_CLOSED opening"]);
         expect(await watchedChannels(h)).toEqual([]);
     });
 
-    it("leaves a close whose answer is lost to the opening's watch, which signs it and announces CHANNEL_CLOSED", async () => {
+    it("settles a close whose answer is lost once the node lists it closing, the opening's watch signing it and announcing CHANNEL_CLOSED", async () => {
         const h = await opened();
         const from = h.node.calls.length;
         h.storage.ops.splice(0);
         h.node.dropNextAnswer("shutdown_channel");
-        const error = await rejection(h.sdk.closeChannel(OPENING_CHANNEL_ID));
-        expect(error).toBeInstanceOf(RpcTransportError);
-        expect(error).toMatchObject({ message: "shutdown_channel: the request failed" });
-        await flush();
-        // The node ran the close, but the call asks no tick: the next one finds it.
-        expect(methods(h, from)).toEqual(["shutdown_channel"]);
-        expect(writes(h.storage)).toEqual([]);
-        expect(await watchedChannels(h)).toEqual([OPENING_CHANNEL_ID]);
+        await expect(h.sdk.closeChannel(OPENING_CHANNEL_ID)).resolves.toBeUndefined();
+        expect(methods(h, from).slice(0, 2)).toEqual(["shutdown_channel", "list_channels"]);
+        expect(writes(h.storage)).toEqual([CLOSING_KEY]);
         await tick(h, 2);
-        expect(methods(h, from)).toEqual(["shutdown_channel", ...CLOSE_TICK, ...CLOSED_TICK]);
         expect(eventsOf(h)).toEqual(["SIGNING SendClosingSigned signed", "CHANNEL_CLOSED opening"]);
         expect(await watchedChannels(h)).toEqual([]);
     });
@@ -459,7 +490,8 @@ describe("the cooperative close over the tenant node", () => {
             message: "Invalid parameter: Fee rate 999 shannons/KW is less than commitment fee rate 1000",
         });
         await flush();
-        expect(methods(h, from)).toEqual(["shutdown_channel"]);
+        expect(methods(h, from)).toEqual(["shutdown_channel", "list_channels"]);
+        expect(await h.sdk.getChannelClosing(OPENING_CHANNEL_ID)).toBeNull();
         expect(writes(h.storage)).toEqual([]);
         expect(await h.sdk.listChannels()).toEqual([{ ...LISTED, state: "ready" }]);
         expect(eventsOf(h)).toEqual([]);
@@ -499,7 +531,10 @@ describe("the forced close over the tenant node", () => {
         expect(eventsOf(h)).toEqual(["CHANNEL_CLOSED opening", "WATCHTOWER_SIGNING signed"]);
         expect(requests(h)).toEqual([]);
         expect(h.node.onchain.map((tx) => `${tx.by} ${tx.what}`)).toEqual(["node local commitment", "node settlement"]);
-        expect(await h.sdk.listChannels()).toEqual([{ ...LISTED, state: "closed" }]);
+        // The close's hash is the commitment's, which the node put on chain.
+        expect(await h.sdk.listChannels()).toEqual([
+            { ...LISTED, state: "closed", closeTxHash: `0x${h.node.onchain[0]?.txHash}`, closure: "force" },
+        ]);
     });
 
     it("settles after the host approves the watchtower's destination later: the same facade signs the spend the node kept waiting", async () => {
@@ -532,7 +567,7 @@ describe("the forced close over the tenant node", () => {
         });
         const events: SdkEvent[] = [];
         lost.onEvent((event) => events.push(event));
-        expect(await lost.listChannels()).toEqual([{ ...LISTED, state: "ready", hasRecord: false }]);
+        expect(await lost.listChannels()).toEqual([{ ...UNRECORDED, state: "ready" }]);
         const from = h.node.calls.length;
         await lost.forceCloseChannel(OPENING_CHANNEL_ID);
         await flush();
@@ -542,7 +577,7 @@ describe("the forced close over the tenant node", () => {
         lost.connect();
         await tick({ timer: lostTimer }, 3);
         expect(methods(h, from)).toEqual(["shutdown_channel"]);
-        expect(await lost.listChannels()).toEqual([{ ...LISTED, state: "closed", hasRecord: false }]);
+        expect(await lost.listChannels()).toEqual([await closedAs(h, "force", UNRECORDED)]);
         expect(events).toEqual([]);
     });
 
@@ -606,7 +641,7 @@ describe("the tenant node's shutdown_channel", () => {
         expect(await postShutdown(h, { force: true })).toEqual({ jsonrpc: "2.0", id: 1, result: null });
         h.node.confirmForceClose(FORCE_CLOSE);
         await tick(h, 2);
-        expect(await h.sdk.listChannels()).toEqual([{ ...LISTED, state: "closed" }]);
+        expect(await h.sdk.listChannels()).toEqual([await closedAs(h, "force")]);
     });
 
     it("refuses to force close a closed channel with fiber's invalid state, in either way it closed", async () => {

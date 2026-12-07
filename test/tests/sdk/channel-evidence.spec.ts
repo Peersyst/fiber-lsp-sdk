@@ -1,7 +1,7 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { ChannelPolicyRecord } from "../../../src/policy";
 import { CHANNEL_ALIAS_KEY_PREFIX, CHANNEL_RECORD_KEY_PREFIX, PolicyEngine, SignerStore } from "../../../src/policy";
-import { SdkError, readSdkChannelEvidence } from "../../../src/sdk";
+import { SdkError, readSdkChannelEvidence, resolveSdkChannelRecord } from "../../../src/sdk";
 import { AsyncInMemorySignerStorage, InMemorySignerStorage } from "../../mocks/policy";
 import { rejection } from "../../utils/rejection";
 
@@ -249,6 +249,35 @@ describe("readSdkChannelEvidence", () => {
         const h = await registered();
         h.storage.ops.length = 0;
         await expect(readSdkChannelEvidence(h.store, channelId as string)).rejects.toEqual(
+            new TypeError("channelId must be 32 bytes of 0x-prefixed lowercase hex"),
+        );
+        expect(h.storage.ops).toEqual([]);
+    });
+});
+
+describe("resolveSdkChannelRecord", () => {
+    it.each<[string, string]>([
+        ["its first name", CHANNEL_ID],
+        ["the name the handshake moved it to", RENAMED_ID],
+    ])("reads the record and its index under %s", async (_, channelId) => {
+        const h = await registered();
+        await h.store.claimChannelAlias(RENAMED_ID, CHANNEL_INDEX);
+        const resolved = await resolveSdkChannelRecord(h.store, channelId);
+        expect(resolved.channelIndex).toBe(CHANNEL_INDEX);
+        expect(resolved.record).toStrictEqual(await recordOf(h));
+    });
+
+    it("refuses a channel this device never registered as unknown_channel", async () => {
+        const h = await registered();
+        const error = await rejection(resolveSdkChannelRecord(h.store, UNKNOWN_ID));
+        expect(error).toBeInstanceOf(SdkError);
+        expect(error).toMatchObject({ code: "unknown_channel" });
+    });
+
+    it("refuses a channel id that is not one, reading nothing", async () => {
+        const h = await registered();
+        h.storage.ops.splice(0);
+        await expect(resolveSdkChannelRecord(h.store, UNKNOWN_ID.slice(2))).rejects.toThrow(
             new TypeError("channelId must be 32 bytes of 0x-prefixed lowercase hex"),
         );
         expect(h.storage.ops).toEqual([]);

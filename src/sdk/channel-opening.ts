@@ -1,3 +1,4 @@
+import { bytesToHex } from "@noble/hashes/utils.js";
 import type { CellDep, Script, Transaction } from "../common";
 import {
     HASH256_LENGTH,
@@ -10,20 +11,37 @@ import {
     copyTransaction,
     isPlainObject,
 } from "../common";
-import { computeTxHash } from "../digest";
-import { ChannelPinError, ChannelRegistrationError, assertChannelOpening } from "../policy";
-import type { OpenTenantChannelResult } from "../rpc";
-import { assertWireHexBytes } from "../wire";
+import { computeTxHash, tenantTemporaryChannelId } from "../digest";
+import { ChannelPinError, ChannelRegistrationError, assertChannelOpening, reservedCkbShannons } from "../policy";
+import type { ChannelOpenSignerMaterial, FiberRpcClient, OpenTenantChannelResult, RpcListedChannelState } from "../rpc";
+import { WIRE_HEX_PREFIX, assertWireHexBytes } from "../wire";
 import { readSdkChannelRecord } from "./channel-evidence";
-import { assertUserLockCellDeps } from "./pending-opening";
-import { DEFAULT_COMMITMENT_DELAY_EPOCH, DEFAULT_COMMITMENT_FEE_RATE, FUNDING_OUTPUT_INDEX } from "./sdk.constants";
+import { assertSdkOpeningKey, assertUserLockCellDeps, isPendingOpeningAskedWith, pendingOpeningSignedTx } from "./pending-opening";
+import {
+    DEFAULT_COMMITMENT_DELAY_EPOCH,
+    DEFAULT_COMMITMENT_FEE_RATE,
+    FUNDING_OUTPUT_INDEX,
+    SDK_FUNDING_BUILD_FAILED_ERRORS,
+    SDK_FUNDING_RESUBMITTED_ERROR,
+    SDK_OPENING_ACCEPT_RECHECK_MS,
+    SDK_OPENING_INTERRUPTED_ERROR,
+    SDK_UNACCEPTED_OPENING_STATE,
+} from "./sdk.constants";
 import { SdkError } from "./sdk.error";
-import type { PendingOpening, SdkChannelOpening, SdkContext, SdkOpeningPins, SdkSignFundingInputs } from "./sdk.types";
-import { checkTenantOpening, describeSdkFailure } from "./utils";
+import type {
+    PendingOpening,
+    SdkChannelOpening,
+    SdkChannelReserves,
+    SdkContext,
+    SdkOpenedChannel,
+    SdkOpeningPins,
+    SdkSignFundingInputs,
+} from "./sdk.types";
+import { checkTenantOpening, describeSdkFailure, isAnyFiberRefusal } from "./utils";
 
 export type SdkChannelOpeningOptions = Pick<
     SdkContext,
-    "network" | "lspPubkey" | "store" | "rpc" | "policy" | "dispatch" | "allocator" | "activity" | "channels" | "openings"
+    "network" | "lspPubkey" | "timer" | "store" | "rpc" | "policy" | "dispatch" | "allocator" | "activity" | "channels" | "openings"
 >;
 
 export type SdkFundingSubmissionOptions = Pick<SdkContext, "store" | "rpc" | "policy">;
@@ -47,11 +65,12 @@ export async function prepareSdkChannelOpen(
 ): Promise<SdkChannelOpening> {
     assertOpeningArguments(amountShannons, userLock);
     assertUserLockCellDeps(userLockCellDeps);
-    return openWithNode(options, copyOpeningArguments(amountShannons, userLock, userLockCellDeps));
+    const args = copyOpeningArguments(amountShannons, userLock, userLockCellDeps);
+    return options.openings.exclusive(() => openWithNode(options, args, null));
 }
 
 /**
- * Hands the node the funding tx the host signed, once it is the one the device froze.
+ * Hands the node the funding tx the host signed, once it is the one the device froze; a second submission counts as delivered.
  * @param options The store and the policy that pin the funding cell, and the node's client.
  * @param channelId The channel, as the opening named it.
  * @param signedTx The funding tx, its inputs signed.
@@ -74,33 +93,106 @@ export async function submitSdkFundingTx(options: SdkFundingSubmissionOptions, c
             cause: error,
         });
     }
-    await options.rpc.submitSignedFundingTx({ channelId, signedFundingTx: tx });
+    try {
+        await options.rpc.submitSignedFundingTx({ channelId, signedFundingTx: tx });
+    } catch (error) {
+        // The pin above holds the node to this very tx, so the one it already took is this one.
+        if (!isAnyFiberRefusal(error, [SDK_FUNDING_RESUBMITTED_ERROR])) throw error;
+    }
 }
 
 /**
- * Opens a channel in one call: the opening, the host's signature of the funding inputs, and the submission.
+ * Opens a channel in one call under the host's key; a retry with it resumes the opening or returns its result.
  * @param options What the opening reads and writes.
+ * @param openingKey The host's key for this opening.
  * @param amountShannons What the user pays in, reserve included, in decimal shannons.
  * @param userLock The lock that funds the channel and that the device's side of a close pays to.
  * @param signFundingInputs The host's signer, handed a copy of the unsigned funding tx.
  * @param userLockCellDeps The cell deps the node needs to spend the user's lock, when the chain's defaults lack them.
- * @returns The channel id.
+ * @returns The channel, its funding tx's hash and the signed tx the node took.
  */
 export async function openSdkChannel(
     options: SdkChannelOpeningOptions,
+    openingKey: string,
     amountShannons: string,
     userLock: Script,
     signFundingInputs: SdkSignFundingInputs,
     userLockCellDeps?: CellDep[],
-): Promise<string> {
+): Promise<SdkOpenedChannel> {
+    assertSdkOpeningKey(openingKey);
     assertOpeningArguments(amountShannons, userLock);
     assertFunction("signFundingInputs", signFundingInputs);
     assertUserLockCellDeps(userLockCellDeps);
-    const opening = await openWithNode(options, copyOpeningArguments(amountShannons, userLock, userLockCellDeps));
-    const witnesses = await signFundingInputs(copyTransaction(opening.unsignedFundingTx));
-    assertFundingWitnesses("signFundingInputs result", witnesses);
-    await submitSdkFundingTx(options, opening.channelId, { ...opening.unsignedFundingTx, witnesses });
-    return opening.channelId;
+    const args = copyOpeningArguments(amountShannons, userLock, userLockCellDeps);
+    return options.openings.exclusive(async () => {
+        const held = await options.openings.readKeyed(openingKey);
+        if (held !== null) {
+            if (!isPendingOpeningAskedWith(held, args.amountShannons, args.userLock, args.userLockCellDeps)) {
+                throw new SdkError("opening_key_conflict", `opening key ${openingKey} names an opening asked with other arguments`);
+            }
+            const delivered = await deliverHeldOpening(options, held);
+            if (delivered !== null) return delivered;
+        }
+        const opening = await openWithNode(options, args, openingKey);
+        const witnesses = await signFundingInputs(copyTransaction(opening.unsignedFundingTx));
+        assertFundingWitnesses("signFundingInputs result", witnesses);
+        const signedTx: Transaction = { ...opening.unsignedFundingTx, witnesses };
+        // Kept before it leaves: a retry after a lost answer delivers this tx again instead of asking for another signature.
+        await options.openings.setSignedFundingTx(opening.channelId, signedTx);
+        await submitSdkFundingTx(options, opening.channelId, signedTx);
+        return { channelId: opening.channelId, fundingTxHash: opening.fundingTxHash, fundingTx: copyTransaction(signedTx) };
+    });
+}
+
+/**
+ * Delivers again the signed funding tx kept under the host's key, never signing and never starting an opening.
+ * @param options What the opening reads and writes.
+ * @param openingKey The host's key.
+ * @returns The opening's result, or `null` when the key holds no signed opening.
+ */
+export async function redeliverSdkChannelOpening(options: SdkChannelOpeningOptions, openingKey: string): Promise<SdkOpenedChannel | null> {
+    assertSdkOpeningKey(openingKey);
+    return options.openings.exclusive(async () => {
+        const held = await options.openings.readKeyed(openingKey);
+        return held === null || held.signedFundingTx === null ? null : deliverHeldOpening(options, held);
+    });
+}
+
+/**
+ * Delivers a held signed opening again unless the node already settled it, and hands back its result.
+ * @param options What the opening reads and writes.
+ * @param held The opening recorded under the key.
+ * @returns The result, or `null` when the opening is to be asked of the node, one closed unsigned dropped first.
+ */
+async function deliverHeldOpening(options: SdkChannelOpeningOptions, held: PendingOpening): Promise<SdkOpenedChannel | null> {
+    const signedTx = pendingOpeningSignedTx(held);
+    const { channelId, fundingTxHash, outcome } = held;
+    if (signedTx === null || channelId === null || fundingTxHash === null) {
+        if (outcome?.state === "ready") {
+            throw new SdkError(
+                "opening_conflict",
+                `channel ${String(channelId)} is ready though the device kept no signed funding tx for it`,
+            );
+        }
+        // Closed before the host signed: fiber aborted it, so the key starts over under a fresh index.
+        if (outcome !== null) await dropOpening(options, held);
+        return null;
+    }
+    if (outcome === null) await submitSdkFundingTx(options, channelId, signedTx);
+    return { channelId, fundingTxHash, fundingTx: signedTx };
+}
+
+/**
+ * Computes the device's reserve on a channel the lock would fund, under each lock layout the node's first commitment may pick.
+ * @param userLock The lock that would fund the channel.
+ * @returns The reserve under each layout, in decimal shannons.
+ */
+export function computeSdkChannelReserves(userLock: Script): SdkChannelReserves {
+    assertScript("userLock", userLock);
+    return {
+        legacy: reservedCkbShannons(userLock, "legacy").toString(),
+        fullPaymentHash: reservedCkbShannons(userLock, "fullPaymentHash").toString(),
+    };
 }
 
 /**
@@ -133,25 +225,15 @@ function copyOpeningArguments(amountShannons: string, userLock: Script, userLock
  * Runs the opening with the node over the pending one it resumes or a fresh one, then names and pins the answer.
  * @param options What the opening reads and writes.
  * @param args The opening's arguments, checked and copied.
+ * @param key The host's key, `null` for none.
  * @returns The opening, every part the node's freshly read answer.
  */
-async function openWithNode(options: SdkChannelOpeningOptions, args: OpeningArguments): Promise<SdkChannelOpening> {
-    const { network, lspPubkey, rpc, dispatch, openings } = options;
-    const { amountShannons, userLock, userLockCellDeps } = args;
-    const opening = (await resumableOpening(options, args)) ?? (await startOpening(options, args));
+async function openWithNode(options: SdkChannelOpeningOptions, args: OpeningArguments, key: string | null): Promise<SdkChannelOpening> {
+    const { network, dispatch, openings } = options;
+    const { amountShannons, userLock } = args;
+    const opening = (await resumableOpening(options, args, key)) ?? (await startOpening(options, args, key));
     const { material } = dispatch.prepareChannelOpen(opening.channelIndex, amountShannons, userLock);
-    // Kept whatever this throws: an error cannot be told from fiber's interruption, whose remedy is this same request, and a
-    // final refusal only repeats.
-    const answer = await rpc.openTenantChannel({
-        peerPubkey: lspPubkey,
-        fundingAmountShannons: amountShannons,
-        shutdownScript: userLock,
-        fundingLockScript: userLock,
-        fundingLockScriptCellDeps: userLockCellDeps,
-        commitmentDelayEpoch: DEFAULT_COMMITMENT_DELAY_EPOCH,
-        commitmentFeeRate: DEFAULT_COMMITMENT_FEE_RATE,
-        signerMaterial: material,
-    });
+    const answer = await askOpening(options, opening, args, material);
     let pins: SdkOpeningPins;
     try {
         pins = checkTenantOpening(
@@ -170,21 +252,126 @@ async function openWithNode(options: SdkChannelOpeningOptions, args: OpeningArgu
         // The answer arrives decoded, so the check's only failure is its own opening_rejected.
         throw await refuseOpening(options, opening, error as SdkError);
     }
+    const fundingTxHash = computeTxHash(answer.unsignedFundingTx);
+    const fundingTxHashHex = WIRE_HEX_PREFIX + bytesToHex(fundingTxHash);
     // Named before the pins, so an opening that fails past here, unwatched, is one the next same call's abort check can drop.
-    await openings.setChannelId(opening.channelIndex, answer.channelId);
-    await pinOpening(options, opening, userLock, answer, pins);
-    return { channelId: answer.channelId, unsignedFundingTx: answer.unsignedFundingTx, openingContext: answer.openingContext };
+    await openings.setChannelId(opening.channelIndex, answer.channelId, fundingTxHashHex);
+    await pinOpening(options, opening, userLock, answer, pins, fundingTxHash);
+    return {
+        channelId: answer.channelId,
+        fundingTxHash: fundingTxHashHex,
+        unsignedFundingTx: answer.unsignedFundingTx,
+        openingContext: answer.openingContext,
+    };
 }
 
 /**
- * Reads the pending opening a call with the same arguments resumes, dropping one the node aborted.
+ * Asks the node for the opening, dropping it when fiber failed to build its funding tx or the LSP did not accept it.
+ * @param options What the opening reads and writes.
+ * @param opening The pending opening.
+ * @param args The opening's arguments.
+ * @param material The signer material of the opening's index.
+ * @returns The node's answer.
+ */
+async function askOpening(
+    options: SdkChannelOpeningOptions,
+    opening: PendingOpening,
+    args: OpeningArguments,
+    material: ChannelOpenSignerMaterial,
+): Promise<OpenTenantChannelResult> {
+    try {
+        return await options.rpc.openTenantChannel({
+            peerPubkey: options.lspPubkey,
+            fundingAmountShannons: args.amountShannons,
+            shutdownScript: args.userLock,
+            fundingLockScript: args.userLock,
+            fundingLockScriptCellDeps: args.userLockCellDeps,
+            commitmentDelayEpoch: DEFAULT_COMMITMENT_DELAY_EPOCH,
+            commitmentFeeRate: DEFAULT_COMMITMENT_FEE_RATE,
+            signerMaterial: material,
+        });
+    } catch (error) {
+        // Fiber holds every identical request on that signer until it aborts the channel: only a fresh index opens at once.
+        if (isAnyFiberRefusal(error, SDK_FUNDING_BUILD_FAILED_ERRORS)) {
+            const what = "the node could not build the opening's funding tx, so the next call opens under a fresh index";
+            throw await refuseOpening(
+                options,
+                opening,
+                new SdkError("funding_build_failed", describeSdkFailure(what, error), { cause: error }),
+            );
+        }
+        // Unanswered, an opening the LSP never accepted waits again on every same request, until fiber aborts it.
+        if (
+            opening.channelId === null &&
+            isAnyFiberRefusal(error, [SDK_OPENING_INTERRUPTED_ERROR]) &&
+            (await isUnacceptedOpening(options, material.tlcBaseKey))
+        ) {
+            const what = "the LSP did not accept the opening, so the next call opens under a fresh index";
+            throw await refuseOpening(
+                options,
+                opening,
+                new SdkError("opening_not_accepted", describeSdkFailure(what, error), { cause: error }),
+            );
+        }
+        // Kept on any other error: it cannot be told from fiber's interruption, whose remedy is this same request.
+        throw error;
+    }
+}
+
+/**
+ * Tells whether the node lists the opening unaccepted under its temporary id twice, a wait apart.
+ * @param options The node's client and the timer.
+ * @param tlcBasePubkey The opening's TLC base key.
+ * @returns Whether the LSP has not accepted it; `false` when a listing fails.
+ */
+async function isUnacceptedOpening(options: Pick<SdkChannelOpeningOptions, "rpc" | "timer">, tlcBasePubkey: Uint8Array): Promise<boolean> {
+    const temporaryId = tenantTemporaryChannelId(tlcBasePubkey);
+    if (!(await listsUnacceptedOpening(options.rpc, temporaryId))) return false;
+    await new Promise<void>((resolve) => options.timer.schedule(resolve, SDK_OPENING_ACCEPT_RECHECK_MS));
+    return listsUnacceptedOpening(options.rpc, temporaryId);
+}
+
+/**
+ * Tells whether the node's pending channels list one unaccepted under the temporary id.
+ * @param rpc The node's client.
+ * @param temporaryId The opening's temporary id.
+ * @returns Whether it is listed so; `false` when the listing fails.
+ */
+async function listsUnacceptedOpening(rpc: FiberRpcClient, temporaryId: string): Promise<boolean> {
+    let pending: RpcListedChannelState[];
+    try {
+        pending = await rpc.listChannelStates({ filter: "only_pending" });
+    } catch {
+        // The interruption is what the host acts on, and the same request then resumes the opening as before.
+        return false;
+    }
+    const { stateName, stateFlags } = SDK_UNACCEPTED_OPENING_STATE;
+    return pending.some(
+        (channel) =>
+            channel.channelId === temporaryId &&
+            channel.stateName === stateName &&
+            channel.stateFlags.length === stateFlags.length &&
+            stateFlags.every((flag) => channel.stateFlags.includes(flag)),
+    );
+}
+
+/**
+ * Reads the pending opening a call resumes, under the host's key or else asked with the same arguments, dropping one the node aborted.
  * @param options What the opening reads and writes.
  * @param args The opening's arguments.
+ * @param key The host's key, `null` for none.
  * @returns The opening to resume, or `null` when a fresh one is due.
  */
-async function resumableOpening(options: SdkChannelOpeningOptions, args: OpeningArguments): Promise<PendingOpening | null> {
+async function resumableOpening(
+    options: SdkChannelOpeningOptions,
+    args: OpeningArguments,
+    key: string | null,
+): Promise<PendingOpening | null> {
     const { rpc, openings } = options;
-    const opening = await openings.readMatching(args.amountShannons, args.userLock, args.userLockCellDeps);
+    const opening =
+        key === null
+            ? await openings.readMatching(args.amountShannons, args.userLock, args.userLockCellDeps)
+            : await openings.readKeyed(key);
     if (opening === null || opening.channelId === null) return opening;
     const { channelId } = opening;
     // Fiber aborts an opening left unfunded, and then lists it, closed, only among the pending ones.
@@ -198,11 +385,20 @@ async function resumableOpening(options: SdkChannelOpeningOptions, args: Opening
  * Allocates a fresh index and records the opening under it, replacing any other pending one.
  * @param options What the opening reads and writes.
  * @param args The opening's arguments.
+ * @param key The host's key, `null` for none.
  * @returns The opening, with no channel yet.
  */
-async function startOpening(options: SdkChannelOpeningOptions, args: OpeningArguments): Promise<PendingOpening> {
+async function startOpening(options: SdkChannelOpeningOptions, args: OpeningArguments, key: string | null): Promise<PendingOpening> {
+    const inFlight = await options.openings.readInFlight();
+    if (inFlight !== null) {
+        // Replacing it would drop the only record of a funding tx the node may still confirm.
+        throw new SdkError(
+            "opening_in_flight",
+            `the opening under key ${String(inFlight.key)} delivered its funding tx and has not settled; getChannelOpening settles it`,
+        );
+    }
     const channelIndex = await options.allocator.allocateChannelIndex();
-    return options.openings.write(channelIndex, args.amountShannons, args.userLock, args.userLockCellDeps);
+    return options.openings.write(channelIndex, args.amountShannons, args.userLock, args.userLockCellDeps, key);
 }
 
 /**
@@ -212,6 +408,7 @@ async function startOpening(options: SdkChannelOpeningOptions, args: OpeningArgu
  * @param userLock The user's lock, the device's close script.
  * @param answer The node's checked answer.
  * @param pins What the check read from it.
+ * @param fundingTxHash The hash of the funding tx the answer froze.
  */
 async function pinOpening(
     options: SdkChannelOpeningOptions,
@@ -219,14 +416,14 @@ async function pinOpening(
     userLock: Script,
     answer: OpenTenantChannelResult,
     pins: SdkOpeningPins,
+    fundingTxHash: Uint8Array,
 ): Promise<void> {
     const { policy, activity, channels } = options;
     const { channelId } = answer;
     try {
         await policy.registerChannel(channelId, opening.channelIndex, opening.fundedShannons, userLock);
         await policy.pinChannelTerms(channelId, pins.terms);
-        const fundingOutPoint = { txHash: computeTxHash(answer.unsignedFundingTx), index: FUNDING_OUTPUT_INDEX };
-        await policy.pinFundingCell(channelId, fundingOutPoint, pins.fundingCapacityShannons);
+        await policy.pinFundingCell(channelId, { txHash: fundingTxHash, index: FUNDING_OUTPUT_INDEX }, pins.fundingCapacityShannons);
     } catch (error) {
         // Any other failure, a broken store's included, is not the node's answer: the pending opening stays.
         if (error instanceof ChannelRegistrationError || error instanceof ChannelPinError) {
@@ -258,7 +455,7 @@ async function openingConflict(
 }
 
 /**
- * Drops the pending opening the device refuses, so the next call starts over, keeping the refusal when the drop fails.
+ * Drops a pending opening the device or the node refused, so the next call starts over, keeping the refusal if the drop fails.
  * @param options What the opening reads and writes.
  * @param opening The pending opening.
  * @param refusal The refusal.

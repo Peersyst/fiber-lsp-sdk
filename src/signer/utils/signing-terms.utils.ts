@@ -4,9 +4,9 @@ import { moleculeScript } from "../../common";
 import type { FiberChannelKeys } from "../../derivation";
 import type { CommitmentLockLayout, RevocationInput } from "../../digest";
 import {
-    COMMITMENT_LOCK_LAYOUTS,
     computeRevocationContentMessage,
     computeTxMessage,
+    findCommitmentLockLayout,
     readClosingTx,
     readCommitmentLockDelay,
     readCommitmentLockLayout,
@@ -213,8 +213,8 @@ function readPinnedTerm(pins: ChannelPins, field: NumericTermsPin): bigint {
  * @returns The layout.
  */
 function readPinnedLockLayout(pins: ChannelPins): CommitmentLockLayout {
-    const layout = COMMITMENT_LOCK_LAYOUTS.find((candidate) => candidate === pins.lockLayout);
-    if (layout === undefined) {
+    const layout = findCommitmentLockLayout(pins.lockLayout);
+    if (layout === null) {
         refusePolicyRequest(
             "policy_refusal",
             "a revocation is sized under the lock layout, which no commitment of the channel has pinned yet",

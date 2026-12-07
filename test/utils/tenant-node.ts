@@ -38,6 +38,7 @@ import {
     moleculeCellOutput,
     readCommitmentLockVersion,
     tenantChannelId,
+    tenantTemporaryChannelId,
 } from "../../src/digest";
 import { buildRevocationContent } from "../../src/digest/revocation";
 import { buildClosingTx } from "../../src/digest/shutdown-tx";
@@ -466,8 +467,11 @@ type OpenRequest = {
     material: ChannelOpenSignerMaterial | null;
 };
 
-// Fiber's `TenantChannelOpening` (`fiber/channel.rs:12089`): the command as serde writes it, its channel and the result it froze.
-type TenantOpening = { command: string; channelId: string; result: OpenChannelWithExternalFundingResultWire; terminated: boolean };
+// Fiber's `TenantChannelOpening` (`fiber/channel.rs:12089`); `result` is `null` while its funding tx is unbuilt.
+type TenantOpening = { command: string; channelId: string; result: OpenChannelWithExternalFundingResultWire | null; terminated: boolean };
+
+// A signer's channel whose funding tx fiber failed to build: accepted, both inits exchanged, never built again.
+type RefusedOpening = { channelId: string; localShannons: bigint; remoteShannons: bigint; createdAtMs: bigint };
 
 // Fiber's `ChannelOpenRecord` (`fiber-types/src/channel.rs:1376`), which outlives an aborted channel's state.
 type OpenRecord = {
@@ -727,6 +731,17 @@ export class InMemoryTenantNode {
     // The tenant's openings, one per signer's TLC base key in bare hex (`fiber/network.rs:3770-3809`).
     private readonly openings = new Map<string, TenantOpening>();
 
+    // By channel id: beside the double's one channel, as fiber keeps them beside the signer's next one.
+    private readonly refusedOpenings = new Map<string, RefusedOpening>();
+
+    private buildRefusal: string | null = null;
+
+    // By temporary id, the channel's to_local: openings the LSP holds unaccepted.
+    private readonly unacceptedOpenings = new Map<string, bigint>();
+
+    // The LSP's `open_channel_auto_accept_min_ckb_funding_amount`, against the open's funding net of the device's reserve.
+    private acceptFloor: bigint | null = null;
+
     private tenant: RegisteredTenant | null = null;
 
     // The registry's consumed requests (`lsp/registry.rs:283-295`), `<root signer>:<request id>` in bare hex.
@@ -869,6 +884,32 @@ export class InMemoryTenantNode {
         this.queueOpening([first, first === "SendCommitmentSigned" ? "CompleteReceivedCommitment" : "SendCommitmentSigned"]);
         this.queueChannelReady(false);
         this.drain();
+    }
+
+    refuseFundingBuild(builderError: string): void {
+        this.buildRefusal = builderError;
+    }
+
+    // Below the floor the LSP holds the open for a manual accept, answering nothing (`fiber/network.rs:2231-2239`); `null` accepts all.
+    setAutoAcceptFloor(netShannons: bigint | null): void {
+        this.acceptFloor = netShannons;
+    }
+
+    // Fiber's external funding timeout on every opening with no funding tx, aborted as `expireOpening` aborts one.
+    expireUnbuiltOpenings(): void {
+        const waited: [string, RpcChannelStateWire][] = [
+            ...[...this.refusedOpenings.keys()].map((channelId): [string, RpcChannelStateWire] => [channelId, REFUSED_BUILD_STATE]),
+            ...[...this.unacceptedOpenings.keys()].map((channelId): [string, RpcChannelStateWire] => [channelId, UNACCEPTED_STATE]),
+        ];
+        for (const [channelId, state] of waited) {
+            const record = this.recordOf(channelId);
+            record.status = "failed";
+            record.failureDetail =
+                `[Channel Hash256(${channelId})] External funding transaction submission timed out in state ` + stateDebugOf(state);
+            for (const opening of this.openings.values()) if (opening.channelId === channelId) opening.terminated = true;
+        }
+        this.refusedOpenings.clear();
+        this.unacceptedOpenings.clear();
     }
 
     // The next opening's answer states the tampered value; the double's channel keeps the one it froze.
@@ -2189,6 +2230,11 @@ export class InMemoryTenantNode {
             const pending = name !== "ChannelReady" && name !== "ShuttingDown" && name !== "Closed";
             if (onlyPending ? pending : includeClosed || name !== "Closed") channels.push(this.listedChannel());
         }
+        // Negotiating, so listed by every call.
+        channels.push(...[...this.refusedOpenings.values()].map((refused) => this.refusedChannel(refused)));
+        channels.push(
+            ...[...this.unacceptedOpenings].map(([channelId, localShannons]) => this.unacceptedChannel(channelId, localShannons)),
+        );
         if (onlyPending) {
             // A record still opening keeps its state here.
             const failedRecords = [...this.records.values()].filter((record) => record.status === "failed");
@@ -2216,6 +2262,40 @@ export class InMemoryTenantNode {
             shutdown_transaction_hash:
                 shutdownTxHash === null ? null : encodeHexBytes("shutdownTransactionHash", shutdownTxHash, HASH256_LENGTH),
             failure_detail: this.recordOf(channel.channelId).failureDetail,
+        };
+    }
+
+    // A refused opening's channel: fiber's to_local and the LSP's accepted amount (`fiber/channel.rs:7493-7545`).
+    private refusedChannel(refused: RefusedOpening): RpcChannelWire {
+        return {
+            channel_id: refused.channelId,
+            pubkey: encodeBareHexBytes("pubkey", this.lspPubkey, COMPRESSED_POINT_LENGTH),
+            funding_udt_type_script: null,
+            state: structuredClone(REFUSED_BUILD_STATE),
+            local_balance: encodeUintHex("localBalance", refused.localShannons, UINT128_MAX),
+            offered_tlc_balance: encodeUintHex("offeredTlcBalance", 0n, UINT128_MAX),
+            remote_balance: encodeUintHex("remoteBalance", refused.remoteShannons, UINT128_MAX),
+            received_tlc_balance: encodeUintHex("receivedTlcBalance", 0n, UINT128_MAX),
+            created_at: encodeUintHex("createdAt", refused.createdAtMs, UINT64_MAX),
+            shutdown_transaction_hash: null,
+            failure_detail: null,
+        };
+    }
+
+    // An unaccepted opening's channel: its to_local and no remote amount yet (`fiber/channel.rs:7493-7545`).
+    private unacceptedChannel(channelId: string, localShannons: bigint): RpcChannelWire {
+        return {
+            channel_id: channelId,
+            pubkey: encodeBareHexBytes("pubkey", this.lspPubkey, COMPRESSED_POINT_LENGTH),
+            funding_udt_type_script: null,
+            state: structuredClone(UNACCEPTED_STATE),
+            local_balance: encodeUintHex("localBalance", localShannons, UINT128_MAX),
+            offered_tlc_balance: encodeUintHex("offeredTlcBalance", 0n, UINT128_MAX),
+            remote_balance: encodeUintHex("remoteBalance", 0n, UINT128_MAX),
+            received_tlc_balance: encodeUintHex("receivedTlcBalance", 0n, UINT128_MAX),
+            created_at: encodeUintHex("createdAt", this.recordOf(channelId).createdAtMs, UINT64_MAX),
+            shutdown_transaction_hash: null,
+            failure_detail: null,
         };
     }
 
@@ -2253,15 +2333,63 @@ export class InMemoryTenantNode {
         if (opening !== undefined && !opening.terminated) {
             if (opening.command !== command) return failed("tenant already has a different channel opening for this signer");
             if (this.recordOf(opening.channelId).status === "ready") return failed("tenant channel is already open");
+            // Parked behind the unbuilt opening until the RPC's 30 s run out.
+            if (opening.result === null) return failed("tenant opening interrupted; retry the same request: timeout");
             return { result: structuredClone(opening.result) };
         }
         // A terminated opening is cleared.
         this.openings.delete(signer);
+        if (this.buildRefusal !== null) return this.refuseBuild(request, material, signer, command, this.buildRefusal);
+        const netShannons = request.fundingShannons - reservedCkbShannons(request.shutdownScript, this.terms.lockLayout);
+        if (this.acceptFloor !== null && netShannons < this.acceptFloor) return this.holdUnaccepted(request, material, signer, command);
         // Fiber opens another signer's channel beside the first; the double models one channel.
         if (this.material !== null) throw new Error("the double opens one channel: another signer's opening is fiber's second one");
         const result = this.openExternallyFunded(request, material);
         this.openings.set(signer, { command, channelId: this.channel.channelId, result, terminated: false });
         return { result: structuredClone(result) };
+    }
+
+    // The LSP never accepts the open: it keeps its temporary id and `OUR_INIT_SENT`, and the call times out after 30 s.
+    private holdUnaccepted(request: OpenRequest, material: ChannelOpenSignerMaterial, signer: string, command: string): RpcAnswer {
+        const channelId = tenantTemporaryChannelId(material.tlcBaseKey);
+        const createdAtMs = BigInt(this.now());
+        this.unacceptedOpenings.set(
+            channelId,
+            request.fundingShannons - reservedCkbShannons(request.shutdownScript, this.terms.lockLayout),
+        );
+        this.records.set(channelId, {
+            channelId,
+            fundingShannons: request.fundingShannons,
+            createdAtMs,
+            status: "opening",
+            failureDetail: null,
+        });
+        this.openings.set(signer, { command, channelId, result: null, terminated: false });
+        return failed("tenant opening interrupted; retry the same request: timeout");
+    }
+
+    // Fiber accepts the channel, fails to build its funding tx and never builds it again (`fiber/network.rs:2766-2935`).
+    private refuseBuild(
+        request: OpenRequest,
+        material: ChannelOpenSignerMaterial,
+        signer: string,
+        command: string,
+        error: string,
+    ): RpcAnswer {
+        this.buildRefusal = null;
+        const channelId = tenantChannelId(material.tlcBaseKey, pubkeyOf(this.peerKeys.tlcBaseKey));
+        const createdAtMs = BigInt(this.now());
+        const localShannons = request.fundingShannons - reservedCkbShannons(request.shutdownScript, this.terms.lockLayout);
+        this.refusedOpenings.set(channelId, { channelId, localShannons, remoteShannons: this.terms.remoteShannons, createdAtMs });
+        this.records.set(channelId, {
+            channelId,
+            fundingShannons: request.fundingShannons,
+            createdAtMs,
+            status: "opening",
+            failureDetail: null,
+        });
+        this.openings.set(signer, { command, channelId, result: null, terminated: false });
+        return failed(`Failed to build unsigned funding tx: ${error}`);
     }
 
     // The channel fiber's actor opens (`fiber/channel.rs:5015-5062`), through `TxComplete` into the wait for the host's signature
@@ -2706,6 +2834,15 @@ function tamperApplies(tamper: TenantNodeTamper, transition: NodeTransition): bo
             return transition === "SendClosingSigned";
     }
 }
+
+// Both inits exchanged and no funding tx: where a refused build leaves the channel, as `list_channels` writes it.
+const REFUSED_BUILD_STATE: RpcChannelStateWire = {
+    state_name: "NegotiatingFunding",
+    state_flags: "OUR_INIT_SENT|THEIR_INIT_SENT|INIT_SENT",
+};
+
+// An opener's channel its peer has not accepted, `NegotiatingFunding(OUR_INIT_SENT)`, `INIT_SENT` overlapping its bits.
+const UNACCEPTED_STATE: RpcChannelStateWire = { state_name: "NegotiatingFunding", state_flags: "OUR_INIT_SENT|INIT_SENT" };
 
 // `ChannelState`'s debug form, its flags as bitflags 2 writes them (`parser.rs:42-77`): the names held, ` | `-joined, `0x0` for none.
 function stateDebugOf(state: RpcChannelStateWire): string {

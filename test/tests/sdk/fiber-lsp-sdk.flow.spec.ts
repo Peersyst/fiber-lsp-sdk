@@ -100,7 +100,9 @@ describe("the tenant registration over the tenant node", () => {
         await register(h, REQUEST_ID, BigInt(NOW_MS));
         h.sdk.connect();
         await flush();
-        expect(await h.sdk.openChannel(FUNDED, CHANNEL.localCloseScript, signFundingInputs)).toBe(OPENING_CHANNEL_ID);
+        expect((await h.sdk.openChannel("opening-1", FUNDED, CHANNEL.localCloseScript, signFundingInputs)).channelId).toBe(
+            OPENING_CHANNEL_ID,
+        );
         await tick(h, 3);
         expect(h.events.map((event) => event.type)).toEqual(["SIGNING", "SIGNING", "CHANNEL_READY"]);
         h.clock.nowMs += 60_000;

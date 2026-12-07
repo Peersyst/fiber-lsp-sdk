@@ -66,6 +66,11 @@ const LISTED: SdkChannelInfo = {
     receivedTlcBalanceShannons: "0",
     state: "ready",
     hasRecord: true,
+    localReservedCkbShannons: "10000000000",
+    fundingTxHash: "0xabe2085121bd6a8d485025206ed2f32edd7c44f1297e59fb06ba5448e6b22d5f",
+    closeTxHash: null,
+    remoteCloseScript: CHANNEL.remoteCloseScript,
+    closure: null,
 };
 
 // The channel step's listing, then each signing step's status of the channel, read alone.
@@ -177,7 +182,7 @@ async function opened(): Promise<PaymentFlow> {
     h.sdk.connect();
     await flush();
     // The double compares the funding tx's raw data alone, which the host's witnesses leave as it is.
-    await h.sdk.openChannel(FUNDED, CHANNEL.localCloseScript, (unsigned) => Promise.resolve(unsigned.witnesses));
+    await h.sdk.openChannel("opening-1", FUNDED, CHANNEL.localCloseScript, (unsigned) => Promise.resolve(unsigned.witnesses));
     await tick(h, 3);
     expect(eventsOf(h)).toEqual(["SIGNING SendCommitmentSigned signed", "SIGNING CompleteReceivedCommitment warning", "CHANNEL_READY"]);
     h.events.length = 0;
