@@ -5,6 +5,15 @@ wallet the key holder of Fiber channels hosted at an LSP: the node runs server-s
 host-provided master seed, produces musig2 (BIP-327) partial signatures on request, and enforces a signing policy so it never
 blind-signs.
 
+## Installation
+
+```bash
+npm install @peersyst/fiber-lsp-sdk@alpha
+```
+
+The package is an alpha: the public API, the persisted storage format and the supported fiber version may change between any
+two releases, without a migration path. Pin the exact version you test against.
+
 ## Key properties
 
 - **Runs anywhere**: framework-agnostic TypeScript, shipped as both ESM and CommonJS. The same code runs unmodified in Node,
@@ -362,4 +371,4 @@ The function is pure and keeps nothing: the BIP39 seed is an argument, and only 
 
 ## License
 
-To be decided; this repo has no license file yet.
+[MIT](./LICENSE).
