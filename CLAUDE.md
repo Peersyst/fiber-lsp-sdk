@@ -4,9 +4,9 @@ Guidance for AI coding agents working on this repository.
 
 ## What this is
 
-`fiber-lsp-sdk` is the device signer SDK for Fiber (Nervos Lightning) hosted-LSP integrations: the LSP runs the fiber node, the
-device (a mobile wallet) holds the channel keys, derives all channel secrets from a host-provided master seed, produces musig2
-(BIP-327) partial signatures on request, and enforces a signing policy so it never blind-signs.
+`fiber-lsp-sdk` is the device signer SDK for Fiber (Nervos Lightning) hosted-LSP integrations: the LSP runs the fiber node, the device (the
+app the user runs: a mobile wallet, a browser dapp, any JavaScript client) holds the channel keys, derives all channel secrets from a
+host-provided master seed, produces musig2 (BIP-327) partial signatures on request, and enforces a signing policy so it never blind-signs.
 
 Upstream reference: `nervosnetwork/fiber` @ `b6f722f5` (`v0.11.0-rc2`), the first tag with the hosted LSP merged
 (nervosnetwork/fiber#1623 and #1783), where the key derivation is byte for byte the one of `b71a61c3` (v0.9.0-rc7). The key

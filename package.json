@@ -1,7 +1,7 @@
 {
     "name": "@peersyst/fiber-lsp-sdk",
-    "version": "0.1.0-alpha.0",
-    "description": "Device signer SDK for Fiber (Nervos Lightning) hosted-LSP integrations: key derivation, musig2 partial signatures, signing policy, and typed fiber RPC client.",
+    "version": "0.1.0-alpha.1",
+    "description": "Client-side signer SDK for Fiber (Nervos Lightning) hosted-LSP integrations: key derivation, musig2 partial signatures, signing policy, and typed fiber RPC client.",
     "keywords": [
         "fiber",
         "nervos",

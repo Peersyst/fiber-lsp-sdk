@@ -1,9 +1,9 @@
 # fiber-lsp-sdk
 
-Device signer SDK for [Fiber](https://github.com/nervosnetwork/fiber) (Nervos Lightning) hosted-LSP integrations. It makes a mobile
-wallet the key holder of Fiber channels hosted at an LSP: the node runs server-side, the device derives all channel secrets from a
-host-provided master seed, produces musig2 (BIP-327) partial signatures on request, and enforces a signing policy so it never
-blind-signs.
+Client-side signer SDK for [Fiber](https://github.com/nervosnetwork/fiber) (Nervos Lightning) hosted-LSP integrations. It makes the
+app the user runs, whether a mobile wallet, a dapp in the browser or any other JavaScript client, the key holder of Fiber channels
+hosted at an LSP: the node runs server-side, the app derives all channel secrets from a host-provided master seed, produces musig2
+(BIP-327) partial signatures on request, and enforces a signing policy so it never blind-signs.
 
 ## Installation
 
